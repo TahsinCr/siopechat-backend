@@ -1,0 +1,119 @@
+"""Unit tests for paths, atomic files, bounded caches, and single-thread AsyncSQLite."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import stat
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from siopechat_backend.paths import AppPaths
+from siopechat_backend.storage.cache import BoundedLRUCache, TTLCache
+from siopechat_backend.storage.files import atomic_write_bytes, safe_join, sanitize_filename
+from siopechat_backend.storage.schema import SCHEMA_VERSION
+from siopechat_backend.storage.sqlite import AsyncSQLite, dumps_json, loads_json
+from siopechat_backend.types import StorageError
+
+
+class StorageAndCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_app_paths_ensure_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = AppPaths.resolve(tmp).ensure()
+            self.assertEqual(paths.config_dir, Path(tmp).resolve() / "config")
+            self.assertEqual(paths.db_path, Path(tmp).resolve() / "data" / "siopechat.sqlite3")
+            if os.name == "posix":
+                mode = stat.S_IMODE(paths.data_dir.stat().st_mode)
+                self.assertEqual(mode, 0o700)
+
+    async def test_safe_join_and_atomic_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "downloads"
+            base.mkdir()
+            target = safe_join(base, "../../etc/passwd")
+            self.assertEqual(target.parent, base.resolve())
+            self.assertEqual(target.name, "passwd")
+
+            atomic_write_bytes(target, b"hello", mode=0o600)
+            self.assertEqual(target.read_bytes(), b"hello")
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+
+            outside = Path(tmp) / "outside.txt"
+            outside.write_text("secret", encoding="utf-8")
+            escape_link = base / "escape.txt"
+            escape_link.symlink_to(outside)
+            with self.assertRaises(StorageError):
+                safe_join(base, "escape.txt")
+
+            self.assertEqual(sanitize_filename(".."), "file")
+
+    async def test_bounded_lru_and_ttl_cache(self) -> None:
+        evicted: list[tuple[str, int]] = []
+        lru: BoundedLRUCache[str, int] = BoundedLRUCache(
+            2,
+            on_evict=lambda k, v: evicted.append((k, v)),
+        )
+        lru.put("a", 1)
+        lru.put("b", 2)
+        self.assertEqual(lru.get("a"), 1)
+        lru.put("c", 3)
+        self.assertEqual(lru.keys(), ("a", "c"))
+        self.assertEqual(evicted, [("b", 2)])
+        self.assertEqual(lru.evict("a"), 1)
+        self.assertNotIn("a", lru)
+
+        ttl: TTLCache[str, str] = TTLCache(ttl_seconds=0.05, max_entries=2)
+        ttl.put("k1", "v1")
+        self.assertEqual(ttl.get("k1"), "v1")
+        await asyncio.sleep(0.06)
+        self.assertIsNone(ttl.get("k1"))
+
+    async def test_async_sqlite_single_thread_wal_and_transactions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = AsyncSQLite(Path(tmp) / "data" / "test.sqlite3")
+            await db.open()
+            try:
+                self.assertTrue(db.is_open)
+                self.assertEqual(db.schema_version, SCHEMA_VERSION)
+                mode_row = await db.fetch_one("PRAGMA journal_mode")
+                self.assertIsNotNone(mode_row)
+                assert mode_row is not None
+                self.assertEqual(str(mode_row[0]).lower(), "wal")
+
+                thread_ids: list[int] = []
+
+                def _record_thread(conn: object) -> None:
+                    del conn
+                    thread_ids.append(threading.get_ident())
+
+                await asyncio.gather(
+                    db.transaction(_record_thread),
+                    db.transaction(_record_thread),
+                    db.transaction(_record_thread),
+                )
+                self.assertEqual(len(set(thread_ids)), 1)
+                self.assertNotEqual(thread_ids[0], threading.get_ident())
+
+                await db.execute(
+                    "INSERT INTO accounts(key, provider, label, enabled, updated_at) VALUES(?, ?, ?, ?, ?)",
+                    ("chatgpt:default", "chatgpt", "personal", 1, 1.0),
+                )
+                row = await db.fetch_one(
+                    "SELECT label FROM accounts WHERE key = ?", ("chatgpt:default",)
+                )
+                self.assertIsNotNone(row)
+                assert row is not None
+                self.assertEqual(row["label"], "personal")
+
+                payload = dumps_json({"parts": [{"id": "p1", "kind": "text", "text": "ok"}]})
+                self.assertEqual(loads_json(payload)["parts"][0]["text"], "ok")
+            finally:
+                await db.close()
+                self.assertFalse(db.is_open)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,79 @@
+"""Unit tests for SettingsService and UpdaterService."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+
+from siopechat_backend import BackendEvent, EventNames, SiopeBackend
+from tests.fakes import FakeProviderRegistry
+
+
+class SettingsAndUpdaterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_settings_persistence_and_updater_methods(self) -> None:
+        registry = FakeProviderRegistry()
+
+        async def _fake_pypi_fetch(url: str) -> dict[str, object]:
+            del url
+            return {
+                "info": {
+                    "version": "1.2.0",
+                    "package_url": "https://pypi.org/project/siopechat-backend/",
+                }
+            }
+
+        events: list[BackendEvent] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(
+                tmp,
+                provider_factory=registry,
+                update_fetcher=_fake_pypi_fetch,
+            ) as backend:
+
+                async def _on_event(env: object) -> None:
+                    events.append(getattr(env, "event"))
+
+                sub = await backend.events.subscribe(
+                    _on_event, event_type=EventNames.SETTINGS_CHANGED
+                )
+                try:
+                    updated = await backend.settings.update(
+                        language="tr",
+                        max_open_chats=6,
+                        auto_sync_chats=False,
+                    )
+                    self.assertEqual(updated.language, "tr")
+                    self.assertEqual(updated.max_open_chats, 6)
+                    self.assertEqual(len(events), 1)
+
+                    reloaded = await backend.settings.load()
+                    self.assertEqual(reloaded.language, "tr")
+                    self.assertFalse(reloaded.auto_sync_chats)
+
+                    self.assertEqual(
+                        backend.updater.detect_install_method(
+                            executable_path="/home/u/.local/share/uv/tools/siopechat/bin/python"
+                        ),
+                        "uv_tool",
+                    )
+                    self.assertEqual(
+                        backend.updater.detect_install_method(
+                            executable_path="/home/u/.local/pipx/venvs/siopechat/bin/python"
+                        ),
+                        "pipx",
+                    )
+
+                    info = await backend.updater.check_update(
+                        "siopechat-backend",
+                        current_version="0.1.0a0",
+                        method="uv_tool",
+                    )
+                    self.assertTrue(info.update_available)
+                    self.assertEqual(info.latest_version, "1.2.0")
+                    self.assertEqual(info.upgrade_command, "uv tool upgrade siopechat-backend")
+                finally:
+                    await sub.cancel()
+
+
+if __name__ == "__main__":
+    unittest.main()
