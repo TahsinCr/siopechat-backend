@@ -1,0 +1,377 @@
+"""Artifact downloads (via webaiprovider), terminal code/text previews, and chat export."""
+
+from __future__ import annotations
+
+import asyncio
+import mimetypes
+import os
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import orjson
+
+from ..events import BackendEventDispatcher, EventNames
+from ..paths import AppPaths
+from ..storage.files import atomic_write_bytes, atomic_write_text, safe_join, sanitize_filename
+from ..storage.sqlite import AsyncSQLite
+from ..types import (
+    ArtifactRecord,
+    DownloadRecord,
+    ExportFormat,
+    FilePreview,
+    NotFoundError,
+    StorageError,
+    ValidationError,
+)
+from .chats import ChatsService
+
+_LANGUAGE_BY_EXT: dict[str, str] = {
+    ".py": "python",
+    ".pyi": "python",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".jsx": "jsx",
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".json": "json",
+    ".jsonc": "json",
+    ".md": "markdown",
+    ".markdown": "markdown",
+    ".txt": "text",
+    ".log": "text",
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".toml": "toml",
+    ".ini": "ini",
+    ".cfg": "ini",
+    ".sh": "bash",
+    ".bash": "bash",
+    ".zsh": "bash",
+    ".rs": "rust",
+    ".go": "go",
+    ".c": "c",
+    ".h": "c",
+    ".cpp": "cpp",
+    ".hpp": "cpp",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".sql": "sql",
+    ".html": "html",
+    ".htm": "html",
+    ".css": "css",
+    ".scss": "scss",
+    ".xml": "xml",
+    ".csv": "csv",
+    ".tsv": "tsv",
+    ".diff": "diff",
+    ".patch": "diff",
+}
+
+
+class DownloadsService:
+    """Delegates remote artifact downloads to AsyncChat.download and safely previews/exports files."""
+
+    def __init__(
+        self,
+        db: AsyncSQLite,
+        paths: AppPaths,
+        chats: ChatsService,
+        events: BackendEventDispatcher,
+    ) -> None:
+        self._db = db
+        self._paths = paths
+        self._chats = chats
+        self._events = events
+
+    def _assert_managed_path(self, candidate: Path) -> Path:
+        resolved = candidate.resolve()
+        allowed_roots = (self._paths.downloads_dir.resolve(), self._paths.artifacts_dir.resolve())
+        for root in allowed_roots:
+            if resolved == root or root in resolved.parents:
+                if candidate.is_symlink():
+                    raise StorageError(f"Refusing symlink preview/removal: {candidate}", code="unsafe_symlink")
+                return resolved
+        raise StorageError(f"Path outside managed downloads/artifacts directories: {candidate}", code="path_traversal")
+
+    async def download_artifact(
+        self,
+        chat_id: str,
+        artifact: ArtifactRecord | Any,
+        *,
+        filename: str | None = None,
+    ) -> DownloadRecord:
+        """Download remote artifact via webaiprovider or copy offloaded inline artifact into downloads_dir."""
+        summary, handle = await self._chats.ensure_handle(chat_id)
+        art_name = filename or str(getattr(artifact, "name", None) or getattr(artifact, "id", "artifact"))
+        art_title = str(getattr(artifact, "title", None) or art_name)
+        mime_type = str(getattr(artifact, "mime_type", None) or "application/octet-stream")
+        target = safe_join(self._paths.downloads_dir, art_name, unique=True)
+        download_id = f"dl_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+
+        try:
+            local_src = getattr(artifact, "local_path", None)
+            inline_content = getattr(artifact, "content", None)
+            if local_src is not None and Path(str(local_src)).exists():
+                src_resolved = self._assert_managed_path(Path(str(local_src)))
+                payload = await asyncio.to_thread(src_resolved.read_bytes)
+            elif inline_content is not None:
+                payload = inline_content.encode("utf-8") if isinstance(inline_content, str) else bytes(inline_content)
+            else:
+                raw_target = getattr(artifact, "download_url", None) or getattr(artifact, "id", None)
+                if isinstance(artifact, ArtifactRecord):
+                    if raw_target is None:
+                        raise ValidationError("ArtifactRecord has no download_url or id")
+                    target_arg: Any = str(raw_target)
+                else:
+                    target_arg = raw_target if raw_target is not None else artifact
+                payload = await handle.download(target_arg)
+
+            await asyncio.to_thread(atomic_write_bytes, target, payload, mode=0o600)
+            record = DownloadRecord(
+                id=download_id,
+                account_key=summary.account_key,
+                chat_id=chat_id,
+                title=art_title,
+                name=target.name,
+                path=str(target),
+                mime_type=mime_type,
+                size_bytes=len(payload),
+                state="completed",
+                error=None,
+                created_at=now,
+            )
+            await self._persist_download(record)
+            await self._events.emit(
+                EventNames.DOWNLOAD_COMPLETED,
+                account_key=summary.account_key,
+                chat_id=chat_id,
+                data={"download_id": record.id, "size_bytes": record.size_bytes},
+            )
+            return record
+        except Exception as exc:
+            failed = DownloadRecord(
+                id=download_id,
+                account_key=summary.account_key,
+                chat_id=chat_id,
+                title=art_title,
+                name=target.name,
+                path=str(target),
+                mime_type=mime_type,
+                size_bytes=0,
+                state="failed",
+                error=str(exc),
+                created_at=now,
+            )
+            await self._persist_download(failed)
+            await self._events.emit(
+                EventNames.DOWNLOAD_FAILED,
+                account_key=summary.account_key,
+                chat_id=chat_id,
+                data={"download_id": failed.id, "error": str(exc)},
+            )
+            raise
+
+    async def _persist_download(self, record: DownloadRecord) -> None:
+        await self._db.execute(
+            """
+            INSERT INTO downloads(
+                id, account_key, chat_id, title, name, path, mime_type, size_bytes, state, error, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.id,
+                record.account_key,
+                record.chat_id,
+                record.title,
+                record.name,
+                record.path,
+                record.mime_type,
+                record.size_bytes,
+                record.state,
+                record.error,
+                record.created_at,
+            ),
+        )
+
+    async def list_downloads(self, *, limit: int = 100, offset: int = 0) -> tuple[DownloadRecord, ...]:
+        """Return download history records ordered newest first."""
+        rows = await self._db.fetch_all(
+            "SELECT * FROM downloads ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (max(1, limit), max(0, offset)),
+        )
+        return tuple(
+            DownloadRecord(
+                id=str(r["id"]),
+                account_key=str(r["account_key"]),
+                chat_id=str(r["chat_id"]),
+                title=str(r["title"]),
+                name=str(r["name"]),
+                path=str(r["path"]),
+                mime_type=str(r["mime_type"]),
+                size_bytes=int(r["size_bytes"]),
+                state=r["state"],
+                error=r["error"],
+                created_at=float(r["created_at"]),
+            )
+            for r in rows
+        )
+
+    async def remove_download(self, download_id: str, *, delete_file: bool = False) -> None:
+        """Delete a download entry and optionally remove its file if inside managed storage."""
+        row = await self._db.fetch_one("SELECT path FROM downloads WHERE id = ?", (download_id,))
+        if row is None:
+            raise NotFoundError(f"Unknown download: {download_id}", code="download_not_found")
+        if delete_file and row["path"]:
+            candidate = Path(str(row["path"]))
+            if candidate.exists():
+                resolved = self._assert_managed_path(candidate)
+                await asyncio.to_thread(resolved.unlink, True)
+        await self._db.execute("DELETE FROM downloads WHERE id = ?", (download_id,))
+
+    async def read_preview(
+        self,
+        path_or_artifact: str | os.PathLike[str] | ArtifactRecord,
+        *,
+        max_bytes: int = 512 * 1024,
+        encoding: str = "utf-8",
+    ) -> FilePreview:
+        """Safely read bounded code, text, JSON, or Markdown preview for terminal viewing."""
+        if max_bytes < 1:
+            raise ValidationError("max_bytes must be >= 1")
+
+        if isinstance(path_or_artifact, ArtifactRecord):
+            if not path_or_artifact.local_path:
+                raise NotFoundError(
+                    "Artifact has no local file yet; download it first",
+                    code="artifact_not_local",
+                )
+            candidate = Path(path_or_artifact.local_path)
+            fallback_name = path_or_artifact.name
+            hinted_mime = path_or_artifact.mime_type
+        else:
+            candidate = Path(path_or_artifact)
+            fallback_name = candidate.name
+            hinted_mime = None
+
+        resolved = self._assert_managed_path(candidate)
+        if not resolved.exists() or not resolved.is_file():
+            raise NotFoundError(f"Preview target does not exist: {resolved}", code="file_not_found")
+
+        size_bytes = await asyncio.to_thread(lambda: resolved.stat().st_size)
+
+        def _read_slice() -> bytes:
+            with resolved.open("rb") as handle:
+                return handle.read(max_bytes + 1)
+
+        raw = await asyncio.to_thread(_read_slice)
+        truncated = len(raw) > max_bytes
+        chunk = raw[:max_bytes]
+
+        guessed_mime, _ = mimetypes.guess_type(resolved.name)
+        mime_type = hinted_mime or guessed_mime or "application/octet-stream"
+        ext = resolved.suffix.lower()
+        language = _LANGUAGE_BY_EXT.get(ext)
+
+        if b"\x00" in chunk:
+            return FilePreview(
+                name=fallback_name,
+                path=str(resolved),
+                mime_type=mime_type,
+                language=language,
+                text="",
+                truncated=truncated,
+                is_binary=True,
+                size_bytes=size_bytes,
+            )
+
+        try:
+            text = chunk.decode(encoding)
+            is_binary = False
+        except UnicodeDecodeError:
+            text = ""
+            is_binary = True
+
+        return FilePreview(
+            name=fallback_name,
+            path=str(resolved),
+            mime_type=mime_type,
+            language=language,
+            text=text,
+            truncated=truncated,
+            is_binary=is_binary,
+            size_bytes=size_bytes,
+        )
+
+    async def export_chat(
+        self,
+        chat_id: str,
+        fmt: ExportFormat = "markdown",
+        *,
+        destination: str | os.PathLike[str] | None = None,
+    ) -> Path:
+        """Export a chat conversation cleanly to Markdown or JSON without keeping history in L1."""
+        summary = await self._chats.get_summary(chat_id)
+        messages = await self._chats.get_all_messages(chat_id)
+        ext = "md" if fmt == "markdown" else "json"
+        default_name = f"{sanitize_filename(summary.title, fallback='chat')}.{ext}"
+
+        if destination is None:
+            target = safe_join(self._paths.downloads_dir, default_name, unique=True)
+        else:
+            dest_path = Path(destination)
+            if dest_path.is_dir():
+                target = safe_join(dest_path, default_name, unique=True)
+            else:
+                target = safe_join(dest_path.parent, dest_path.name, unique=False)
+
+        if fmt == "json":
+            payload = {
+                "chat": {
+                    "id": summary.id,
+                    "account_key": summary.account_key,
+                    "title": summary.title,
+                    "project_id": summary.project_id,
+                    "temporary": summary.temporary,
+                },
+                "messages": [
+                    {
+                        "id": m.id,
+                        "ordinal": m.ordinal,
+                        "role": m.role,
+                        "text": m.text,
+                        "model": m.model,
+                        "effort": m.effort,
+                        "sources": [{"url": s.url, "title": s.title, "cited": s.cited} for s in m.sources],
+                        "artifacts": [{"id": a.id, "name": a.name, "local_path": a.local_path} for a in m.artifacts],
+                    }
+                    for m in messages
+                ],
+            }
+            raw_bytes = orjson.dumps(payload, option=orjson.OPT_INDENT_2)
+            await asyncio.to_thread(atomic_write_bytes, target, raw_bytes, mode=0o600)
+            return target
+
+        if fmt == "markdown":
+            lines = [f"# {summary.title}", ""]
+            for msg in messages:
+                heading = msg.role.capitalize()
+                if msg.model:
+                    heading += f" ({msg.model})"
+                lines.append(f"## {heading}")
+                lines.append("")
+                lines.append(msg.text)
+                if msg.sources:
+                    lines.append("")
+                    lines.append("### Sources")
+                    for src in msg.sources:
+                        label = src.title or src.url
+                        lines.append(f"- [{label}]({src.url})")
+                lines.append("")
+            await asyncio.to_thread(atomic_write_text, target, "\n".join(lines), mode=0o600)
+            return target
+
+        raise ValidationError(f"Unsupported export format: {fmt}")
