@@ -1,0 +1,530 @@
+"""Account lifecycle, FileCredentialStore isolation, and AsyncWebAIProvider pooling."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from webaiprovider import AsyncWebAIProvider, WebAIAccount, WebAIProviderType
+from webaiprovider.accounts import FileCredentialStore, SessionState
+
+from ..events import BackendEventDispatcher, EventNames
+from ..paths import AppPaths
+from ..storage.files import sanitize_filename
+from ..storage.sqlite import AsyncSQLite
+from ..types import (
+    AccountAuthError,
+    AccountInfo,
+    NotFoundError,
+    ValidationError,
+)
+
+ProviderFactory = Callable[[WebAIAccount], AsyncWebAIProvider[Any, Any]]
+
+_LABEL_SLUG_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _normalize_provider_name(provider: WebAIProviderType | str) -> str:
+    if isinstance(provider, WebAIProviderType):
+        return provider.value
+    text = str(provider).strip().lower()
+    if not text:
+        raise ValidationError("Provider name cannot be empty")
+    return text
+
+
+def _slugify_label(label: str) -> str:
+    cleaned = _LABEL_SLUG_RE.sub("-", label.strip()).strip("-")
+    return cleaned or "default"
+
+
+class AccountsService:
+    """Manages accounts, credential isolation, capabilities, and AsyncWebAIProvider lifetimes."""
+
+    def __init__(
+        self,
+        db: AsyncSQLite,
+        paths: AppPaths,
+        events: BackendEventDispatcher,
+        *,
+        provider_factory: ProviderFactory | None = None,
+    ) -> None:
+        self._db = db
+        self._paths = paths
+        self._events = events
+        self._provider_factory: ProviderFactory = provider_factory or AsyncWebAIProvider
+        self._providers: dict[str, AsyncWebAIProvider[Any, Any]] = {}
+        self._account_cache: dict[str, AccountInfo] = {}
+        self._lock = asyncio.Lock()
+
+    def _session_file(self, account_key: str) -> Path:
+        safe_key = sanitize_filename(account_key.replace(":", "__"), fallback="account")
+        return self._paths.sessions_dir / f"{safe_key}.json"
+
+    def _capabilities_for_provider(self, provider: AsyncWebAIProvider[Any, Any]) -> tuple[str, ...]:
+        raw_caps = getattr(provider, "capabilities", ()) or ()
+        return tuple(sorted(cap.value if hasattr(cap, "value") else str(cap) for cap in raw_caps))
+
+    def _build_account(self, account_key: str, provider_name: str, label: str) -> WebAIAccount:
+        session_file = self._session_file(account_key)
+        store = FileCredentialStore(session_file)
+        return WebAIAccount(
+            id=account_key,
+            provider=provider_name,
+            credentials=store,
+            name=label,
+        )
+
+    async def _build_and_store_provider(
+        self,
+        *,
+        account_key: str,
+        provider_name: str,
+        label: str,
+        enabled: bool,
+        active_chat_id: str | None = None,
+        default_model: str | None = None,
+        default_effort: str | None = None,
+        account_obj: WebAIAccount | None = None,
+        open_provider: bool = True,
+    ) -> AccountInfo:
+        acc = account_obj or self._build_account(account_key, provider_name, label)
+        provider_instance = self._provider_factory(acc)
+        if enabled and open_provider:
+            await provider_instance.open()
+            status = await provider_instance.session_status()
+            state_str = status.state.value if hasattr(status.state, "value") else str(status.state)
+            authenticated = status.state == SessionState.AUTHENTICATED
+            requires_verification = state_str == SessionState.LOGIN_REQUIRED.value
+            reason = getattr(status, "reason", None)
+        else:
+            state_str = "unknown"
+            authenticated = self._session_file(account_key).exists()
+            requires_verification = False
+            reason = None
+
+        if enabled:
+            self._providers[account_key] = provider_instance
+
+        now = time.time()
+        caps = self._capabilities_for_provider(provider_instance)
+        info = AccountInfo(
+            key=account_key,
+            provider=provider_name,
+            label=label,
+            enabled=enabled,
+            authenticated=authenticated,
+            requires_verification=requires_verification,
+            session_state=state_str,
+            reason=reason,
+            capabilities=caps,
+            active_chat_id=active_chat_id,
+            default_model=default_model,
+            default_effort=default_effort,
+            updated_at=now,
+        )
+        self._account_cache[account_key] = info
+        return info
+
+    async def list(self) -> tuple[AccountInfo, ...]:
+        """List all persisted accounts sorted by provider and label."""
+        rows = await self._db.fetch_all(
+            """
+            SELECT key, provider, label, enabled, active_chat_id, default_model, default_effort, updated_at
+            FROM accounts
+            ORDER BY provider, label, key
+            """
+        )
+        results: list[AccountInfo] = []
+        for row in rows:
+            key = str(row["key"])
+            cached = self._account_cache.get(key)
+            if cached is not None:
+                results.append(cached)
+                continue
+            info = AccountInfo(
+                key=key,
+                provider=str(row["provider"]),
+                label=str(row["label"]),
+                enabled=bool(row["enabled"]),
+                authenticated=self._session_file(key).exists(),
+                requires_verification=False,
+                session_state="unknown",
+                capabilities=(),
+                active_chat_id=row["active_chat_id"],
+                default_model=row["default_model"],
+                default_effort=row["default_effort"],
+                updated_at=float(row["updated_at"]),
+            )
+            self._account_cache[key] = info
+            results.append(info)
+        return tuple(results)
+
+    async def get(self, account_key: str) -> AccountInfo:
+        """Fetch a single AccountInfo or raise NotFoundError."""
+        if account_key in self._account_cache:
+            return self._account_cache[account_key]
+        row = await self._db.fetch_one(
+            """
+            SELECT key, provider, label, enabled, active_chat_id, default_model, default_effort, updated_at
+            FROM accounts
+            WHERE key = ?
+            """,
+            (account_key,),
+        )
+        if row is None:
+            raise NotFoundError(f"Unknown account: {account_key}", code="account_not_found")
+        info = AccountInfo(
+            key=str(row["key"]),
+            provider=str(row["provider"]),
+            label=str(row["label"]),
+            enabled=bool(row["enabled"]),
+            authenticated=self._session_file(account_key).exists(),
+            active_chat_id=row["active_chat_id"],
+            default_model=row["default_model"],
+            default_effort=row["default_effort"],
+            updated_at=float(row["updated_at"]),
+        )
+        self._account_cache[account_key] = info
+        return info
+
+    async def prepare_enabled(self) -> tuple[AccountInfo, ...]:
+        """Concurrently initialize all enabled accounts and refresh session statuses."""
+        accounts = await self.list()
+        enabled_accounts = [acc for acc in accounts if acc.enabled]
+        if not enabled_accounts:
+            return accounts
+
+        async def _prep(item: AccountInfo) -> AccountInfo:
+            return await self._build_and_store_provider(
+                account_key=item.key,
+                provider_name=item.provider,
+                label=item.label,
+                enabled=True,
+                active_chat_id=item.active_chat_id,
+                default_model=item.default_model,
+                default_effort=item.default_effort,
+                open_provider=True,
+            )
+
+        await asyncio.gather(*(_prep(item) for item in enabled_accounts), return_exceptions=False)
+        return await self.list()
+
+    async def add_from_browser(
+        self,
+        provider: WebAIProviderType | str,
+        *,
+        label: str = "default",
+        browser: str | None = None,
+        default_model: str | None = None,
+        default_effort: str | None = None,
+    ) -> AccountInfo:
+        """Import session cookies from a local browser via webaiprovider and persist account."""
+        provider_name = _normalize_provider_name(provider)
+        slug = _slugify_label(label)
+        account_key = f"{provider_name}:{slug}"
+        session_file = self._session_file(account_key)
+
+        async with self._lock:
+            imported = await asyncio.to_thread(
+                WebAIAccount.from_browser,
+                provider_name,
+                browser=browser,
+                id=account_key,
+                name=label,
+            )
+            payload = await asyncio.to_thread(imported.store().load)
+            store = FileCredentialStore(session_file)
+            await asyncio.to_thread(store.save, payload)
+            if os.name == "posix" and session_file.exists():
+                os.chmod(session_file, 0o600)
+
+            return await self._persist_new_account(
+                account_key=account_key,
+                provider_name=provider_name,
+                label=label,
+                default_model=default_model,
+                default_effort=default_effort,
+            )
+
+    async def add_from_cookies(
+        self,
+        provider: WebAIProviderType | str,
+        cookies: dict[str, Any] | Path | str,
+        *,
+        label: str = "default",
+        default_model: str | None = None,
+        default_effort: str | None = None,
+    ) -> AccountInfo:
+        """Register an account using cookie dict or cookie file path via webaiprovider."""
+        provider_name = _normalize_provider_name(provider)
+        slug = _slugify_label(label)
+        account_key = f"{provider_name}:{slug}"
+        session_file = self._session_file(account_key)
+
+        async with self._lock:
+            imported = await asyncio.to_thread(
+                WebAIAccount.from_cookies,
+                provider_name,
+                cookies,
+                id=account_key,
+                name=label,
+            )
+            payload = await asyncio.to_thread(imported.store().load)
+            store = FileCredentialStore(session_file)
+            await asyncio.to_thread(store.save, payload)
+            if os.name == "posix" and session_file.exists():
+                os.chmod(session_file, 0o600)
+
+            return await self._persist_new_account(
+                account_key=account_key,
+                provider_name=provider_name,
+                label=label,
+                default_model=default_model,
+                default_effort=default_effort,
+            )
+
+    async def _persist_new_account(
+        self,
+        *,
+        account_key: str,
+        provider_name: str,
+        label: str,
+        default_model: str | None,
+        default_effort: str | None,
+    ) -> AccountInfo:
+        existing_provider = self._providers.pop(account_key, None)
+        if existing_provider is not None:
+            await existing_provider.close()
+
+        info = await self._build_and_store_provider(
+            account_key=account_key,
+            provider_name=provider_name,
+            label=label,
+            enabled=True,
+            default_model=default_model,
+            default_effort=default_effort,
+            open_provider=True,
+        )
+        await self._db.execute(
+            """
+            INSERT INTO accounts(key, provider, label, enabled, active_chat_id, default_model, default_effort, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                provider=excluded.provider,
+                label=excluded.label,
+                enabled=excluded.enabled,
+                default_model=COALESCE(excluded.default_model, accounts.default_model),
+                default_effort=COALESCE(excluded.default_effort, accounts.default_effort),
+                updated_at=excluded.updated_at
+            """,
+            (
+                info.key,
+                info.provider,
+                info.label,
+                1,
+                info.active_chat_id,
+                info.default_model,
+                info.default_effort,
+                info.updated_at,
+            ),
+        )
+        await self._events.emit(
+            EventNames.ACCOUNT_ADDED,
+            account_key=info.key,
+            data={"provider": info.provider, "label": info.label},
+        )
+        return info
+
+    async def set_enabled(self, account_key: str, enabled: bool) -> AccountInfo:
+        """Enable or disable an account, opening or closing its AsyncWebAIProvider."""
+        current = await self.get(account_key)
+        async with self._lock:
+            if not enabled:
+                prov = self._providers.pop(account_key, None)
+                if prov is not None:
+                    await prov.close()
+                updated = AccountInfo(
+                    key=current.key,
+                    provider=current.provider,
+                    label=current.label,
+                    enabled=False,
+                    authenticated=current.authenticated,
+                    requires_verification=current.requires_verification,
+                    session_state=current.session_state,
+                    reason=current.reason,
+                    capabilities=current.capabilities,
+                    active_chat_id=current.active_chat_id,
+                    default_model=current.default_model,
+                    default_effort=current.default_effort,
+                    updated_at=time.time(),
+                )
+            else:
+                updated = await self._build_and_store_provider(
+                    account_key=current.key,
+                    provider_name=current.provider,
+                    label=current.label,
+                    enabled=True,
+                    active_chat_id=current.active_chat_id,
+                    default_model=current.default_model,
+                    default_effort=current.default_effort,
+                    open_provider=True,
+                )
+            self._account_cache[account_key] = updated
+            await self._db.execute(
+                "UPDATE accounts SET enabled = ?, updated_at = ? WHERE key = ?",
+                (1 if enabled else 0, updated.updated_at, account_key),
+            )
+        await self._events.emit(
+            EventNames.ACCOUNT_UPDATED,
+            account_key=account_key,
+            data={"enabled": enabled},
+        )
+        return updated
+
+    async def set_preferences(
+        self,
+        account_key: str,
+        *,
+        default_model: str | None = None,
+        default_effort: str | None = None,
+        active_chat_id: str | None = None,
+    ) -> AccountInfo:
+        """Persist per-account UI/session hints (active chat, default model/effort)."""
+        current = await self.get(account_key)
+        now = time.time()
+        updated = AccountInfo(
+            key=current.key,
+            provider=current.provider,
+            label=current.label,
+            enabled=current.enabled,
+            authenticated=current.authenticated,
+            requires_verification=current.requires_verification,
+            session_state=current.session_state,
+            reason=current.reason,
+            capabilities=current.capabilities,
+            active_chat_id=active_chat_id if active_chat_id is not None else current.active_chat_id,
+            default_model=default_model if default_model is not None else current.default_model,
+            default_effort=default_effort if default_effort is not None else current.default_effort,
+            updated_at=now,
+        )
+        self._account_cache[account_key] = updated
+        await self._db.execute(
+            """
+            UPDATE accounts
+            SET active_chat_id = ?, default_model = ?, default_effort = ?, updated_at = ?
+            WHERE key = ?
+            """,
+            (
+                updated.active_chat_id,
+                updated.default_model,
+                updated.default_effort,
+                now,
+                account_key,
+            ),
+        )
+        await self._events.emit(EventNames.ACCOUNT_UPDATED, account_key=account_key)
+        return updated
+
+    async def authenticate(self, account_key: str) -> AccountInfo:
+        """Run interactive or stored provider authentication and update session status."""
+        provider = await self.provider_for(account_key)
+        status = await provider.authenticate()
+        return await self._apply_session_status(account_key, status)
+
+    async def session_status(self, account_key: str) -> AccountInfo:
+        """Query current provider session status without emitting credentials."""
+        provider = await self.provider_for(account_key)
+        status = await provider.session_status()
+        return await self._apply_session_status(account_key, status)
+
+    async def forget_session(self, account_key: str) -> AccountInfo:
+        """Clear saved session snapshot both via provider and on disk."""
+        provider = await self.provider_for(account_key)
+        status = await provider.forget_session()
+        session_file = self._session_file(account_key)
+        if session_file.exists():
+            await asyncio.to_thread(session_file.unlink, True)
+        return await self._apply_session_status(account_key, status)
+
+    async def _apply_session_status(self, account_key: str, status: Any) -> AccountInfo:
+        current = await self.get(account_key)
+        state_val = status.state.value if hasattr(status.state, "value") else str(status.state)
+        authenticated = state_val == SessionState.AUTHENTICATED.value
+        requires_verification = state_val == SessionState.LOGIN_REQUIRED.value
+        updated = AccountInfo(
+            key=current.key,
+            provider=current.provider,
+            label=current.label,
+            enabled=current.enabled,
+            authenticated=authenticated,
+            requires_verification=requires_verification,
+            session_state=state_val,
+            reason=getattr(status, "reason", None),
+            capabilities=current.capabilities,
+            active_chat_id=current.active_chat_id,
+            default_model=current.default_model,
+            default_effort=current.default_effort,
+            updated_at=time.time(),
+        )
+        self._account_cache[account_key] = updated
+        await self._events.emit(
+            EventNames.ACCOUNT_AUTH_CHANGED,
+            account_key=account_key,
+            data={
+                "authenticated": authenticated,
+                "requires_verification": requires_verification,
+                "session_state": state_val,
+            },
+        )
+        return updated
+
+    async def remove(self, account_key: str) -> None:
+        """Delete an account, close its provider, remove session file and cascaded DB records."""
+        await self.get(account_key)
+        async with self._lock:
+            prov = self._providers.pop(account_key, None)
+            if prov is not None:
+                await prov.close()
+            self._account_cache.pop(account_key, None)
+            await self._db.execute("DELETE FROM accounts WHERE key = ?", (account_key,))
+            session_file = self._session_file(account_key)
+            if session_file.exists():
+                await asyncio.to_thread(session_file.unlink, True)
+        await self._events.emit(EventNames.ACCOUNT_REMOVED, account_key=account_key)
+
+    async def provider_for(self, account_key: str) -> AsyncWebAIProvider[Any, Any]:
+        """Return an open AsyncWebAIProvider for account_key or raise AccountAuthError."""
+        info = await self.get(account_key)
+        if not info.enabled:
+            raise AccountAuthError(f"Account is disabled: {account_key}", code="account_disabled")
+        existing = self._providers.get(account_key)
+        if existing is not None:
+            return existing
+        async with self._lock:
+            existing = self._providers.get(account_key)
+            if existing is not None:
+                return existing
+            await self._build_and_store_provider(
+                account_key=info.key,
+                provider_name=info.provider,
+                label=info.label,
+                enabled=info.enabled,
+                active_chat_id=info.active_chat_id,
+                default_model=info.default_model,
+                default_effort=info.default_effort,
+                open_provider=True,
+            )
+            return self._providers[account_key]
+
+    async def close(self) -> None:
+        """Close all open AsyncWebAIProvider instances deterministically."""
+        providers = list(self._providers.values())
+        self._providers.clear()
+        if providers:
+            await asyncio.gather(*(p.close() for p in providers), return_exceptions=True)
