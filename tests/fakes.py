@@ -137,10 +137,12 @@ class FakeOperation:
         response: Response,
         *,
         delay: float = 0.0,
+        wait_delay: float = 0.0,
     ) -> None:
         self._events = events
         self._response = response
         self._delay = delay
+        self._wait_delay = wait_delay
         self.cancelled = False
 
     async def stream(self) -> AsyncIterator[Any]:
@@ -152,6 +154,8 @@ class FakeOperation:
             yield item
 
     async def wait(self) -> Response:
+        if self._wait_delay > 0:
+            await asyncio.sleep(self._wait_delay)
         return self._response
 
     async def cancel(self) -> None:
@@ -298,7 +302,12 @@ class FakeResponsesCollection:
         )
         self._chat.by_id[resp_id] = resp
         self._chat.history.append(resp)
-        return FakeOperation(events, resp, delay=self._chat.provider.stream_delay)
+        return FakeOperation(
+            events,
+            resp,
+            delay=self._chat.provider.stream_delay,
+            wait_delay=self._chat.provider.wait_delay,
+        )
 
     async def edit(self, target: str, new_content: str, *, model: Any = None) -> FakeOperation:
         del target
@@ -328,7 +337,13 @@ class FakeChat:
         self.by_id: dict[str, Response] = {}
         self.responses = FakeResponsesCollection(self)
         self.download_calls: list[Any] = []
+        self.prepare_calls: int = 0
         self.deleted = False
+
+    async def prepare(self) -> None:
+        if self.provider.prepare_delay > 0:
+            await asyncio.sleep(self.provider.prepare_delay)
+        self.prepare_calls += 1
 
     async def rename(self, title: str) -> FakeChat:
         self.title = title
@@ -449,12 +464,16 @@ class FakeAsyncProvider:
         *,
         capabilities: tuple[Capability, ...] | None = None,
         stream_delay: float = 0.0,
+        wait_delay: float = 0.0,
+        prepare_delay: float = 0.0,
         list_delay: float = 0.0,
     ) -> None:
         self.account = account
         self.provider_type = account.provider
         self.capabilities = capabilities or tuple(Capability)
         self.stream_delay = stream_delay
+        self.wait_delay = wait_delay
+        self.prepare_delay = prepare_delay
         self.list_delay = list_delay
         self.opened = False
         self.closed = False
@@ -489,6 +508,8 @@ class FakeProviderRegistry:
     created: dict[str, FakeAsyncProvider] = field(default_factory=dict)
     capabilities: tuple[Capability, ...] | None = None
     stream_delay: float = 0.0
+    wait_delay: float = 0.0
+    prepare_delay: float = 0.0
     list_delay: float = 0.0
 
     def __call__(self, account: Any) -> Any:
@@ -496,6 +517,8 @@ class FakeProviderRegistry:
             account,
             capabilities=self.capabilities,
             stream_delay=self.stream_delay,
+            wait_delay=self.wait_delay,
+            prepare_delay=self.prepare_delay,
             list_delay=self.list_delay,
         )
         self.created[str(account.id)] = prov

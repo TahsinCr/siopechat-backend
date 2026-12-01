@@ -6,17 +6,22 @@ from siopechat_backend import (
     AccountInfo,
     AppSettings,
     ArtifactRecord,
+    BrowserProfileInfo,
     ChatPage,
     ChatSummary,
     ChatWindow,
     DownloadRecord,
     FilePreview,
+    MessageMetrics,
     MessageRecord,
     ModelInfo,
     ProjectRecord,
+    SearchResult,
     SiopeBackend,
     StreamUpdate,
+    TagRecord,
     UpdateInfo,
+    UserAttachmentRecord,
     WebAIProviderType,
     WebSearchTool,
 )
@@ -26,6 +31,7 @@ async def verify_contracts() -> None:
     async with SiopeBackend.open() as backend:
         settings: AppSettings = await backend.settings.update(language="tr")
         accounts: tuple[AccountInfo, ...] = await backend.accounts.list()
+        profiles: tuple[BrowserProfileInfo, ...] = backend.accounts.list_browser_profiles()
         acc: AccountInfo = await backend.accounts.add_from_cookies(
             WebAIProviderType.CHATGPT,
             {"__Secure-next-auth.session-token": "dummy"},
@@ -36,16 +42,20 @@ async def verify_contracts() -> None:
         chat: ChatSummary = await backend.chats.create(acc.key, title="Demo")
         window: ChatWindow = await backend.chats.open(chat.id, limit=40)
         proj: ProjectRecord = await backend.projects.create(acc.key, "Proj")
+        tag: TagRecord = await backend.tags.set("summarize", "Summarize concisely")
+        hits: tuple[SearchResult, ...] = await backend.search.query("Demo")
 
         async for update in backend.messages.send(chat.id, "hi", tool=WebSearchTool()):
             upd: StreamUpdate = update
             if upd.message is not None:
                 msg: MessageRecord = upd.message
+                metrics: MessageMetrics | None = msg.metrics
+                u_atts: tuple[UserAttachmentRecord, ...] = msg.attachments
                 if msg.artifacts:
                     art: ArtifactRecord = msg.artifacts[0]
                     dl: DownloadRecord = await backend.downloads.download_artifact(chat.id, art)
                     preview: FilePreview = await backend.downloads.read_preview(dl.path)
-                    _ = preview.language
+                    _ = (preview.language, metrics, u_atts)
 
         upd_info: UpdateInfo = await backend.updater.check_update(current_version="0.1.0")
-        _ = (settings, accounts, models, page, window, proj, upd_info)
+        _ = (settings, accounts, profiles, models, page, window, proj, tag, hits, upd_info)
