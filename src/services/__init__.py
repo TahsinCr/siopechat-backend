@@ -6,7 +6,9 @@ from .downloads import DownloadsService
 from .messages import MessagesService
 from .models import ModelsService
 from .projects import ProjectsService
+from .search import SearchService
 from .settings import SettingsService
+from .tags import TagsService
 from .updater import UpdaterService
 
 __all__ = [
@@ -16,6 +18,8 @@ __all__ = [
     "MessagesService",
     "ModelsService",
     "ProjectsService",
+    "SearchService",
     "SettingsService",
+    "TagsService",
     "UpdaterService",
 ]

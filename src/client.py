@@ -17,7 +17,9 @@ from .services.downloads import DownloadsService
 from .services.messages import MessagesService
 from .services.models import ModelsService
 from .services.projects import ProjectsService
+from .services.search import SearchService
 from .services.settings import SettingsService
+from .services.tags import TagsService
 from .services.updater import JsonFetcher, UpdaterService
 from .storage.sqlite import AsyncSQLite
 
@@ -65,6 +67,8 @@ class SiopeBackend:
         messages: MessagesService,
         projects: ProjectsService,
         downloads: DownloadsService,
+        search: SearchService,
+        tags: TagsService,
         updater: UpdaterService,
     ) -> None:
         self.paths = paths
@@ -78,6 +82,8 @@ class SiopeBackend:
         self.messages = messages
         self.projects = projects
         self.downloads = downloads
+        self.search = search
+        self.tags = tags
         self.updater = updater
         self._closed = False
 
@@ -141,6 +147,8 @@ class SiopeBackend:
             )
             projects_service = ProjectsService(db, accounts_service, events)
             downloads_service = DownloadsService(db, paths, chats_service, events)
+            search_service = SearchService(db)
+            tags_service = TagsService(db, events)
             updater_service = UpdaterService(fetcher=update_fetcher)
 
             backend = cls(
@@ -155,6 +163,8 @@ class SiopeBackend:
                 messages=messages_service,
                 projects=projects_service,
                 downloads=downloads_service,
+                search=search_service,
+                tags=tags_service,
                 updater=updater_service,
             )
             if prepare_accounts:
