@@ -16,13 +16,24 @@ from ..storage.files import atomic_write_bytes, sanitize_filename
 from ..storage.sqlite import dumps_json, loads_json
 from ..types import (
     ArtifactRecord,
+    MessageMetrics,
     MessageRecord,
     PartKind,
     PartRecord,
     ResearchRecord,
     RoleLiteral,
     SourceRecord,
+    UserAttachmentRecord,
 )
+
+
+def estimate_tokens(text: str) -> int:
+    """Fast dependency-free token estimator for WebAI streams."""
+    if not text:
+        return 0
+    char_est = (len(text) + 3) // 4
+    word_est = int(len(text.split()) * 1.3)
+    return max(1, (char_est + word_est + 1) // 2)
 
 
 def extract_model_and_effort(model_obj: Any) -> tuple[str | None, str | None]:
@@ -269,6 +280,28 @@ def message_record_to_row(msg: MessageRecord) -> tuple[Any, ...]:
         if msg.research is not None
         else None
     )
+    metrics_payload = (
+        {
+            "duration_seconds": msg.metrics.duration_seconds,
+            "thinking_seconds": msg.metrics.thinking_seconds,
+            "token_count": msg.metrics.token_count,
+            "tokens_per_second": msg.metrics.tokens_per_second,
+            "is_token_estimated": msg.metrics.is_token_estimated,
+            "spark": list(msg.metrics.spark),
+        }
+        if msg.metrics is not None
+        else None
+    )
+    attachments_payload = [
+        {
+            "id": att.id,
+            "name": att.name,
+            "local_path": att.local_path,
+            "mime_type": att.mime_type,
+            "size_bytes": att.size_bytes,
+        }
+        for att in msg.attachments
+    ]
     return (
         msg.id,
         msg.chat_id,
@@ -283,6 +316,8 @@ def message_record_to_row(msg: MessageRecord) -> tuple[Any, ...]:
         msg.effort,
         dumps_json(list(msg.actions)),
         msg.created_at,
+        dumps_json(metrics_payload) if metrics_payload is not None else None,
+        dumps_json(attachments_payload),
     )
 
 
@@ -293,6 +328,15 @@ def row_to_message_record(row: sqlite3.Row) -> MessageRecord:
     raw_artifacts: Sequence[dict[str, Any]] = loads_json(row["artifacts_json"], default=[]) or []
     raw_research: dict[str, Any] | None = loads_json(row["research_json"], default=None)
     raw_actions: Sequence[str] = loads_json(row["actions_json"], default=[]) or []
+    row_keys = row.keys()
+    raw_metrics: dict[str, Any] | None = (
+        loads_json(row["metrics_json"], default=None) if "metrics_json" in row_keys else None
+    )
+    raw_user_att: Sequence[dict[str, Any]] = (
+        loads_json(row["user_attachments_json"], default=[])
+        if "user_attachments_json" in row_keys
+        else []
+    ) or []
 
     parts = tuple(
         PartRecord(
@@ -343,6 +387,28 @@ def row_to_message_record(row: sqlite3.Row) -> MessageRecord:
         if raw_research is not None
         else None
     )
+    user_attachments = tuple(
+        UserAttachmentRecord(
+            id=str(item.get("id", "")),
+            name=str(item.get("name", "attachment")),
+            local_path=item.get("local_path"),
+            mime_type=str(item.get("mime_type", "application/octet-stream")),
+            size_bytes=item.get("size_bytes"),
+        )
+        for item in raw_user_att
+    )
+    metrics = (
+        MessageMetrics(
+            duration_seconds=float(raw_metrics.get("duration_seconds", 0.0)),
+            thinking_seconds=raw_metrics.get("thinking_seconds"),
+            token_count=int(raw_metrics.get("token_count", 0)),
+            tokens_per_second=float(raw_metrics.get("tokens_per_second", 0.0)),
+            is_token_estimated=bool(raw_metrics.get("is_token_estimated", True)),
+            spark=tuple(float(v) for v in (raw_metrics.get("spark") or ())),
+        )
+        if raw_metrics is not None
+        else None
+    )
     raw_role = str(row["role"])
     role: RoleLiteral = (
         raw_role if raw_role in {"user", "assistant", "system", "tool"} else "assistant"
@@ -356,7 +422,9 @@ def row_to_message_record(row: sqlite3.Row) -> MessageRecord:
         parts=parts,
         sources=sources,
         artifacts=artifacts,
+        attachments=user_attachments,
         research=research,
+        metrics=metrics,
         model=row["model"],
         effort=row["effort"],
         actions=tuple(str(a) for a in raw_actions),

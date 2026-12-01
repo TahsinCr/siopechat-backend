@@ -70,6 +70,20 @@ class AccountAuthError(BackendError):
         BackendError.__init__(self, message, code=code)
 
 
+class DuplicateSessionError(BackendError):
+    """Raised when importing credentials that match an existing account of the same provider."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        existing_account_key: str,
+        code: str = "duplicate_session",
+    ) -> None:
+        BackendError.__init__(self, message, code=code)
+        self.existing_account_key = existing_account_key
+
+
 class StorageError(BackendError):
     """Raised on SQLite, filesystem, or path-security failures."""
 
@@ -208,6 +222,66 @@ class ResearchRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class BrowserProfileInfo:
+    """Detected local browser profile metadata for multi-account cookie imports."""
+
+    family: str
+    cookie_backend: str
+    cookies_path: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UserAttachmentRecord:
+    """Metadata for a user-uploaded file attached to a prompt turn."""
+
+    id: str
+    name: str
+    local_path: str | None = None
+    mime_type: str = "application/octet-stream"
+    size_bytes: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MessageMetrics:
+    """Timing and token throughput metrics (estimated for WebAI, exact for API)."""
+
+    duration_seconds: float = 0.0
+    thinking_seconds: float | None = None
+    token_count: int = 0
+    tokens_per_second: float = 0.0
+    is_token_estimated: bool = True
+    spark: tuple[float, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TagRecord:
+    """User-defined reusable @tag key-value macro."""
+
+    name: str
+    value: str
+    updated_at: float = 0.0
+
+
+SearchScope = Literal["all", "chats", "messages", "artifacts", "sources"]
+SearchResultKind = Literal["chat", "message", "artifact", "source"]
+
+
+@dataclass(frozen=True, slots=True)
+class SearchResult:
+    """Unified SQLite search hit across chats, messages, artifacts, and sources."""
+
+    kind: SearchResultKind
+    id: str
+    title: str
+    snippet: str = ""
+    chat_id: str | None = None
+    message_id: str | None = None
+    ordinal: int | None = None
+    url: str | None = None
+    local_path: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class MessageRecord:
     """Normalized message stored per ordinal inside a chat."""
 
@@ -219,7 +293,9 @@ class MessageRecord:
     parts: tuple[PartRecord, ...] = ()
     sources: tuple[SourceRecord, ...] = ()
     artifacts: tuple[ArtifactRecord, ...] = ()
+    attachments: tuple[UserAttachmentRecord, ...] = ()
     research: ResearchRecord | None = None
+    metrics: MessageMetrics | None = None
     model: str | None = None
     effort: str | None = None
     actions: tuple[str, ...] = ()
@@ -295,6 +371,11 @@ class StreamUpdate:
     research: ResearchRecord | None = None
     progress_message: str | None = None
     message: MessageRecord | None = None
+    duration_seconds: float | None = None
+    thinking_seconds: float | None = None
+    token_count: int | None = None
+    tokens_per_second: float | None = None
+    is_token_estimated: bool = True
     error: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
 

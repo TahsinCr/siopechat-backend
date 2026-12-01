@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _V1_DDL = (
     """
@@ -104,5 +104,30 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
                 ("1",),
             )
             current_version = 1
+
+        if current_version < 2:
+            existing_cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "metrics_json" not in existing_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN metrics_json TEXT")
+            if "user_attachments_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE messages ADD COLUMN user_attachments_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tags (
+                    name TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL DEFAULT 0.0
+                )
+                """
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                ("2",),
+            )
+            current_version = 2
 
     return current_version
