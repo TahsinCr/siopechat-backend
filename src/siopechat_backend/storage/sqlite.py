@@ -1,0 +1,168 @@
+"""Single-worker-thread AsyncSQLite storage engine with WAL mode and orjson helpers."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, TypeVar
+
+import orjson
+
+from ..types import StorageError
+from .files import ensure_private_file
+from .schema import apply_migrations
+
+_T = TypeVar("_T")
+
+
+def dumps_json(value: Any) -> str:
+    """Serialize Python structures to compact UTF-8 JSON using orjson."""
+    return orjson.dumps(value).decode("utf-8")
+
+
+def loads_json(raw: str | bytes | None, *, default: Any = None) -> Any:
+    """Deserialize JSON text/bytes safely, falling back to default on empty input."""
+    if raw is None or raw == "" or raw == b"":
+        return default
+    return orjson.loads(raw)
+
+
+class AsyncSQLite:
+    """All SQLite I/O serialized on one dedicated worker thread so the event loop never blocks."""
+
+    def __init__(self, db_path: Path, *, cache_kib: int = 8000) -> None:
+        self._db_path = db_path
+        self._cache_kib = cache_kib
+        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="siopechat-sqlite",
+        )
+        self._conn: sqlite3.Connection | None = None
+        self._closed = False
+        self._schema_version = 0
+
+    @property
+    def db_path(self) -> Path:
+        """Path to the SQLite database file."""
+        return self._db_path
+
+    @property
+    def schema_version(self) -> int:
+        """Current migrated schema version."""
+        return self._schema_version
+
+    @property
+    def is_open(self) -> bool:
+        """Return whether the database connection is open."""
+        return self._conn is not None and not self._closed
+
+    async def open(self) -> AsyncSQLite:
+        """Open the SQLite connection on the dedicated worker thread and apply pragmas/schema."""
+        if self.is_open:
+            return self
+        if self._closed or self._executor is None:
+            raise StorageError("AsyncSQLite cannot be reopened after close()", code="sqlite_closed")
+        self._schema_version = await self.run(self._open_sync)
+        return self
+
+    def _open_sync(self) -> int:
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            str(self._db_path),
+            timeout=5.0,
+            isolation_level=None,
+            check_same_thread=True,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute(f"PRAGMA cache_size=-{abs(self._cache_kib)}")
+        conn.execute("PRAGMA foreign_keys=ON")
+        version = apply_migrations(conn)
+        self._conn = conn
+        ensure_private_file(self._db_path, mode=0o600)
+        return version
+
+    async def run(self, fn: Callable[..., _T], *args: Any) -> _T:
+        """Execute a synchronous callable on the dedicated SQLite worker thread."""
+        if self._closed or self._executor is None:
+            raise StorageError("AsyncSQLite is closed", code="sqlite_closed")
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, fn, *args)
+
+    async def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
+        """Run a write statement inside a transaction and return affected row count."""
+        return await self.run(self._execute_sync, sql, params)
+
+    def _execute_sync(self, sql: str, params: Sequence[Any]) -> int:
+        conn = self._require_conn()
+        with conn:
+            cursor = conn.execute(sql, params)
+            return cursor.rowcount
+
+    async def execute_many(self, sql: str, seq_of_params: Sequence[Sequence[Any]]) -> int:
+        """Run a parameterized batch write inside one transaction."""
+        return await self.run(self._execute_many_sync, sql, seq_of_params)
+
+    def _execute_many_sync(self, sql: str, seq_of_params: Sequence[Sequence[Any]]) -> int:
+        conn = self._require_conn()
+        with conn:
+            cursor = conn.executemany(sql, seq_of_params)
+            return cursor.rowcount
+
+    async def fetch_one(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
+        """Fetch zero or one row cleanly."""
+        return await self.run(self._fetch_one_sync, sql, params)
+
+    def _fetch_one_sync(self, sql: str, params: Sequence[Any]) -> sqlite3.Row | None:
+        conn = self._require_conn()
+        return conn.execute(sql, params).fetchone()
+
+    async def fetch_all(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        """Fetch all matching rows."""
+        return await self.run(self._fetch_all_sync, sql, params)
+
+    def _fetch_all_sync(self, sql: str, params: Sequence[Any]) -> list[sqlite3.Row]:
+        conn = self._require_conn()
+        return conn.execute(sql, params).fetchall()
+
+    async def transaction(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+        """Run an atomic multi-statement unit of work inside one SQLite transaction."""
+
+        def _tx() -> _T:
+            conn = self._require_conn()
+            with conn:
+                return fn(conn)
+
+        return await self.run(_tx)
+
+    async def close(self) -> None:
+        """Checkpoint WAL, close the SQLite connection on its owning thread, and join the worker."""
+        if self._closed:
+            return
+        executor = self._executor
+        self._closed = True
+        if executor is not None:
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(executor, self._close_sync)
+            executor.shutdown(wait=True)
+            self._executor = None
+
+    def _close_sync(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            self._conn.close()
+            self._conn = None
+
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise StorageError("AsyncSQLite has not been opened", code="sqlite_not_open")
+        return self._conn

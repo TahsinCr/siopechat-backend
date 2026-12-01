@@ -1,0 +1,108 @@
+"""SQLite schema version and transactional migrations."""
+
+from __future__ import annotations
+
+import sqlite3
+
+SCHEMA_VERSION = 1
+
+_V1_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS accounts (
+        key TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        label TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        active_chat_id TEXT,
+        default_model TEXT,
+        default_effort TEXT,
+        updated_at REAL NOT NULL DEFAULT 0.0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        account_key TEXT NOT NULL REFERENCES accounts(key) ON DELETE CASCADE,
+        remote_id TEXT,
+        name TEXT NOT NULL,
+        instructions TEXT NOT NULL DEFAULT '',
+        updated_at REAL NOT NULL DEFAULT 0.0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_projects_account ON projects(account_key)",
+    """
+    CREATE TABLE IF NOT EXISTS chats (
+        id TEXT PRIMARY KEY,
+        account_key TEXT NOT NULL REFERENCES accounts(key) ON DELETE CASCADE,
+        remote_id TEXT,
+        title TEXT NOT NULL,
+        project_id TEXT,
+        updated_at REAL NOT NULL DEFAULT 0.0,
+        synced_at REAL NOT NULL DEFAULT 0.0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_chats_account_updated ON chats(account_key, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_chats_project ON chats(project_id)",
+    """
+    CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+        ordinal INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        text TEXT NOT NULL,
+        parts_json TEXT NOT NULL DEFAULT '[]',
+        sources_json TEXT NOT NULL DEFAULT '[]',
+        artifacts_json TEXT NOT NULL DEFAULT '[]',
+        research_json TEXT,
+        model TEXT,
+        effort TEXT,
+        actions_json TEXT NOT NULL DEFAULT '[]',
+        created_at REAL NOT NULL DEFAULT 0.0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_messages_chat_ordinal ON messages(chat_id, ordinal)",
+    """
+    CREATE TABLE IF NOT EXISTS downloads (
+        id TEXT PRIMARY KEY,
+        account_key TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        name TEXT NOT NULL,
+        path TEXT NOT NULL,
+        mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'completed',
+        error TEXT,
+        created_at REAL NOT NULL DEFAULT 0.0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_downloads_created ON downloads(created_at DESC)",
+)
+
+
+def apply_migrations(conn: sqlite3.Connection) -> int:
+    """Create or migrate the SQLite schema inside a single transaction on the worker thread."""
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    current_version = int(row[0]) if row is not None else 0
+
+    if current_version >= SCHEMA_VERSION:
+        return current_version
+
+    with conn:
+        if current_version < 1:
+            for statement in _V1_DDL:
+                conn.execute(statement)
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                ("1",),
+            )
+            current_version = 1
+
+    return current_version
