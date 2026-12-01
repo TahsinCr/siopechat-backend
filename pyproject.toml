@@ -56,14 +56,15 @@ select = ["E4", "E7", "E9", "F", "I"]
 known-first-party = ["siopechat_backend"]
 
 [tool.setuptools]
-package-dir = {"" = "src"}
+package-dir = {"siopechat_backend" = "src"}
+packages = [
+    "siopechat_backend",
+    "siopechat_backend.services",
+    "siopechat_backend.storage",
+]
 
 [tool.setuptools.dynamic]
 version = {attr = "siopechat_backend.__version__"}
-
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["siopechat_backend*"]
 
 [tool.setuptools.package-data]
 siopechat_backend = ["py.typed"]

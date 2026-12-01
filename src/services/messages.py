@@ -115,11 +115,20 @@ class MessagesService:
 
         if ctx.tool is not None:
             info = await self._accounts.get(summary.account_key)
-            if isinstance(ctx.tool, WebSearchTool) and Capability.WEB_SEARCH.value not in info.capabilities:
+            if (
+                isinstance(ctx.tool, WebSearchTool)
+                and Capability.WEB_SEARCH.value not in info.capabilities
+            ):
                 raise UnsupportedFeatureError("Account does not support WebSearchTool")
-            if isinstance(ctx.tool, ImageGenerationTool) and Capability.IMAGE_GENERATION.value not in info.capabilities:
+            if (
+                isinstance(ctx.tool, ImageGenerationTool)
+                and Capability.IMAGE_GENERATION.value not in info.capabilities
+            ):
                 raise UnsupportedFeatureError("Account does not support ImageGenerationTool")
-            if isinstance(ctx.tool, DeepResearchTool) and Capability.DEEP_RESEARCH.value not in info.capabilities:
+            if (
+                isinstance(ctx.tool, DeepResearchTool)
+                and Capability.DEEP_RESEARCH.value not in info.capabilities
+            ):
                 raise UnsupportedFeatureError("Account does not support DeepResearchTool")
         return ctx
 
@@ -170,7 +179,9 @@ class MessagesService:
                 effort=effort,
                 attachments=attachments,
                 tool=tool,
-                tool_timeout=tool_timeout if tool_timeout is not None else self._default_tool_timeout,
+                tool_timeout=tool_timeout
+                if tool_timeout is not None
+                else self._default_tool_timeout,
             )
             await self._prepare_pipeline.run(ctx)
 
@@ -290,7 +301,9 @@ class MessagesService:
             async for event in op.stream():
                 if isinstance(event, ThinkingBegin):
                     _upsert_part(event.part_id, "thinking", text="")
-                    yield StreamUpdate(kind="thinking_begin", chat_id=chat_id, part_id=event.part_id)
+                    yield StreamUpdate(
+                        kind="thinking_begin", chat_id=chat_id, part_id=event.part_id
+                    )
                 elif isinstance(event, ThinkingDelta):
                     _upsert_part(event.part_id, "thinking", delta=event.delta)
                     yield StreamUpdate(
@@ -357,10 +370,14 @@ class MessagesService:
                             status="waiting_for_approval",
                             plan_id=getattr(event.plan, "plan_id", None),
                             plan_title=getattr(event.plan, "title", None),
-                            plan_steps=tuple(str(s) for s in (getattr(event.plan, "steps", None) or ())),
+                            plan_steps=tuple(
+                                str(s) for s in (getattr(event.plan, "steps", None) or ())
+                            ),
                             countdown_seconds=getattr(event.plan, "countdown_seconds", None),
                         )
-                    yield StreamUpdate(kind="research_plan", chat_id=chat_id, research=latest_research)
+                    yield StreamUpdate(
+                        kind="research_plan", chat_id=chat_id, research=latest_research
+                    )
                 elif isinstance(event, ResearchProgressEvent):
                     latest_research = research_to_record(event.state)
                     yield StreamUpdate(
@@ -384,9 +401,15 @@ class MessagesService:
             )
             effort_final = effort_id or fallback_effort
 
-            final_text = str(getattr(final_response, "text", None) or getattr(final_response, "content", "") or "")
+            final_text = str(
+                getattr(final_response, "text", None)
+                or getattr(final_response, "content", "")
+                or ""
+            )
             if not final_text:
-                final_text = "".join(parts_map[pid].text for pid in parts_order if parts_map[pid].kind == "text")
+                final_text = "".join(
+                    parts_map[pid].text for pid in parts_order if parts_map[pid].kind == "text"
+                )
 
             ordered_parts = tuple(parts_map[pid] for pid in parts_order)
             if not ordered_parts and final_response is not None:
@@ -400,12 +423,18 @@ class MessagesService:
             else:
                 if final_response is not None and getattr(final_response, "sources", None):
                     sources = [source_to_record(s) for s in final_response.sources]
-                if final_response is not None and getattr(final_response, "artifacts", None) and not artifacts:
+                if (
+                    final_response is not None
+                    and getattr(final_response, "artifacts", None)
+                    and not artifacts
+                ):
                     artifacts = [
                         artifact_to_record(a, self._paths.artifacts_dir)
                         for a in final_response.artifacts
                     ]
-                final_research = research_to_record(getattr(final_response, "research", None)) or latest_research
+                final_research = (
+                    research_to_record(getattr(final_response, "research", None)) or latest_research
+                )
                 msg_id = str(
                     getattr(final_response, "id", None)
                     or getattr(final_response, "remote_id", None)
@@ -413,7 +442,9 @@ class MessagesService:
                 )
                 actions: list[str] = ["retry"]
                 if final_research is not None:
-                    actions.extend(("start_research", "pause_research", "cancel_research", "wait_research"))
+                    actions.extend(
+                        ("start_research", "pause_research", "cancel_research", "wait_research")
+                    )
                 if artifacts:
                     actions.append("download")
                 assistant_record = MessageRecord(
@@ -526,11 +557,15 @@ class MessagesService:
                 role=cur.role,
                 text=str(getattr(target_resp, "text", None) or cur.text),
                 parts=cur.parts,
-                sources=tuple(source_to_record(s) for s in (getattr(target_resp, "sources", None) or ())) or cur.sources,
+                sources=tuple(
+                    source_to_record(s) for s in (getattr(target_resp, "sources", None) or ())
+                )
+                or cur.sources,
                 artifacts=tuple(
                     artifact_to_record(a, self._paths.artifacts_dir)
                     for a in (getattr(target_resp, "artifacts", None) or ())
-                ) or cur.artifacts,
+                )
+                or cur.artifacts,
                 research=research,
                 model=cur.model,
                 effort=cur.effort,

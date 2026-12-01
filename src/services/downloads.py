@@ -92,9 +92,14 @@ class DownloadsService:
         for root in allowed_roots:
             if resolved == root or root in resolved.parents:
                 if candidate.is_symlink():
-                    raise StorageError(f"Refusing symlink preview/removal: {candidate}", code="unsafe_symlink")
+                    raise StorageError(
+                        f"Refusing symlink preview/removal: {candidate}", code="unsafe_symlink"
+                    )
                 return resolved
-        raise StorageError(f"Path outside managed downloads/artifacts directories: {candidate}", code="path_traversal")
+        raise StorageError(
+            f"Path outside managed downloads/artifacts directories: {candidate}",
+            code="path_traversal",
+        )
 
     async def download_artifact(
         self,
@@ -105,7 +110,9 @@ class DownloadsService:
     ) -> DownloadRecord:
         """Download remote artifact via webaiprovider or copy offloaded inline artifact into downloads_dir."""
         summary, handle = await self._chats.ensure_handle(chat_id)
-        art_name = filename or str(getattr(artifact, "name", None) or getattr(artifact, "id", "artifact"))
+        art_name = filename or str(
+            getattr(artifact, "name", None) or getattr(artifact, "id", "artifact")
+        )
         art_title = str(getattr(artifact, "title", None) or art_name)
         mime_type = str(getattr(artifact, "mime_type", None) or "application/octet-stream")
         target = safe_join(self._paths.downloads_dir, art_name, unique=True)
@@ -119,9 +126,15 @@ class DownloadsService:
                 src_resolved = self._assert_managed_path(Path(str(local_src)))
                 payload = await asyncio.to_thread(src_resolved.read_bytes)
             elif inline_content is not None:
-                payload = inline_content.encode("utf-8") if isinstance(inline_content, str) else bytes(inline_content)
+                payload = (
+                    inline_content.encode("utf-8")
+                    if isinstance(inline_content, str)
+                    else bytes(inline_content)
+                )
             else:
-                raw_target = getattr(artifact, "download_url", None) or getattr(artifact, "id", None)
+                raw_target = getattr(artifact, "download_url", None) or getattr(
+                    artifact, "id", None
+                )
                 if isinstance(artifact, ArtifactRecord):
                     if raw_target is None:
                         raise ValidationError("ArtifactRecord has no download_url or id")
@@ -197,7 +210,9 @@ class DownloadsService:
             ),
         )
 
-    async def list_downloads(self, *, limit: int = 100, offset: int = 0) -> tuple[DownloadRecord, ...]:
+    async def list_downloads(
+        self, *, limit: int = 100, offset: int = 0
+    ) -> tuple[DownloadRecord, ...]:
         """Return download history records ordered newest first."""
         rows = await self._db.fetch_all(
             "SELECT * FROM downloads ORDER BY created_at DESC LIMIT ? OFFSET ?",
@@ -345,8 +360,13 @@ class DownloadsService:
                         "text": m.text,
                         "model": m.model,
                         "effort": m.effort,
-                        "sources": [{"url": s.url, "title": s.title, "cited": s.cited} for s in m.sources],
-                        "artifacts": [{"id": a.id, "name": a.name, "local_path": a.local_path} for a in m.artifacts],
+                        "sources": [
+                            {"url": s.url, "title": s.title, "cited": s.cited} for s in m.sources
+                        ],
+                        "artifacts": [
+                            {"id": a.id, "name": a.name, "local_path": a.local_path}
+                            for a in m.artifacts
+                        ],
                     }
                     for m in messages
                 ],

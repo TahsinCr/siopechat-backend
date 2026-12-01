@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import sys
 import unittest
 from pathlib import Path
 
 
 def main() -> int:
     project_root = Path(__file__).resolve().parent
-    src_dir = str(project_root / "src")
-    if src_dir not in sys.path:
-        sys.path.insert(0, src_dir)
     suite = unittest.defaultTestLoader.discover(
         start_dir=str(project_root / "tests"),
         pattern="test_*.py",

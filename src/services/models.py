@@ -84,7 +84,9 @@ class ModelsService:
                 f"Account {account_key} does not expose a models collection",
                 code="models_unsupported",
             )
-        if Capability.MODELS.value not in info.capabilities and not hasattr(models_collection, "list"):
+        if Capability.MODELS.value not in info.capabilities and not hasattr(
+            models_collection, "list"
+        ):
             raise UnsupportedFeatureError(
                 f"Account {account_key} does not support model discovery",
                 code="models_unsupported",
