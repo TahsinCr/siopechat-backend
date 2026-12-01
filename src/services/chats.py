@@ -59,6 +59,7 @@ class ChatsService:
         self._default_window_size = max(1, default_window_size)
         self._sync_coordinator = AsyncLatestTaskCoordinator()
         self._evict_scope = AsyncTaskScope(max_pending=64)
+        self._prepare_tasks: dict[str, asyncio.Task[None]] = {}
         self._closing = False
         self._open_chats: BoundedLRUCache[str, _OpenChatState] = BoundedLRUCache(
             max(1, max_open_chats),
@@ -353,6 +354,7 @@ class ChatsService:
         limit: int | None = None,
         before_ordinal: int | None = None,
         refresh: bool = False,
+        auto_prepare: bool = True,
     ) -> ChatWindow:
         """Open a chat window of at most `limit` messages without retaining history in L1."""
         page_limit = self._default_window_size if limit is None else max(1, int(limit))
@@ -367,6 +369,8 @@ class ChatsService:
                 filtered = list(pool)
             has_older = len(filtered) > page_limit
             window = tuple(filtered[-page_limit:])
+            if auto_prepare:
+                self.schedule_prepare(chat_id)
             return ChatWindow(
                 chat=summary,
                 messages=window,
@@ -392,6 +396,8 @@ class ChatsService:
         has_older = len(rows) > page_limit
         selected_rows = list(reversed(rows[:page_limit]))
         messages = tuple(row_to_message_record(r) for r in selected_rows)
+        if auto_prepare:
+            self.schedule_prepare(chat_id)
         return ChatWindow(
             chat=summary,
             messages=messages,
@@ -400,6 +406,35 @@ class ChatsService:
             newest_ordinal=messages[-1].ordinal if messages else None,
             from_cache=from_cache,
         )
+
+    def schedule_prepare(self, chat_id: str) -> None:
+        """Schedule a deduplicated non-blocking chat.prepare() warmup in background."""
+        if self._closing:
+            return
+        existing = self._prepare_tasks.get(chat_id)
+        if existing is not None and not existing.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if loop.is_closed():
+            return
+        task = loop.create_task(self.prepare(chat_id), name=f"prepare-{chat_id}")
+        self._prepare_tasks[chat_id] = task
+        task.add_done_callback(lambda _t, cid=chat_id: self._prepare_tasks.pop(cid, None))
+
+    async def prepare(self, chat_id: str) -> None:
+        """Warm up provider session state via AsyncChat.prepare() when supported."""
+        try:
+            _summary, handle = await self.ensure_handle(chat_id)
+            prep = getattr(handle, "prepare", None)
+            if callable(prep):
+                res = prep()
+                if asyncio.iscoroutine(res):
+                    await res
+        except Exception:
+            pass
 
     async def _fetch_message_rows(
         self,
@@ -472,8 +507,9 @@ class ChatsService:
                     """
                     INSERT OR REPLACE INTO messages(
                         id, chat_id, ordinal, role, text, parts_json, sources_json,
-                        artifacts_json, research_json, model, effort, actions_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        artifacts_json, research_json, model, effort, actions_json,
+                        created_at, metrics_json, user_attachments_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [message_record_to_row(m) for m in records],
                 )
@@ -517,8 +553,9 @@ class ChatsService:
                 """
                 INSERT OR REPLACE INTO messages(
                     id, chat_id, ordinal, role, text, parts_json, sources_json,
-                    artifacts_json, research_json, model, effort, actions_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    artifacts_json, research_json, model, effort, actions_json,
+                    created_at, metrics_json, user_attachments_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [message_record_to_row(m) for m in messages],
             )
@@ -711,8 +748,13 @@ class ChatsService:
         return updated
 
     async def close(self) -> None:
-        """Cancel background sync tasks and release all L1 open chats cleanly."""
+        """Cancel background sync/prepare tasks and release all L1 open chats cleanly."""
         self._closing = True
+        for task in list(self._prepare_tasks.values()):
+            task.cancel()
+        if self._prepare_tasks:
+            await asyncio.gather(*self._prepare_tasks.values(), return_exceptions=True)
+        self._prepare_tasks.clear()
         self._open_chats.clear()
         await self._sync_coordinator.aclose()
         await self._evict_scope.aclose()

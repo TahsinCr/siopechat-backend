@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import re
 import time
@@ -10,8 +11,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import orjson
 from webaiprovider import AsyncWebAIProvider, WebAIAccount, WebAIProviderType
-from webaiprovider.accounts import FileCredentialStore, SessionState
+from webaiprovider.accounts import FileCredentialStore, SessionState, list_profiles
 
 from ..events import BackendEventDispatcher, EventNames
 from ..paths import AppPaths
@@ -20,6 +22,8 @@ from ..storage.sqlite import AsyncSQLite
 from ..types import (
     AccountAuthError,
     AccountInfo,
+    BrowserProfileInfo,
+    DuplicateSessionError,
     NotFoundError,
     ValidationError,
 )
@@ -215,6 +219,55 @@ class AccountsService:
         await asyncio.gather(*(_prep(item) for item in enabled_accounts), return_exceptions=False)
         return await self.list()
 
+    def _session_fingerprint(self, payload: dict[str, Any]) -> str:
+        raw = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
+        return hashlib.sha256(raw).hexdigest()
+
+    async def _check_duplicate_session(
+        self,
+        *,
+        account_key: str,
+        provider_name: str,
+        payload: dict[str, Any],
+        allow_duplicate: bool,
+    ) -> None:
+        if allow_duplicate or not payload:
+            return
+        fp = self._session_fingerprint(payload)
+        rows = await self._db.fetch_all(
+            "SELECT key FROM accounts WHERE provider = ? AND key != ?",
+            (provider_name, account_key),
+        )
+        for row in rows:
+            other_key = str(row["key"])
+            other_file = self._session_file(other_key)
+            if not other_file.exists():
+                continue
+            try:
+                other_payload = await asyncio.to_thread(FileCredentialStore(other_file).load)
+            except Exception:
+                continue
+            if self._session_fingerprint(other_payload) == fp:
+                raise DuplicateSessionError(
+                    f"Imported session matches existing account '{other_key}'",
+                    existing_account_key=other_key,
+                )
+
+    def list_browser_profiles(self) -> tuple[BrowserProfileInfo, ...]:
+        """Return detected local browser cookie profiles without reading secret cookie values."""
+        try:
+            profiles = list_profiles()
+        except Exception:
+            return ()
+        return tuple(
+            BrowserProfileInfo(
+                family=str(getattr(p, "family", "unknown")),
+                cookie_backend=str(getattr(p, "cookie_backend", "unknown")),
+                cookies_path=str(p.cookies) if getattr(p, "cookies", None) else None,
+            )
+            for p in profiles
+        )
+
     async def add_from_browser(
         self,
         provider: WebAIProviderType | str,
@@ -223,6 +276,7 @@ class AccountsService:
         browser: str | None = None,
         default_model: str | None = None,
         default_effort: str | None = None,
+        allow_duplicate: bool = False,
     ) -> AccountInfo:
         """Import session cookies from a local browser via webaiprovider and persist account."""
         provider_name = _normalize_provider_name(provider)
@@ -239,6 +293,12 @@ class AccountsService:
                 name=label,
             )
             payload = await asyncio.to_thread(imported.store().load)
+            await self._check_duplicate_session(
+                account_key=account_key,
+                provider_name=provider_name,
+                payload=payload,
+                allow_duplicate=allow_duplicate,
+            )
             store = FileCredentialStore(session_file)
             await asyncio.to_thread(store.save, payload)
             if os.name == "posix" and session_file.exists():
@@ -260,6 +320,7 @@ class AccountsService:
         label: str = "default",
         default_model: str | None = None,
         default_effort: str | None = None,
+        allow_duplicate: bool = False,
     ) -> AccountInfo:
         """Register an account using cookie dict or cookie file path via webaiprovider."""
         provider_name = _normalize_provider_name(provider)
@@ -276,6 +337,12 @@ class AccountsService:
                 name=label,
             )
             payload = await asyncio.to_thread(imported.store().load)
+            await self._check_duplicate_session(
+                account_key=account_key,
+                provider_name=provider_name,
+                payload=payload,
+                allow_duplicate=allow_duplicate,
+            )
             store = FileCredentialStore(session_file)
             await asyncio.to_thread(store.save, payload)
             if os.name == "posix" and session_file.exists():
@@ -288,6 +355,67 @@ class AccountsService:
                 default_model=default_model,
                 default_effort=default_effort,
             )
+
+    async def update_credentials(
+        self,
+        account_key: str,
+        *,
+        browser: str | None = None,
+        cookies: dict[str, Any] | Path | str | None = None,
+        allow_duplicate: bool = False,
+    ) -> AccountInfo:
+        """Refresh cookies for an existing account from explicit cookies or local browser."""
+        current = await self.get(account_key)
+        session_file = self._session_file(account_key)
+
+        async with self._lock:
+            if cookies is not None:
+                imported = await asyncio.to_thread(
+                    WebAIAccount.from_cookies,
+                    current.provider,
+                    cookies,
+                    id=current.key,
+                    name=current.label,
+                )
+            else:
+                imported = await asyncio.to_thread(
+                    WebAIAccount.from_browser,
+                    current.provider,
+                    browser=browser,
+                    id=current.key,
+                    name=current.label,
+                )
+            payload = await asyncio.to_thread(imported.store().load)
+            await self._check_duplicate_session(
+                account_key=current.key,
+                provider_name=current.provider,
+                payload=payload,
+                allow_duplicate=allow_duplicate,
+            )
+            store = FileCredentialStore(session_file)
+            await asyncio.to_thread(store.save, payload)
+            if os.name == "posix" and session_file.exists():
+                os.chmod(session_file, 0o600)
+
+            existing_provider = self._providers.pop(account_key, None)
+            if existing_provider is not None:
+                await existing_provider.close()
+            updated = await self._build_and_store_provider(
+                account_key=current.key,
+                provider_name=current.provider,
+                label=current.label,
+                enabled=current.enabled,
+                active_chat_id=current.active_chat_id,
+                default_model=current.default_model,
+                default_effort=current.default_effort,
+                open_provider=current.enabled,
+            )
+        await self._events.emit(
+            EventNames.ACCOUNT_AUTH_CHANGED,
+            account_key=account_key,
+            data={"updated_credentials": True, "authenticated": updated.authenticated},
+        )
+        return updated
 
     async def _persist_new_account(
         self,

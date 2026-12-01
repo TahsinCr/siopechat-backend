@@ -23,6 +23,7 @@ from ..types import (
     FilePreview,
     NotFoundError,
     StorageError,
+    UserAttachmentRecord,
     ValidationError,
 )
 from .chats import ChatsService
@@ -234,6 +235,70 @@ class DownloadsService:
             )
             for r in rows
         )
+
+    async def list_chat_attachments(self, chat_id: str) -> tuple[UserAttachmentRecord, ...]:
+        """Return all user-uploaded attachments recorded across turns in a chat."""
+        messages = await self._chats.get_all_messages(chat_id)
+        collected: list[UserAttachmentRecord] = []
+        for msg in messages:
+            collected.extend(msg.attachments)
+        return tuple(collected)
+
+    async def download_user_attachment(
+        self,
+        chat_id: str,
+        attachment_name: str,
+    ) -> DownloadRecord:
+        """Copy/export a previously uploaded user attachment cleanly into downloads_dir."""
+        summary = await self._chats.get_summary(chat_id)
+        attachments = await self.list_chat_attachments(chat_id)
+        match = next(
+            (
+                att
+                for att in reversed(attachments)
+                if att.name == attachment_name or att.id == attachment_name
+            ),
+            None,
+        )
+        if match is None:
+            raise NotFoundError(
+                f"Unknown chat attachment: {attachment_name}",
+                code="attachment_not_found",
+            )
+        if not match.local_path or not Path(match.local_path).exists():
+            raise NotFoundError(
+                f"Attachment file is no longer available locally: {match.name}",
+                code="attachment_file_missing",
+            )
+        src = Path(match.local_path).resolve()
+        if not src.is_file():
+            raise StorageError(
+                f"Attachment source is not a regular file: {src}", code="invalid_file"
+            )
+        payload = await asyncio.to_thread(src.read_bytes)
+        target = safe_join(self._paths.downloads_dir, match.name, unique=True)
+        await asyncio.to_thread(atomic_write_bytes, target, payload, mode=0o600)
+        record = DownloadRecord(
+            id=f"dl_{uuid.uuid4().hex[:12]}",
+            account_key=summary.account_key,
+            chat_id=chat_id,
+            title=match.name,
+            name=target.name,
+            path=str(target),
+            mime_type=match.mime_type,
+            size_bytes=len(payload),
+            state="completed",
+            error=None,
+            created_at=time.time(),
+        )
+        await self._persist_download(record)
+        await self._events.emit(
+            EventNames.DOWNLOAD_COMPLETED,
+            account_key=summary.account_key,
+            chat_id=chat_id,
+            data={"download_id": record.id, "size_bytes": record.size_bytes},
+        )
+        return record
 
     async def remove_download(self, download_id: str, *, delete_file: bool = False) -> None:
         """Delete a download entry and optionally remove its file if inside managed storage."""
