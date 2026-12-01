@@ -1,0 +1,188 @@
+"""Single async entry point (`SiopeBackend`) composing storage, events, and services."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Coroutine, Generator
+from types import TracebackType
+from typing import Any
+
+from flowcoord import AsyncTaskScope
+
+from .events import BackendEventDispatcher
+from .paths import AppPaths
+from .services.accounts import AccountsService, ProviderFactory
+from .services.chats import ChatsService
+from .services.downloads import DownloadsService
+from .services.messages import MessagesService
+from .services.models import ModelsService
+from .services.projects import ProjectsService
+from .services.settings import SettingsService
+from .services.updater import JsonFetcher, UpdaterService
+from .storage.sqlite import AsyncSQLite
+
+
+class _OpenBackendHandle:
+    """Dual-protocol handle supporting both `async with SiopeBackend.open()` and `await SiopeBackend.open()`."""
+
+    def __init__(self, coro: Coroutine[Any, Any, SiopeBackend]) -> None:
+        self._coro = coro
+        self._backend: SiopeBackend | None = None
+
+    def __await__(self) -> Generator[Any, None, SiopeBackend]:
+        return self._coro.__await__()
+
+    async def __aenter__(self) -> SiopeBackend:
+        self._backend = await self._coro
+        return self._backend
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+        if self._backend is not None:
+            await self._backend.close()
+            self._backend = None
+
+
+class SiopeBackend:
+    """Async embedded backend facade for SiopeChat clients (TUI, CLI, desktop, or API adapters)."""
+
+    def __init__(
+        self,
+        *,
+        paths: AppPaths,
+        db: AsyncSQLite,
+        events: BackendEventDispatcher,
+        task_scope: AsyncTaskScope,
+        settings: SettingsService,
+        accounts: AccountsService,
+        models: ModelsService,
+        chats: ChatsService,
+        messages: MessagesService,
+        projects: ProjectsService,
+        downloads: DownloadsService,
+        updater: UpdaterService,
+    ) -> None:
+        self.paths = paths
+        self.db = db
+        self.events = events
+        self._task_scope = task_scope
+        self.settings = settings
+        self.accounts = accounts
+        self.models = models
+        self.chats = chats
+        self.messages = messages
+        self.projects = projects
+        self.downloads = downloads
+        self.updater = updater
+        self._closed = False
+
+    @classmethod
+    def open(
+        cls,
+        root: str | os.PathLike[str] | None = None,
+        *,
+        downloads_dir: str | os.PathLike[str] | None = None,
+        provider_factory: ProviderFactory | None = None,
+        update_fetcher: JsonFetcher | None = None,
+        max_open_chats: int | None = None,
+        history_window_size: int | None = None,
+        prepare_accounts: bool = False,
+    ) -> _OpenBackendHandle:
+        """Open SQLite storage, load settings, initialize services, and manage lifecycle."""
+
+        async def _create() -> SiopeBackend:
+            paths = AppPaths.resolve(root, downloads_dir=downloads_dir).ensure()
+            events = BackendEventDispatcher()
+            task_scope = AsyncTaskScope(max_pending=128)
+            db = AsyncSQLite(paths.db_path)
+            await db.open()
+
+            settings_service = SettingsService(paths, events)
+            cfg = await settings_service.load()
+
+            effective_max_open = (
+                max_open_chats if max_open_chats is not None else cfg.max_open_chats
+            )
+            effective_window = (
+                history_window_size if history_window_size is not None else cfg.history_window_size
+            )
+
+            accounts_service = AccountsService(
+                db,
+                paths,
+                events,
+                provider_factory=provider_factory,
+            )
+            models_service = ModelsService(
+                accounts_service,
+                events,
+                ttl_seconds=cfg.model_cache_ttl_seconds,
+            )
+            chats_service = ChatsService(
+                db,
+                paths,
+                accounts_service,
+                events,
+                max_open_chats=effective_max_open,
+                default_window_size=effective_window,
+            )
+            messages_service = MessagesService(
+                paths,
+                accounts_service,
+                models_service,
+                chats_service,
+                events,
+                default_tool_timeout=cfg.tool_timeout_seconds,
+            )
+            projects_service = ProjectsService(db, accounts_service, events)
+            downloads_service = DownloadsService(db, paths, chats_service, events)
+            updater_service = UpdaterService(fetcher=update_fetcher)
+
+            backend = cls(
+                paths=paths,
+                db=db,
+                events=events,
+                task_scope=task_scope,
+                settings=settings_service,
+                accounts=accounts_service,
+                models=models_service,
+                chats=chats_service,
+                messages=messages_service,
+                projects=projects_service,
+                downloads=downloads_service,
+                updater=updater_service,
+            )
+            if prepare_accounts:
+                await accounts_service.prepare_enabled()
+            return backend
+
+        return _OpenBackendHandle(_create())
+
+    async def __aenter__(self) -> SiopeBackend:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
+        await self.close()
+
+    async def close(self) -> None:
+        """Deterministically cancel pending tasks, flush SQLite WAL, and release providers."""
+        if self._closed:
+            return
+        self._closed = True
+        await self.messages.close()
+        await self.chats.close()
+        await self.accounts.close()
+        await self._task_scope.aclose()
+        await self.events.close()
+        await self.db.close()
