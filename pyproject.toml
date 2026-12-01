@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "siopechat-backend"
+dynamic = ["version"]
+description = "Pure-asyncio application backend for SiopeChat powered by WebAI Provider"
+requires-python = ">=3.10"
+license = "GPL-3.0-only"
+license-files = ["LICENSE", "COPYRIGHT"]
+authors = [{name = "TahsinCr"}]
+readme = "README.md"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+]
+dependencies = [
+    "exceptiongroup>=1.2,<2; python_version < '3.11'",
+    "flowcoord>=1.0.0,<2",
+    "flowevent>=2.0.0,<3",
+    "flowpipeline>=1.0.0,<2",
+    "orjson>=3.10,<4",
+    "platformdirs>=4,<5",
+    "webai-provider>=2.1.2,<3",
+]
+
+[project.urls]
+Repository = "https://github.com/TahsinCr/siopechat-backend"
+Changelog = "https://github.com/TahsinCr/siopechat-backend/blob/main/CHANGELOG.md"
+Issues = "https://github.com/TahsinCr/siopechat-backend/issues"
+
+[project.optional-dependencies]
+dev = ["build>=1,<2", "ruff>=0.11,<1", "twine>=6,<8"]
+
+[dependency-groups]
+dev = ["build>=1,<2", "ruff>=0.11,<1", "twine>=6,<8"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+extend-exclude = [".serena"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["siopechat_backend"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.dynamic]
+version = {attr = "siopechat_backend.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["siopechat_backend*"]
+
+[tool.setuptools.package-data]
+siopechat_backend = ["py.typed"]
