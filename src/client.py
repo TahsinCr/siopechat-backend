@@ -127,6 +127,7 @@ class SiopeBackend:
             models_service = ModelsService(
                 accounts_service,
                 events,
+                db=db,
                 ttl_seconds=cfg.model_cache_ttl_seconds,
             )
             chats_service = ChatsService(

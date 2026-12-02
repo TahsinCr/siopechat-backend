@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _V1_DDL = (
     """
@@ -129,5 +129,21 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
                 ("2",),
             )
             current_version = 2
+
+        if current_version < 3:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS model_cache (
+                    account_key TEXT PRIMARY KEY REFERENCES accounts(key) ON DELETE CASCADE,
+                    payload_json TEXT NOT NULL,
+                    updated_at REAL NOT NULL DEFAULT 0.0
+                )
+                """
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                ("3",),
+            )
+            current_version = 3
 
     return current_version

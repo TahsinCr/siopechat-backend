@@ -2,28 +2,32 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from webaiprovider import Capability
 
 from ..events import BackendEventDispatcher, EventNames
 from ..storage.cache import TTLCache
+from ..storage.sqlite import AsyncSQLite, dumps_json, loads_json
 from ..types import EffortOption, ModelInfo, UnsupportedFeatureError
 from .accounts import AccountsService
 
 
 class ModelsService:
-    """Normalizes provider.models without duplicating webaiprovider's AsyncSingleFlight."""
+    """Normalizes provider.models with L1 TTL + SQLite persistence."""
 
     def __init__(
         self,
         accounts: AccountsService,
         events: BackendEventDispatcher,
         *,
+        db: AsyncSQLite | None = None,
         ttl_seconds: float = 300.0,
     ) -> None:
         self._accounts = accounts
         self._events = events
+        self._db = db
         self._catalog_cache: TTLCache[str, tuple[ModelInfo, ...]] = TTLCache(
             ttl_seconds=ttl_seconds,
             max_entries=64,
@@ -69,12 +73,71 @@ class ModelsService:
             )
         return tuple(items)
 
+    async def _load_persisted(self, account_key: str) -> tuple[ModelInfo, ...] | None:
+        if self._db is None or not self._db.is_open:
+            return None
+        row = await self._db.fetch_one(
+            "SELECT payload_json FROM model_cache WHERE account_key = ?",
+            (account_key,),
+        )
+        if row is None:
+            return None
+        try:
+            raw = loads_json(row["payload_json"], default=[])
+            models = tuple(
+                ModelInfo(
+                    id=str(m["id"]),
+                    title=str(m["title"]),
+                    provider=str(m["provider"]),
+                    efforts=tuple(
+                        EffortOption(
+                            id=str(e["id"]),
+                            name=str(e["name"]),
+                            rank=int(e.get("rank", 0)),
+                        )
+                        for e in m.get("efforts", ())
+                    ),
+                    default_effort=m.get("default_effort"),
+                    rank=int(m.get("rank", 0)),
+                )
+                for m in raw
+            )
+            return models or None
+        except Exception:
+            return None
+
+    async def _save_persisted(self, account_key: str, models: tuple[ModelInfo, ...]) -> None:
+        if self._db is None or not self._db.is_open:
+            return
+        payload = dumps_json(
+            [
+                {
+                    "id": m.id,
+                    "title": m.title,
+                    "provider": m.provider,
+                    "default_effort": m.default_effort,
+                    "rank": m.rank,
+                    "efforts": [{"id": e.id, "name": e.name, "rank": e.rank} for e in m.efforts],
+                }
+                for m in models
+            ]
+        )
+        await self._db.execute(
+            "INSERT OR REPLACE INTO model_cache (account_key, payload_json, updated_at) "
+            "VALUES (?, ?, ?)",
+            (account_key, payload, time.time()),
+        )
+
     async def list(self, account_key: str, *, force_refresh: bool = False) -> tuple[ModelInfo, ...]:
-        """List normalized ModelInfo items using TTL L1 cache + webaiprovider's catalog."""
+        """List normalized ModelInfo items using L1 TTL cache, SQLite persistence, and remote."""
         if not force_refresh:
             cached = self._catalog_cache.get(account_key)
             if cached is not None:
                 return cached
+            persisted = await self._load_persisted(account_key)
+            if persisted is not None:
+                self._catalog_cache.put(account_key, persisted)
+                return persisted
 
         info = await self._accounts.get(account_key)
         provider = await self._accounts.provider_for(account_key)
@@ -95,6 +158,7 @@ class ModelsService:
         raw = await (models_collection.refresh() if force_refresh else models_collection.list())
         normalized = self._normalize_models(raw, info.provider)
         self._catalog_cache.put(account_key, normalized)
+        await self._save_persisted(account_key, normalized)
         if force_refresh:
             await self._events.emit(
                 EventNames.MODELS_REFRESHED,
