@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 RoleLiteral = Literal["user", "assistant", "system", "tool"]
-PartKind = Literal["thinking", "text"]
+PartKind = Literal["thinking", "text", "tool"]
 DownloadState = Literal["pending", "downloading", "completed", "failed"]
 ExportFormat = Literal["markdown", "json"]
 UpdateMethod = Literal["aur", "pacman", "uv_tool", "pipx", "pip", "git", "unknown"]
@@ -21,6 +21,7 @@ StreamEventKind = Literal[
     "text_delta",
     "text_replace",
     "text_end",
+    "tool",
     "source",
     "artifact",
     "research_plan",
@@ -171,11 +172,12 @@ class ChatSummary:
 
 @dataclass(frozen=True, slots=True)
 class PartRecord:
-    """Ordered thinking or text block within a message."""
+    """Ordered thinking, text, or tool block within a message."""
 
     id: str
     kind: PartKind
     text: str
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

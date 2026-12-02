@@ -9,7 +9,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-from webaiprovider import ResearchState, Response, Source, TextPart, ThinkingPart
+from webaiprovider import ResearchState, Response, Source, TextPart, ThinkingPart, ToolPart
 from webaiprovider.resources.response.artifact import Artifact
 
 from ..storage.files import atomic_write_bytes, sanitize_filename
@@ -144,15 +144,25 @@ def parts_to_records(
     if parts is not None:
         for index, part in enumerate(parts):
             kind: PartKind
+            meta: dict[str, Any] = {}
             if isinstance(part, ThinkingPart) or getattr(part, "kind", None) == "thinking":
                 kind = "thinking"
+            elif isinstance(part, ToolPart) or getattr(part, "kind", None) == "tool":
+                kind = "tool"
+                raw_meta = getattr(part, "metadata", None)
+                if isinstance(raw_meta, dict):
+                    meta = dict(raw_meta)
+                for attr in ("tool", "role", "content_type", "recipient"):
+                    val = getattr(part, attr, None)
+                    if val is not None and attr not in meta:
+                        meta[attr] = val
             elif isinstance(part, TextPart) or getattr(part, "kind", None) == "text":
                 kind = "text"
             else:
                 kind = "text"
             text = str(getattr(part, "text", None) or getattr(part, "content", "") or "")
             part_id = str(getattr(part, "id", None) or f"{kind}_{index}")
-            records.append(PartRecord(id=part_id, kind=kind, text=text))
+            records.append(PartRecord(id=part_id, kind=kind, text=text, metadata=meta))
     if not records and fallback_text:
         records.append(PartRecord(id="text_0", kind="text", text=fallback_text))
     return tuple(records)
@@ -341,8 +351,17 @@ def row_to_message_record(row: sqlite3.Row) -> MessageRecord:
     parts = tuple(
         PartRecord(
             id=str(item.get("id", f"part_{idx}")),
-            kind="thinking" if item.get("kind") == "thinking" else "text",
+            kind=(
+                "thinking"
+                if item.get("kind") == "thinking"
+                else "tool"
+                if item.get("kind") == "tool"
+                else "text"
+            ),
             text=str(item.get("text", "")),
+            metadata=dict(item.get("metadata") or {})
+            if isinstance(item.get("metadata"), dict)
+            else {},
         )
         for idx, item in enumerate(raw_parts)
     )

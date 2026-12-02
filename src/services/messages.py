@@ -32,6 +32,7 @@ from webaiprovider import (
     ThinkingDelta,
     ThinkingEnd,
     ThinkingReplace,
+    ToolEvent,
     VerificationBegin,
     WebSearchTool,
 )
@@ -573,6 +574,31 @@ class MessagesService:
                         tokens_per_second=m.tokens_per_second,
                         is_token_estimated=m.is_token_estimated,
                         metadata={"spark": list(m.spark)},
+                    )
+                elif isinstance(event, ToolEvent):
+                    pid = event.part_id or f"tool_{len(parts_order)}"
+                    tool_meta = {
+                        "tool": event.tool,
+                        "role": event.role,
+                        "content_type": event.content_type,
+                        "recipient": event.recipient,
+                        **dict(event.metadata),
+                    }
+                    if pid not in parts_map:
+                        parts_order.append(pid)
+                    parts_map[pid] = PartRecord(
+                        id=pid,
+                        kind="tool",
+                        text=event.text,
+                        metadata=tool_meta,
+                    )
+                    yield StreamUpdate(
+                        kind="tool",
+                        chat_id=chat_id,
+                        part_id=pid,
+                        text=event.text,
+                        delta=event.delta,
+                        metadata=tool_meta,
                     )
                 elif isinstance(event, SourceDiscovered):
                     src = source_to_record(event.source)
