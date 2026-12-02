@@ -497,7 +497,7 @@ class ChatsService:
     ) -> ChatWindow:
         """Open a chat window of at most `limit` messages without retaining history in L1."""
         page_limit = self._default_window_size if limit is None else max(1, int(limit))
-        summary, handle = await self.ensure_handle(chat_id, fetch_remote=False)
+        summary = await self.get_summary(chat_id)
         open_state = self._open_chats.get(chat_id)
 
         if summary.temporary and open_state is not None:
@@ -528,6 +528,7 @@ class ChatsService:
             and (refresh or (not rows and before_ordinal is None))
             and summary.remote_id
         ):
+            summary, handle = await self.ensure_handle(chat_id, fetch_remote=False)
             await self._hydrate_remote_history(summary, handle, limit=page_limit)
             rows = await self._fetch_message_rows(
                 chat_id,

@@ -66,6 +66,7 @@ class AccountsService:
         self._account_cache: dict[str, AccountInfo] = {}
         self._caps_by_provider: dict[str, tuple[str, ...]] = {}
         self._lock = asyncio.Lock()
+        self._account_locks: dict[str, asyncio.Lock] = {}
 
     def _session_file(self, account_key: str) -> Path:
         safe_key = sanitize_filename(account_key.replace(":", "__"), fallback="account")
@@ -676,7 +677,8 @@ class AccountsService:
         existing = self._providers.get(account_key)
         if existing is not None:
             return existing
-        async with self._lock:
+        acc_lock = self._account_locks.setdefault(account_key, asyncio.Lock())
+        async with acc_lock:
             existing = self._providers.get(account_key)
             if existing is not None:
                 return existing
