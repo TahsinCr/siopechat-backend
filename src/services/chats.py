@@ -371,7 +371,9 @@ class ChatsService:
         )
         return summaries, True
 
-    async def ensure_handle(self, chat_id: str) -> tuple[ChatSummary, AsyncChat]:
+    async def ensure_handle(
+        self, chat_id: str, *, fetch_remote: bool = True
+    ) -> tuple[ChatSummary, AsyncChat]:
         """Return cached or freshly bound (ChatSummary, AsyncChat), pinning it in L1 LRU."""
         existing = self._open_chats.get(chat_id)
         if existing is not None:
@@ -380,7 +382,7 @@ class ChatsService:
         summary = await self.get_summary(chat_id)
         provider = await self._accounts.provider_for(summary.account_key)
         handle: AsyncChat | None = None
-        if summary.remote_id and hasattr(provider.chats, "get"):
+        if fetch_remote and summary.remote_id and hasattr(provider.chats, "get"):
             try:
                 handle = await provider.chats.get(
                     summary.remote_id, include_projects=True, metadata_only=True
@@ -490,11 +492,12 @@ class ChatsService:
         limit: int | None = None,
         before_ordinal: int | None = None,
         refresh: bool = False,
+        local_only: bool = False,
         auto_prepare: bool = True,
     ) -> ChatWindow:
         """Open a chat window of at most `limit` messages without retaining history in L1."""
         page_limit = self._default_window_size if limit is None else max(1, int(limit))
-        summary, handle = await self.ensure_handle(chat_id)
+        summary, handle = await self.ensure_handle(chat_id, fetch_remote=False)
         open_state = self._open_chats.get(chat_id)
 
         if summary.temporary and open_state is not None:
@@ -520,7 +523,11 @@ class ChatsService:
             chat_id, limit=page_limit + 1, before_ordinal=before_ordinal
         )
         from_cache = True
-        if (refresh or (not rows and before_ordinal is None)) and summary.remote_id:
+        if (
+            not local_only
+            and (refresh or (not rows and before_ordinal is None))
+            and summary.remote_id
+        ):
             await self._hydrate_remote_history(summary, handle, limit=page_limit)
             rows = await self._fetch_message_rows(
                 chat_id,
