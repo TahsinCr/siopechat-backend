@@ -88,8 +88,8 @@ class ProjectsTests(unittest.IsolatedAsyncioTestCase):
                 await backend.models.list(acc.key)
                 prov.chats.list = AsyncMock(return_value=[])
                 res1 = await backend.sync_all()
-                provider_projects.assert_awaited_once()
-                project_chats.assert_awaited_once_with(limit=50)
+                provider_projects.assert_awaited_once_with(limit=None)
+                project_chats.assert_awaited_once_with(limit=None)
                 self.assertIn(acc.key, res1)
                 self.assertTrue(res1[acc.key]["projects"])
                 self.assertTrue(res1[acc.key]["chats"])
@@ -111,6 +111,27 @@ class ProjectsTests(unittest.IsolatedAsyncioTestCase):
                 cid = chats_page.items[0].id
                 self.assertTrue(await backend.chats.sync_chat(cid))
                 self.assertFalse(await backend.chats.sync_chat(cid))
+
+                # Opening & syncing a project chat passes include_projects=True and syncs >50 items cleanly
+                seen_include_projects: list[bool] = []
+                orig_get_with = prov.chats.get_with_responses
+
+                async def _strict_get_with(
+                    item_id: str, *, limit: int | None = 50, include_projects: bool = False
+                ):
+                    seen_include_projects.append(include_projects)
+                    if not include_projects:
+                        raise RuntimeError(f"Record was not found: {item_id}")
+                    return await orig_get_with(
+                        item_id, limit=limit, include_projects=include_projects
+                    )
+
+                prov.chats.get_with_responses = _strict_get_with  # type: ignore[method-assign]
+                win = await backend.chats.open(cid, refresh=True)
+                self.assertGreater(len(win.messages), 0)
+                self.assertTrue(all(seen_include_projects))
+                await backend.chats.sync_chat(cid)
+                self.assertTrue(all(seen_include_projects))
 
 
 if __name__ == "__main__":

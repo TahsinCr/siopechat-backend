@@ -114,8 +114,9 @@ class FakeProjectsCollection:
         self.projects: dict[str, FakeProject] = {}
         self._counter = 0
 
-    async def list(self) -> list[FakeProject]:
-        return list(self.projects.values())
+    async def list(self, *, limit: int | None = None) -> list[FakeProject]:
+        items = list(self.projects.values())
+        return items if limit is None else items[:limit]
 
     async def get(self, project_id: str) -> FakeProject:
         return self.projects[project_id]

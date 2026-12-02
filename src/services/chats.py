@@ -178,7 +178,7 @@ class ChatsService:
         )
 
     async def sync_account(
-        self, account_key: str, *, limit: int = 50, include_projects: bool = True
+        self, account_key: str, *, limit: int | None = None, include_projects: bool = True
     ) -> tuple[ChatSummary, ...]:
         """Diff-sync remote chats (and project chats) into L2 SQLite."""
         summaries, _ = await self.sync_account_diff(
@@ -187,7 +187,7 @@ class ChatsService:
         return summaries
 
     async def sync_account_diff(
-        self, account_key: str, *, limit: int = 50, include_projects: bool = True
+        self, account_key: str, *, limit: int | None = None, include_projects: bool = True
     ) -> tuple[tuple[ChatSummary, ...], bool]:
         """Diff-sync top-level and project chats; returns `(summaries, changed)`."""
         return await self._sync_account_diff(
@@ -198,13 +198,15 @@ class ChatsService:
         self,
         account_key: str,
         *,
-        limit: int = 50,
+        limit: int | None = None,
         include_projects: bool = True,
         project_snapshot: Awaitable[list[AsyncProject]] | None = None,
     ) -> tuple[tuple[ChatSummary, ...], bool]:
         remote_items = await self._fetch_remote_chats(account_key, limit=limit)
         summaries, any_changed = await self._persist_synced_chats_diff(
-            account_key, remote_items, prune=bool(remote_items) and len(remote_items) < limit
+            account_key,
+            remote_items,
+            prune=(limit is None) or (bool(remote_items) and len(remote_items) < limit),
         )
         all_summaries = {summary.id: summary for summary in summaries}
 
@@ -222,12 +224,15 @@ class ChatsService:
                 if not remote_id or not hasattr(project, "chats"):
                     continue
                 try:
-                    remote_chats = await project.chats.list(limit=limit)
+                    try:
+                        remote_chats = await project.chats.list(limit=limit)
+                    except TypeError:
+                        remote_chats = await project.chats.list()
                     project_summaries, changed = await self._persist_synced_chats_diff(
                         account_key,
                         remote_chats,
                         project_id=self._make_chat_id(account_key, str(remote_id)),
-                        prune=len(remote_chats) < limit,
+                        prune=(limit is None) or len(remote_chats) < limit,
                     )
                 except Exception:
                     continue
@@ -236,12 +241,15 @@ class ChatsService:
 
         return tuple(all_summaries.values()), any_changed
 
-    async def _fetch_remote_chats(self, account_key: str, *, limit: int) -> list[AsyncChat]:
+    async def _fetch_remote_chats(self, account_key: str, *, limit: int | None) -> list[AsyncChat]:
         info = await self._accounts.get(account_key)
         if Capability.HISTORY.value not in info.capabilities:
             return []
         provider = await self._accounts.provider_for(account_key)
-        return await provider.chats.list(limit=limit)
+        try:
+            return await provider.chats.list(limit=limit)
+        except TypeError:
+            return await provider.chats.list()
 
     async def _persist_synced_chats(
         self,
@@ -374,9 +382,14 @@ class ChatsService:
         handle: AsyncChat | None = None
         if summary.remote_id and hasattr(provider.chats, "get"):
             try:
-                handle = await provider.chats.get(summary.remote_id, metadata_only=True)
+                handle = await provider.chats.get(
+                    summary.remote_id, include_projects=True, metadata_only=True
+                )
             except TypeError:
-                handle = await provider.chats.get(summary.remote_id)
+                try:
+                    handle = await provider.chats.get(summary.remote_id, metadata_only=True)
+                except TypeError:
+                    handle = await provider.chats.get(summary.remote_id)
             except Exception:
                 handle = None
         if handle is None:
@@ -598,10 +611,17 @@ class ChatsService:
         provider = await self._accounts.provider_for(summary.account_key)
         responses: list[Any] = []
         if hasattr(provider.chats, "get_with_responses"):
-            remote_chat, responses = await provider.chats.get_with_responses(
-                summary.remote_id,
-                limit=limit,
-            )
+            try:
+                remote_chat, responses = await provider.chats.get_with_responses(
+                    summary.remote_id,
+                    limit=limit,
+                    include_projects=True,
+                )
+            except TypeError:
+                remote_chat, responses = await provider.chats.get_with_responses(
+                    summary.remote_id,
+                    limit=limit,
+                )
             if remote_chat is not None:
                 open_state = self._open_chats.get(summary.id)
                 if open_state is not None:
@@ -654,9 +674,14 @@ class ChatsService:
         remote_chat: Any = None
         responses: list[Any] = []
         if hasattr(provider.chats, "get_with_responses"):
-            remote_chat, responses = await provider.chats.get_with_responses(
-                summary.remote_id, limit=page_limit
-            )
+            try:
+                remote_chat, responses = await provider.chats.get_with_responses(
+                    summary.remote_id, limit=page_limit, include_projects=True
+                )
+            except TypeError:
+                remote_chat, responses = await provider.chats.get_with_responses(
+                    summary.remote_id, limit=page_limit
+                )
             if remote_chat is not None:
                 open_state = self._open_chats.get(summary.id)
                 if open_state is not None:
