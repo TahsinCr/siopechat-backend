@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterable
@@ -268,13 +269,15 @@ class MessagesService:
             )
             await self._prepare_pipeline.run(ctx)
 
-            op = await ctx.chat_handle.responses.create(
+            op = ctx.chat_handle.responses.create(
                 ctx.prompt,
                 model=ctx.resolved_model,
                 attachments=ctx.attachments,
                 tool=ctx.tool,
                 tool_timeout=ctx.tool_timeout,
             )
+            if inspect.isawaitable(op) and not hasattr(op, "stream"):
+                op = await op
             assistant_ordinal = ctx.user_ordinal + 1
             async for update in self._consume_operation(
                 chat_id=chat_id,
@@ -304,7 +307,9 @@ class MessagesService:
             if Capability.MESSAGE_EDIT.value not in info.capabilities:
                 raise UnsupportedFeatureError("Account does not support editing messages")
             resolved_model = await self._models.resolve(summary.account_key, model, effort=effort)
-            op = await handle.responses.edit(message_id, new_content, model=resolved_model)
+            op = handle.responses.edit(message_id, new_content, model=resolved_model)
+            if inspect.isawaitable(op) and not hasattr(op, "stream"):
+                op = await op
             ordinal = await self._chats.next_ordinal(chat_id)
             async for update in self._consume_operation(
                 chat_id=chat_id,
@@ -331,7 +336,9 @@ class MessagesService:
             if Capability.MESSAGE_RETRY.value not in info.capabilities:
                 raise UnsupportedFeatureError("Account does not support retrying responses")
             resolved_model = await self._models.resolve(summary.account_key, model, effort=effort)
-            op = await handle.responses.retry(message_id, model=resolved_model)
+            op = handle.responses.retry(message_id, model=resolved_model)
+            if inspect.isawaitable(op) and not hasattr(op, "stream"):
+                op = await op
             ordinal = await self._chats.next_ordinal(chat_id)
             async for update in self._consume_operation(
                 chat_id=chat_id,
@@ -366,6 +373,7 @@ class MessagesService:
         artifacts: list[ArtifactRecord] = []
         latest_research: ResearchRecord | None = None
         stream_start = time.monotonic()
+        gen_start: float | None = None
         thinking_start: float | None = None
         thinking_elapsed: float | None = None
         last_bucket_t = stream_start
@@ -373,13 +381,21 @@ class MessagesService:
         spark_samples: list[float] = []
         emitted_generation_end = False
 
+        def _mark_gen_start() -> None:
+            nonlocal gen_start, last_bucket_t
+            if gen_start is None:
+                now_t = time.monotonic()
+                gen_start = now_t
+                last_bucket_t = now_t
+
         def _upsert_part(
             part_id: str | None,
             kind: Any,
             *,
             delta: str | None = None,
             text: str | None = None,
-        ) -> None:
+        ) -> int:
+            _mark_gen_start()
             resolved_id = part_id or str(kind)
             if resolved_id not in parts_map:
                 parts_order.append(resolved_id)
@@ -387,13 +403,15 @@ class MessagesService:
             current = parts_map[resolved_id]
             next_text = text if text is not None else (current.text + (delta or ""))
             parts_map[resolved_id] = PartRecord(id=resolved_id, kind=kind, text=next_text)
+            return len(delta) if delta is not None else max(0, len(next_text) - len(current.text))
 
         def _current_metrics() -> MessageMetrics:
             now_t = time.monotonic()
-            duration = max(0.001, now_t - stream_start)
+            duration = max(0.05, now_t - stream_start)
+            gen_elapsed = max(0.1, (now_t - gen_start) if gen_start is not None else 0.1)
             full_text = "".join(parts_map[pid].text for pid in parts_order)
             tok_count = estimate_tokens(full_text)
-            tok_s = tok_count / duration if tok_count > 0 else 0.0
+            tok_s = tok_count / gen_elapsed if tok_count > 0 else 0.0
             return MessageMetrics(
                 duration_seconds=round(duration, 2),
                 thinking_seconds=round(thinking_elapsed, 2)
@@ -405,13 +423,13 @@ class MessagesService:
                 spark=tuple(spark_samples[-16:]),
             )
 
-        def _record_delta_rate(delta_text: str) -> None:
+        def _record_delta_rate(delta_chars: int | str, *, force: bool = False) -> None:
             nonlocal last_bucket_t, bucket_chars
-            bucket_chars += len(delta_text)
+            bucket_chars += delta_chars if isinstance(delta_chars, int) else len(delta_chars)
             now_t = time.monotonic()
             dt = now_t - last_bucket_t
-            if dt >= 0.15:
-                rate = max(0.0, (bucket_chars / 4.0) / max(dt, 0.01))
+            if dt >= 0.15 or (force and bucket_chars > 0):
+                rate = max(0.0, (bucket_chars / 4.0) / max(dt, 0.05))
                 spark_samples.append(round(rate, 1))
                 if len(spark_samples) > 16:
                     del spark_samples[:-16]
@@ -474,17 +492,26 @@ class MessagesService:
                         is_token_estimated=m.is_token_estimated,
                     )
                 elif isinstance(event, ThinkingReplace):
-                    _upsert_part(event.part_id, "thinking", text=event.text)
+                    added = _upsert_part(event.part_id, "thinking", text=event.text)
+                    _record_delta_rate(added)
+                    m = _current_metrics()
                     yield StreamUpdate(
                         kind="thinking_replace",
                         chat_id=chat_id,
                         part_id=event.part_id,
                         text=event.text,
+                        duration_seconds=m.duration_seconds,
+                        token_count=m.token_count,
+                        tokens_per_second=m.tokens_per_second,
+                        is_token_estimated=m.is_token_estimated,
+                        metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, ThinkingEnd):
                     if thinking_start is not None:
                         thinking_elapsed = time.monotonic() - thinking_start
-                    _upsert_part(event.part_id, "thinking", text=event.text)
+                    added = _upsert_part(event.part_id, "thinking", text=event.text)
+                    _record_delta_rate(added, force=True)
+                    m = _current_metrics()
                     yield StreamUpdate(
                         kind="thinking_end",
                         chat_id=chat_id,
@@ -493,13 +520,18 @@ class MessagesService:
                         thinking_seconds=round(thinking_elapsed, 2)
                         if thinking_elapsed is not None
                         else None,
+                        duration_seconds=m.duration_seconds,
+                        token_count=m.token_count,
+                        tokens_per_second=m.tokens_per_second,
+                        is_token_estimated=m.is_token_estimated,
+                        metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, OutputBegin):
                     _upsert_part(event.part_id, "text", text="")
                     yield StreamUpdate(kind="text_begin", chat_id=chat_id, part_id=event.part_id)
                 elif isinstance(event, OutputDelta):
-                    _upsert_part(event.part_id, "text", delta=event.delta)
-                    _record_delta_rate(event.delta)
+                    added = _upsert_part(event.part_id, "text", delta=event.delta)
+                    _record_delta_rate(added)
                     m = _current_metrics()
                     yield StreamUpdate(
                         kind="text_delta",
@@ -513,20 +545,34 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, OutputReplace):
-                    _upsert_part(event.part_id, "text", text=event.text)
+                    added = _upsert_part(event.part_id, "text", text=event.text)
+                    _record_delta_rate(added)
+                    m = _current_metrics()
                     yield StreamUpdate(
                         kind="text_replace",
                         chat_id=chat_id,
                         part_id=event.part_id,
                         text=event.text,
+                        duration_seconds=m.duration_seconds,
+                        token_count=m.token_count,
+                        tokens_per_second=m.tokens_per_second,
+                        is_token_estimated=m.is_token_estimated,
+                        metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, OutputEnd):
-                    _upsert_part(event.part_id, "text", text=event.text)
+                    added = _upsert_part(event.part_id, "text", text=event.text)
+                    _record_delta_rate(added, force=True)
+                    m = _current_metrics()
                     yield StreamUpdate(
                         kind="text_end",
                         chat_id=chat_id,
                         part_id=event.part_id,
                         text=event.text,
+                        duration_seconds=m.duration_seconds,
+                        token_count=m.token_count,
+                        tokens_per_second=m.tokens_per_second,
+                        is_token_estimated=m.is_token_estimated,
+                        metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, SourceDiscovered):
                     src = source_to_record(event.source)
@@ -567,7 +613,7 @@ class MessagesService:
                     yield StreamUpdate(kind="verification_begin", chat_id=chat_id)
                 elif isinstance(event, GenerationEnd):
                     if bucket_chars > 0:
-                        _record_delta_rate("")
+                        _record_delta_rate(0, force=True)
                     metrics_now = _current_metrics()
                     provisional = _build_provisional_record(metrics_now)
                     emitted_generation_end = True
@@ -584,6 +630,8 @@ class MessagesService:
                         metadata={"spark": list(metrics_now.spark)},
                     )
 
+            if bucket_chars > 0:
+                _record_delta_rate(0, force=True)
             metrics_end = _current_metrics()
             if not emitted_generation_end:
                 provisional = _build_provisional_record(metrics_end)
@@ -617,11 +665,25 @@ class MessagesService:
                 )
 
             ordered_parts = tuple(parts_map[pid] for pid in parts_order)
+            end_t = time.monotonic()
+            final_tok = max(
+                estimate_tokens(final_text) if final_text else 0,
+                metrics_end.token_count,
+            )
+            final_gen_elapsed = max(
+                0.1,
+                (end_t - gen_start) if gen_start is not None else metrics_end.duration_seconds,
+            )
+            final_avg_tok_s = (
+                round(final_tok / final_gen_elapsed, 1)
+                if final_tok > 0
+                else metrics_end.tokens_per_second
+            )
             final_metrics = MessageMetrics(
                 duration_seconds=metrics_end.duration_seconds,
                 thinking_seconds=metrics_end.thinking_seconds,
-                token_count=estimate_tokens(final_text) if final_text else metrics_end.token_count,
-                tokens_per_second=metrics_end.tokens_per_second,
+                token_count=final_tok,
+                tokens_per_second=final_avg_tok_s,
                 is_token_estimated=metrics_end.is_token_estimated,
                 spark=metrics_end.spark,
             )
