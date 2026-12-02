@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Coroutine, Generator
 from types import TracebackType
@@ -185,6 +186,42 @@ class SiopeBackend:
     ) -> None:
         del exc_type, exc, tb
         await self.close()
+
+    async def sync_account(self, account_key: str) -> dict[str, bool]:
+        """Concurrently diff-sync models, projects, and chats (incl. project chats) for one account."""
+        changed = {"models": False, "projects": False, "chats": False}
+
+        async def _sync_models() -> None:
+            try:
+                changed["models"] = await self.models.sync_account(account_key)
+            except Exception:
+                pass
+
+        async def _sync_projects() -> None:
+            try:
+                _, changed["projects"] = await self.projects.sync_account(account_key)
+            except Exception:
+                pass
+
+        async def _sync_chats() -> None:
+            try:
+                _, changed["chats"] = await self.chats.sync_account_diff(
+                    account_key, include_projects=True
+                )
+            except Exception:
+                pass
+
+        await asyncio.gather(_sync_models(), _sync_projects(), _sync_chats())
+        return changed
+
+    async def sync_all(self) -> dict[str, dict[str, bool]]:
+        """Concurrently diff-sync models, projects, and chats across all enabled accounts."""
+        accounts = await self.accounts.list()
+        enabled = [a for a in accounts if a.enabled]
+        if not enabled:
+            return {}
+        results = await asyncio.gather(*(self.sync_account(a.key) for a in enabled))
+        return {acc.key: res for acc, res in zip(enabled, results, strict=False)}
 
     async def close(self) -> None:
         """Deterministically cancel pending tasks, flush SQLite WAL, and release providers."""

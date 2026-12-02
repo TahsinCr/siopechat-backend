@@ -57,38 +57,106 @@ class ProjectsService:
         handle = await projects_coll.get(record.remote_id or record.id)
         return record, handle
 
-    async def list(self, account_key: str, *, sync: bool = False) -> tuple[ProjectRecord, ...]:
-        """List projects from L2 SQLite and optionally sync from the remote provider."""
+    async def get(self, project_id: str) -> ProjectRecord:
+        """Fetch a single ProjectRecord from L2 SQLite or raise NotFoundError."""
+        row = await self._db.fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+        if row is None:
+            raise NotFoundError(f"Unknown project: {project_id}", code="project_not_found")
+        return ProjectRecord(
+            id=str(row["id"]),
+            account_key=str(row["account_key"]),
+            remote_id=row["remote_id"],
+            name=str(row["name"]),
+            instructions=str(row["instructions"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    async def sync_account(self, account_key: str) -> tuple[tuple[ProjectRecord, ...], bool]:
+        """Diff-sync remote projects into L2 SQLite; writes/emits only when changed."""
         info = await self._accounts.get(account_key)
+        if Capability.PROJECTS.value not in info.capabilities:
+            return (), False
+        provider = await self._accounts.provider_for(account_key)
+        projects_coll = getattr(provider, "projects", None)
+        if projects_coll is None:
+            return (), False
+
+        remote_projects = await projects_coll.list()
+        existing_rows = await self._db.fetch_all(
+            "SELECT * FROM projects WHERE account_key = ? ORDER BY updated_at DESC, name ASC",
+            (account_key,),
+        )
+        existing_map: dict[str, tuple[str, str]] = {
+            str(r["id"]): (str(r["name"]), str(r["instructions"])) for r in existing_rows
+        }
+
+        incoming_map: dict[str, tuple[str, str, str]] = {}
+        for proj in remote_projects:
+            remote_id = str(getattr(proj, "remote_id", None) or getattr(proj, "id", ""))
+            if not remote_id:
+                continue
+            pid = self._project_id(account_key, remote_id)
+            title = str(getattr(proj, "title", None) or "Untitled Project")
+            inst_obj = getattr(proj, "instruction", None)
+            instructions = str(
+                getattr(inst_obj, "text", None)
+                or getattr(proj, "instructions", None)
+                or existing_map.get(pid, ("", ""))[1]
+                or ""
+            )
+            incoming_map[pid] = (remote_id, title, instructions)
+
+        normalized_incoming = {pid: (title, inst) for pid, (_, title, inst) in incoming_map.items()}
+        if normalized_incoming == existing_map:
+            existing_records = tuple(
+                ProjectRecord(
+                    id=str(row["id"]),
+                    account_key=str(row["account_key"]),
+                    remote_id=row["remote_id"],
+                    name=str(row["name"]),
+                    instructions=str(row["instructions"]),
+                    updated_at=float(row["updated_at"]),
+                )
+                for row in existing_rows
+            )
+            return existing_records, False
+
+        now = time.time()
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            for pid, (remote_id, title, instructions) in incoming_map.items():
+                conn.execute(
+                    """
+                    INSERT INTO projects(id, account_key, remote_id, name, instructions, updated_at)
+                    VALUES(?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name=excluded.name,
+                        instructions=excluded.instructions,
+                        updated_at=excluded.updated_at
+                    """,
+                    (pid, account_key, remote_id, title, instructions, now),
+                )
+            removed_ids = set(existing_map) - set(incoming_map)
+            for rid in removed_ids:
+                conn.execute("DELETE FROM projects WHERE id = ?", (rid,))
+
+        await self._db.transaction(_tx)
+        records = await self.list(account_key, sync=False)
+        await self._events.emit(
+            EventNames.PROJECT_UPDATED,
+            account_key=account_key,
+            data={"action": "synced", "count": len(records)},
+        )
+        return records, True
+
+    async def list(self, account_key: str, *, sync: bool = False) -> tuple[ProjectRecord, ...]:
+        """List projects from L2 SQLite and optionally diff-sync from the remote provider."""
         if sync:
+            info = await self._accounts.get(account_key)
             if Capability.PROJECTS.value not in info.capabilities:
                 raise UnsupportedFeatureError(f"Account {account_key} does not support projects")
-            provider = await self._accounts.provider_for(account_key)
-            projects_coll = getattr(provider, "projects", None)
-            if projects_coll is None:
-                raise UnsupportedFeatureError(f"Account {account_key} does not expose projects")
-            remote_projects = await projects_coll.list()
-            now = time.time()
-
-            def _tx(conn: sqlite3.Connection) -> None:
-                for proj in remote_projects:
-                    remote_id = str(getattr(proj, "remote_id", None) or getattr(proj, "id", ""))
-                    if not remote_id:
-                        continue
-                    pid = self._project_id(account_key, remote_id)
-                    title = str(getattr(proj, "title", None) or "Untitled Project")
-                    conn.execute(
-                        """
-                        INSERT INTO projects(id, account_key, remote_id, name, instructions, updated_at)
-                        VALUES(?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET
-                            name=excluded.name,
-                            updated_at=excluded.updated_at
-                        """,
-                        (pid, account_key, remote_id, title, "", now),
-                    )
-
-            await self._db.transaction(_tx)
+            records, _ = await self.sync_account(account_key)
+            return records
 
         rows = await self._db.fetch_all(
             "SELECT * FROM projects WHERE account_key = ? ORDER BY updated_at DESC, name ASC",

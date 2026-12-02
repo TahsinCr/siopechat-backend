@@ -155,17 +155,30 @@ class ModelsService:
                 code="models_unsupported",
             )
 
+        prev = self._catalog_cache.get(account_key)
+        if prev is None:
+            prev = await self._load_persisted(account_key)
+
         raw = await (models_collection.refresh() if force_refresh else models_collection.list())
         normalized = self._normalize_models(raw, info.provider)
         self._catalog_cache.put(account_key, normalized)
-        await self._save_persisted(account_key, normalized)
-        if force_refresh:
+        changed = prev != normalized
+        if changed:
+            await self._save_persisted(account_key, normalized)
             await self._events.emit(
                 EventNames.MODELS_REFRESHED,
                 account_key=account_key,
-                data={"count": len(normalized)},
+                data={"count": len(normalized), "changed": True},
             )
         return normalized
+
+    async def sync_account(self, account_key: str) -> bool:
+        """Refresh models from remote and persist/emit only when the catalog actually changed."""
+        prev = self._catalog_cache.get(account_key)
+        if prev is None:
+            prev = await self._load_persisted(account_key)
+        normalized = await self.list(account_key, force_refresh=True)
+        return prev != normalized
 
     async def resolve(
         self,
