@@ -64,6 +64,7 @@ class AccountsService:
         self._provider_factory: ProviderFactory = provider_factory or AsyncWebAIProvider
         self._providers: dict[str, AsyncWebAIProvider[Any, Any]] = {}
         self._account_cache: dict[str, AccountInfo] = {}
+        self._caps_by_provider: dict[str, tuple[str, ...]] = {}
         self._lock = asyncio.Lock()
 
     def _session_file(self, account_key: str) -> Path:
@@ -73,6 +74,43 @@ class AccountsService:
     def _capabilities_for_provider(self, provider: AsyncWebAIProvider[Any, Any]) -> tuple[str, ...]:
         raw_caps = getattr(provider, "capabilities", ()) or ()
         return tuple(sorted(cap.value if hasattr(cap, "value") else str(cap) for cap in raw_caps))
+
+    def _resolve_capabilities(
+        self, account_key: str, provider_name: str, label: str
+    ) -> tuple[str, ...]:
+        existing = self._providers.get(account_key)
+        if existing is not None:
+            return self._capabilities_for_provider(existing)
+        cached = self._caps_by_provider.get(provider_name)
+        if cached is not None:
+            return cached
+        try:
+            probe = self._provider_factory(self._build_account(account_key, provider_name, label))
+            caps = self._capabilities_for_provider(probe)
+            if caps:
+                self._caps_by_provider[provider_name] = caps
+            return caps
+        except Exception:
+            return ()
+
+    def _row_to_info(self, row: Any) -> AccountInfo:
+        key = str(row["key"])
+        provider_name = str(row["provider"])
+        label = str(row["label"])
+        return AccountInfo(
+            key=key,
+            provider=provider_name,
+            label=label,
+            enabled=bool(row["enabled"]),
+            authenticated=self._session_file(key).exists(),
+            requires_verification=False,
+            session_state="unknown",
+            capabilities=self._resolve_capabilities(key, provider_name, label),
+            active_chat_id=row["active_chat_id"],
+            default_model=row["default_model"],
+            default_effort=row["default_effort"],
+            updated_at=float(row["updated_at"]),
+        )
 
     def _build_account(self, account_key: str, provider_name: str, label: str) -> WebAIAccount:
         session_file = self._session_file(account_key)
@@ -151,20 +189,7 @@ class AccountsService:
             if cached is not None:
                 results.append(cached)
                 continue
-            info = AccountInfo(
-                key=key,
-                provider=str(row["provider"]),
-                label=str(row["label"]),
-                enabled=bool(row["enabled"]),
-                authenticated=self._session_file(key).exists(),
-                requires_verification=False,
-                session_state="unknown",
-                capabilities=(),
-                active_chat_id=row["active_chat_id"],
-                default_model=row["default_model"],
-                default_effort=row["default_effort"],
-                updated_at=float(row["updated_at"]),
-            )
+            info = self._row_to_info(row)
             self._account_cache[key] = info
             results.append(info)
         return tuple(results)
@@ -183,17 +208,7 @@ class AccountsService:
         )
         if row is None:
             raise NotFoundError(f"Unknown account: {account_key}", code="account_not_found")
-        info = AccountInfo(
-            key=str(row["key"]),
-            provider=str(row["provider"]),
-            label=str(row["label"]),
-            enabled=bool(row["enabled"]),
-            authenticated=self._session_file(account_key).exists(),
-            active_chat_id=row["active_chat_id"],
-            default_model=row["default_model"],
-            default_effort=row["default_effort"],
-            updated_at=float(row["updated_at"]),
-        )
+        info = self._row_to_info(row)
         self._account_cache[account_key] = info
         return info
 
@@ -219,8 +234,33 @@ class AccountsService:
         await asyncio.gather(*(_prep(item) for item in enabled_accounts), return_exceptions=False)
         return await self.list()
 
-    def _session_fingerprint(self, payload: dict[str, Any]) -> str:
-        raw = orjson.dumps(payload, option=orjson.OPT_SORT_KEYS)
+    _AUTH_COOKIE_KEYS: dict[str, tuple[str, ...]] = {
+        "chatgpt": (
+            "__Secure-next-auth.session-token",
+            "__Secure-next-auth.session-token.0",
+            "__Secure-next-auth.session-token.1",
+        ),
+        "claude": ("sessionKey",),
+        "gemini": ("__Secure-1PSID", "__Secure-3PSID", "SID"),
+        "grok": ("sso", "sso-rw"),
+    }
+
+    _NOISE_COOKIE_KEYS: frozenset[str] = frozenset(
+        {"__cf_bm", "cf_clearance", "_ga", "_gid", "_gat", "oai-did"}
+    )
+
+    def _session_fingerprint(self, provider_name: str, payload: dict[str, Any]) -> str:
+        auth_keys = self._AUTH_COOKIE_KEYS.get(provider_name, ())
+        selected = {k: payload[k] for k in auth_keys if k in payload and payload[k]}
+        if not selected:
+            selected = {
+                k: v
+                for k, v in payload.items()
+                if k not in self._NOISE_COOKIE_KEYS and v not in (None, "")
+            }
+        if not selected:
+            return ""
+        raw = orjson.dumps(selected, option=orjson.OPT_SORT_KEYS)
         return hashlib.sha256(raw).hexdigest()
 
     async def _check_duplicate_session(
@@ -233,7 +273,9 @@ class AccountsService:
     ) -> None:
         if allow_duplicate or not payload:
             return
-        fp = self._session_fingerprint(payload)
+        fp = self._session_fingerprint(provider_name, payload)
+        if not fp:
+            return
         rows = await self._db.fetch_all(
             "SELECT key FROM accounts WHERE provider = ? AND key != ?",
             (provider_name, account_key),
@@ -247,7 +289,7 @@ class AccountsService:
                 other_payload = await asyncio.to_thread(FileCredentialStore(other_file).load)
             except Exception:
                 continue
-            if self._session_fingerprint(other_payload) == fp:
+            if self._session_fingerprint(provider_name, other_payload) == fp:
                 raise DuplicateSessionError(
                     f"Imported session matches existing account '{other_key}'",
                     existing_account_key=other_key,
