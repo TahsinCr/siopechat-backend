@@ -86,6 +86,28 @@ class ChatsAndHistoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(chat_row)
                 self.assertEqual(msg_rows, [])
 
+    async def test_short_remote_listing_preserves_archived_messages(self) -> None:
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                acc = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "fixture"}
+                )
+                archived = await backend.chats.create(acc.key, title="Archived")
+                async for _ in backend.messages.send(archived.id, "Locally retained"):
+                    pass
+                await backend.chats.create(acc.key, title="Visible")
+                provider = await backend.accounts.provider_for(acc.key)
+                del provider.chats.items[archived.remote_id]
+
+                await backend.chats.sync_account(acc.key)
+                await backend.chats.evict(archived.id)
+                window = await backend.chats.open(archived.id, auto_prepare=False)
+                self.assertEqual(
+                    [message.text for message in window.messages],
+                    ["Locally retained", "Echo(Locally retained)"],
+                )
+
     async def test_sync_branch_rename_move_and_delete(self) -> None:
         registry = FakeProviderRegistry(list_delay=0.02)
         with tempfile.TemporaryDirectory() as tmp:

@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from webaiprovider import Capability
+from webaiprovider import AsyncProject, Capability
 
 from ..events import BackendEventDispatcher, EventNames
 from ..storage.sqlite import AsyncSQLite
@@ -20,6 +20,16 @@ from ..types import (
     ValidationError,
 )
 from .accounts import AccountsService
+
+
+async def _list_remote_projects(
+    accounts: AccountsService, account_key: str
+) -> list[AsyncProject] | None:
+    info = await accounts.get(account_key)
+    if Capability.PROJECTS.value not in info.capabilities:
+        return None
+    provider = await accounts.provider_for(account_key)
+    return await provider.projects.list()
 
 
 class ProjectsService:
@@ -39,17 +49,7 @@ class ProjectsService:
         return f"{account_key}::{remote_id}"
 
     async def _require_project(self, project_id: str) -> tuple[ProjectRecord, Any]:
-        row = await self._db.fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
-        if row is None:
-            raise NotFoundError(f"Unknown project: {project_id}", code="project_not_found")
-        record = ProjectRecord(
-            id=str(row["id"]),
-            account_key=str(row["account_key"]),
-            remote_id=row["remote_id"],
-            name=str(row["name"]),
-            instructions=str(row["instructions"]),
-            updated_at=float(row["updated_at"]),
-        )
+        record = await self.get(project_id)
         provider = await self._accounts.provider_for(record.account_key)
         projects_coll = getattr(provider, "projects", None)
         if projects_coll is None:
@@ -62,6 +62,10 @@ class ProjectsService:
         row = await self._db.fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
         if row is None:
             raise NotFoundError(f"Unknown project: {project_id}", code="project_not_found")
+        return self._row_to_project(row)
+
+    @staticmethod
+    def _row_to_project(row: sqlite3.Row) -> ProjectRecord:
         return ProjectRecord(
             id=str(row["id"]),
             account_key=str(row["account_key"]),
@@ -73,15 +77,15 @@ class ProjectsService:
 
     async def sync_account(self, account_key: str) -> tuple[tuple[ProjectRecord, ...], bool]:
         """Diff-sync remote projects into L2 SQLite; writes/emits only when changed."""
-        info = await self._accounts.get(account_key)
-        if Capability.PROJECTS.value not in info.capabilities:
-            return (), False
-        provider = await self._accounts.provider_for(account_key)
-        projects_coll = getattr(provider, "projects", None)
-        if projects_coll is None:
-            return (), False
+        records, changed, _ = await self._sync_with_handles(account_key)
+        return records, changed
 
-        remote_projects = await projects_coll.list()
+    async def _sync_with_handles(
+        self, account_key: str
+    ) -> tuple[tuple[ProjectRecord, ...], bool, list[AsyncProject]]:
+        remote_projects = await _list_remote_projects(self._accounts, account_key)
+        if remote_projects is None:
+            return (), False, []
         existing_rows = await self._db.fetch_all(
             "SELECT * FROM projects WHERE account_key = ? ORDER BY updated_at DESC, name ASC",
             (account_key,),
@@ -108,18 +112,7 @@ class ProjectsService:
 
         normalized_incoming = {pid: (title, inst) for pid, (_, title, inst) in incoming_map.items()}
         if normalized_incoming == existing_map:
-            existing_records = tuple(
-                ProjectRecord(
-                    id=str(row["id"]),
-                    account_key=str(row["account_key"]),
-                    remote_id=row["remote_id"],
-                    name=str(row["name"]),
-                    instructions=str(row["instructions"]),
-                    updated_at=float(row["updated_at"]),
-                )
-                for row in existing_rows
-            )
-            return existing_records, False
+            return tuple(map(self._row_to_project, existing_rows)), False, remote_projects
 
         now = time.time()
 
@@ -147,7 +140,7 @@ class ProjectsService:
             account_key=account_key,
             data={"action": "synced", "count": len(records)},
         )
-        return records, True
+        return records, True, remote_projects
 
     async def list(self, account_key: str, *, sync: bool = False) -> tuple[ProjectRecord, ...]:
         """List projects from L2 SQLite and optionally diff-sync from the remote provider."""
@@ -162,17 +155,7 @@ class ProjectsService:
             "SELECT * FROM projects WHERE account_key = ? ORDER BY updated_at DESC, name ASC",
             (account_key,),
         )
-        return tuple(
-            ProjectRecord(
-                id=str(row["id"]),
-                account_key=str(row["account_key"]),
-                remote_id=row["remote_id"],
-                name=str(row["name"]),
-                instructions=str(row["instructions"]),
-                updated_at=float(row["updated_at"]),
-            )
-            for row in rows
-        )
+        return tuple(map(self._row_to_project, rows))
 
     async def create(
         self,

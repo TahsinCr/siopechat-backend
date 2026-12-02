@@ -9,6 +9,7 @@ from types import TracebackType
 from typing import Any
 
 from flowcoord import AsyncTaskScope
+from webaiprovider import AsyncProject
 
 from .events import BackendEventDispatcher
 from .paths import AppPaths
@@ -197,21 +198,25 @@ class SiopeBackend:
             except Exception:
                 pass
 
-        async def _sync_projects() -> None:
+        async def _sync_projects() -> list[AsyncProject]:
             try:
-                _, changed["projects"] = await self.projects.sync_account(account_key)
+                _, changed["projects"], handles = await self.projects._sync_with_handles(
+                    account_key
+                )
             except Exception:
-                pass
+                return []
+            return handles
 
-        async def _sync_chats() -> None:
+        async def _sync_chats(project_snapshot: asyncio.Task[list[AsyncProject]]) -> None:
             try:
-                _, changed["chats"] = await self.chats.sync_account_diff(
-                    account_key, include_projects=True
+                _, changed["chats"] = await self.chats._sync_account_diff(
+                    account_key, project_snapshot=project_snapshot
                 )
             except Exception:
                 pass
 
-        await asyncio.gather(_sync_models(), _sync_projects(), _sync_chats())
+        project_snapshot = asyncio.create_task(_sync_projects())
+        await asyncio.gather(_sync_models(), project_snapshot, _sync_chats(project_snapshot))
         return changed
 
     async def sync_all(self) -> dict[str, dict[str, bool]]:

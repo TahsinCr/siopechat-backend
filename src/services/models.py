@@ -130,15 +130,20 @@ class ModelsService:
 
     async def list(self, account_key: str, *, force_refresh: bool = False) -> tuple[ModelInfo, ...]:
         """List normalized ModelInfo items using L1 TTL cache, SQLite persistence, and remote."""
-        if not force_refresh:
-            cached = self._catalog_cache.get(account_key)
-            if cached is not None:
-                return cached
-            persisted = await self._load_persisted(account_key)
-            if persisted is not None:
-                self._catalog_cache.put(account_key, persisted)
-                return persisted
+        previous = self._catalog_cache.get(account_key)
+        if not force_refresh and previous is not None:
+            return previous
+        if previous is None:
+            previous = await self._load_persisted(account_key)
+        if not force_refresh and previous is not None:
+            self._catalog_cache.put(account_key, previous)
+            return previous
+        models, _ = await self._refresh(account_key, previous, force=force_refresh)
+        return models
 
+    async def _refresh(
+        self, account_key: str, previous: tuple[ModelInfo, ...] | None, *, force: bool
+    ) -> tuple[tuple[ModelInfo, ...], bool]:
         info = await self._accounts.get(account_key)
         provider = await self._accounts.provider_for(account_key)
         models_collection = getattr(provider, "models", None)
@@ -155,14 +160,10 @@ class ModelsService:
                 code="models_unsupported",
             )
 
-        prev = self._catalog_cache.get(account_key)
-        if prev is None:
-            prev = await self._load_persisted(account_key)
-
-        raw = await (models_collection.refresh() if force_refresh else models_collection.list())
+        raw = await (models_collection.refresh() if force else models_collection.list())
         normalized = self._normalize_models(raw, info.provider)
         self._catalog_cache.put(account_key, normalized)
-        changed = prev != normalized
+        changed = previous != normalized
         if changed:
             await self._save_persisted(account_key, normalized)
             await self._events.emit(
@@ -170,15 +171,15 @@ class ModelsService:
                 account_key=account_key,
                 data={"count": len(normalized), "changed": True},
             )
-        return normalized
+        return normalized, changed
 
     async def sync_account(self, account_key: str) -> bool:
         """Refresh models from remote and persist/emit only when the catalog actually changed."""
-        prev = self._catalog_cache.get(account_key)
-        if prev is None:
-            prev = await self._load_persisted(account_key)
-        normalized = await self.list(account_key, force_refresh=True)
-        return prev != normalized
+        previous = self._catalog_cache.get(account_key)
+        if previous is None:
+            previous = await self._load_persisted(account_key)
+        _, changed = await self._refresh(account_key, previous, force=True)
+        return changed
 
     async def resolve(
         self,

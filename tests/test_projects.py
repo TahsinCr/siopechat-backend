@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from webaiprovider import Capability
 
@@ -75,18 +77,27 @@ class ProjectsTests(unittest.IsolatedAsyncioTestCase):
                 prov = await backend.accounts.provider_for(acc.key)
                 remote_proj = await prov.projects.create("RemoteProj", instruction="Rule A")
                 remote_chat = await prov.chats.create("RemoteChat", project=remote_proj)
+                project_chats = AsyncMock(return_value=[remote_chat])
+                remote_proj.chats = SimpleNamespace(list=project_chats)
+                provider_projects = AsyncMock(wraps=prov.projects.list)
+                prov.projects.list = provider_projects
                 op = await remote_chat.responses.create("hi remote")
                 await op.wait()
 
                 # Pre-populate DB with remote models once, then clear projects/chats in SQLite
                 await backend.models.list(acc.key)
+                prov.chats.list = AsyncMock(return_value=[])
                 res1 = await backend.sync_all()
+                provider_projects.assert_awaited_once()
+                project_chats.assert_awaited_once_with(limit=50)
                 self.assertIn(acc.key, res1)
                 self.assertTrue(res1[acc.key]["projects"])
                 self.assertTrue(res1[acc.key]["chats"])
 
                 # Second identical sync_all must detect no diff across models, projects, and chats
                 res2 = await backend.sync_all()
+                self.assertEqual(provider_projects.await_count, 2)
+                self.assertEqual(project_chats.await_count, 2)
                 self.assertEqual(
                     res2[acc.key], {"models": False, "projects": False, "chats": False}
                 )

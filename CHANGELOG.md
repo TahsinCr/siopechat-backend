@@ -9,6 +9,15 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Reuse one provider project list for account and project-chat synchronization, and compare models against a single cached snapshot.
+- Apply chat listing diffs in one SQLite worker operation.
+
+### Fixed
+
+- Preserve archived messages when a chat is missing from a remote list.
+
 ### Added
 
 - Create the greenfield `siopechat-backend` package (`siopechat_backend`) with typed `@dataclass(frozen=True, slots=True)` public contracts and PEP 561 `py.typed` metadata.
