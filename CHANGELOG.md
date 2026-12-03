@@ -15,13 +15,16 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Reuse one provider project list for account and project-chat synchronization, and compare models against a single cached snapshot.
 - Apply chat listing diffs in one SQLite worker operation.
 - Load and decode archived message windows on the SQLite worker, and reuse one provider history request for local hydration and synchronization.
+- Avoid acquiring the provider lock on local-only chat opens and use per-account synchronization locks.
+- Bound streamed `ToolEvent` part text to 512 characters and skip redundant `StreamUpdate(kind="tool")` yields for the same part ID.
 
 ### Fixed
 
 - Preserve archived messages when a chat is missing from a remote list.
 - Make bulk SQLite writes atomic and roll back incomplete batches.
 - Preserve earlier archived messages and local timing data when synchronizing a recent history window. Ignore remote snapshots superseded by local writes.
-- Persist tool part metadata and bind a pending branch to its confirmed remote ID after its first successful reply.
+- Keep pending ChatGPT branches local with source messages copied in SQLite, skip remote `sync_chat()` on `pending_branch` handles, and bind the confirmed `remote_id` after the first successful reply.
+- Persist tool part metadata across SQLite storage and history hydration.
 
 ### Added
 
