@@ -577,6 +577,8 @@ class MessagesService:
                     )
                 elif isinstance(event, ToolEvent):
                     pid = event.part_id or f"tool_{len(parts_order)}"
+                    existing_part = parts_map.get(pid)
+                    compact_text = event.text[:512] if event.text else ""
                     tool_meta = {
                         "tool": event.tool,
                         "role": event.role,
@@ -589,15 +591,17 @@ class MessagesService:
                     parts_map[pid] = PartRecord(
                         id=pid,
                         kind="tool",
-                        text=event.text,
+                        text=compact_text,
                         metadata=tool_meta,
                     )
+                    if existing_part is not None and existing_part.text:
+                        continue
                     yield StreamUpdate(
                         kind="tool",
                         chat_id=chat_id,
                         part_id=pid,
-                        text=event.text,
-                        delta=event.delta,
+                        text=compact_text,
+                        delta=compact_text,
                         metadata=tool_meta,
                     )
                 elif isinstance(event, SourceDiscovered):
