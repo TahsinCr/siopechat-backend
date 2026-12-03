@@ -11,6 +11,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- Track estimated tokens incrementally as response parts stream in.
 - Reuse one provider project list for account and project-chat synchronization, and compare models against a single cached snapshot.
 - Apply chat listing diffs in one SQLite worker operation.
 - Load and decode archived message windows on the SQLite worker, and reuse one provider history request for local hydration and synchronization.

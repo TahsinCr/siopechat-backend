@@ -29,10 +29,14 @@ from ..types import (
 
 def estimate_tokens(text: str) -> int:
     """Fast dependency-free token estimator for WebAI streams."""
-    if not text:
+    return _estimate_tokens_from_counts(len(text), len(text.split()))
+
+
+def _estimate_tokens_from_counts(chars: int, words: int) -> int:
+    if not chars:
         return 0
-    char_est = (len(text) + 3) // 4
-    word_est = int(len(text.split()) * 1.3)
+    char_est = (chars + 3) // 4
+    word_est = int(words * 1.3)
     return max(1, (char_est + word_est + 1) // 2)
 
 

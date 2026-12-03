@@ -7,7 +7,7 @@ import inspect
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +45,7 @@ from ..types import (
     MessageMetrics,
     MessageRecord,
     NotFoundError,
+    PartKind,
     PartRecord,
     ResearchRecord,
     SourceRecord,
@@ -54,6 +55,7 @@ from ..types import (
     ValidationError,
 )
 from ._normalize import (
+    _estimate_tokens_from_counts,
     artifact_to_record,
     estimate_tokens,
     extract_model_and_effort,
@@ -80,6 +82,39 @@ class _SendContext:
     account_key: str = ""
     user_ordinal: int = 0
     user_message: MessageRecord | None = None
+
+
+@dataclass(slots=True)
+class _StreamPart:
+    kind: PartKind
+    metadata: dict[str, Any] = field(default_factory=dict)
+    chunks: list[str] = field(default_factory=list)
+    chars: int = 0
+    words: int = 0
+    starts_word: bool = False
+    ends_word: bool = False
+
+    def append(self, text: str) -> int:
+        if not text:
+            return 0
+        starts_word = not text[0].isspace()
+        if not self.chars:
+            self.starts_word = starts_word
+        self.words += len(text.split()) - int(self.ends_word and starts_word)
+        self.ends_word = not text[-1].isspace()
+        self.chars += len(text)
+        self.chunks.append(text)
+        return len(text)
+
+    def replace(self, text: str) -> int:
+        previous_chars = self.chars
+        self.chunks.clear()
+        self.chars = self.words = 0
+        self.starts_word = self.ends_word = False
+        return max(0, self.append(text) - previous_chars)
+
+    def snapshot(self, part_id: str) -> PartRecord:
+        return PartRecord(part_id, self.kind, "".join(self.chunks), self.metadata)
 
 
 class MessagesService:
@@ -368,8 +403,7 @@ class MessagesService:
         fallback_effort: str | None,
     ) -> AsyncIterator[StreamUpdate]:
         self._active_ops[chat_id] = op
-        parts_order: list[str] = []
-        parts_map: dict[str, PartRecord] = {}
+        parts: dict[str, _StreamPart] = {}
         sources: list[SourceRecord] = []
         artifacts: list[ArtifactRecord] = []
         latest_research: ResearchRecord | None = None
@@ -391,27 +425,31 @@ class MessagesService:
 
         def _upsert_part(
             part_id: str | None,
-            kind: Any,
+            kind: PartKind,
             *,
             delta: str | None = None,
             text: str | None = None,
         ) -> int:
             _mark_gen_start()
             resolved_id = part_id or str(kind)
-            if resolved_id not in parts_map:
-                parts_order.append(resolved_id)
-                parts_map[resolved_id] = PartRecord(id=resolved_id, kind=kind, text="")
-            current = parts_map[resolved_id]
-            next_text = text if text is not None else (current.text + (delta or ""))
-            parts_map[resolved_id] = PartRecord(id=resolved_id, kind=kind, text=next_text)
-            return len(delta) if delta is not None else max(0, len(next_text) - len(current.text))
+            part = parts.get(resolved_id)
+            if part is None:
+                part = parts[resolved_id] = _StreamPart(kind)
+            part.kind = kind
+            return part.replace(text) if text is not None else part.append(delta or "")
 
         def _current_metrics() -> MessageMetrics:
             now_t = time.monotonic()
             duration = max(0.05, now_t - stream_start)
             gen_elapsed = max(0.1, (now_t - gen_start) if gen_start is not None else 0.1)
-            full_text = "".join(parts_map[pid].text for pid in parts_order)
-            tok_count = estimate_tokens(full_text)
+            chars = words = 0
+            ends_word = False
+            for part in parts.values():
+                if part.chars:
+                    chars += part.chars
+                    words += part.words - int(ends_word and part.starts_word)
+                    ends_word = part.ends_word
+            tok_count = _estimate_tokens_from_counts(chars, words)
             tok_s = tok_count / gen_elapsed if tok_count > 0 else 0.0
             return MessageMetrics(
                 duration_seconds=round(duration, 2),
@@ -421,12 +459,12 @@ class MessagesService:
                 token_count=tok_count,
                 tokens_per_second=round(tok_s, 1),
                 is_token_estimated=True,
-                spark=tuple(spark_samples[-16:]),
+                spark=tuple(spark_samples),
             )
 
-        def _record_delta_rate(delta_chars: int | str, *, force: bool = False) -> None:
+        def _record_delta_rate(delta_chars: int, *, force: bool = False) -> None:
             nonlocal last_bucket_t, bucket_chars
-            bucket_chars += delta_chars if isinstance(delta_chars, int) else len(delta_chars)
+            bucket_chars += delta_chars
             now_t = time.monotonic()
             dt = now_t - last_bucket_t
             if dt >= 0.15 or (force and bucket_chars > 0):
@@ -438,9 +476,8 @@ class MessagesService:
                 bucket_chars = 0
 
         def _build_provisional_record(metrics: MessageMetrics) -> MessageRecord:
-            body_text = "".join(
-                parts_map[pid].text for pid in parts_order if parts_map[pid].kind == "text"
-            )
+            snapshots = tuple(part.snapshot(pid) for pid, part in parts.items())
+            body_text = "".join(part.text for part in snapshots if part.kind == "text")
             model_id, effort_id = extract_model_and_effort(fallback_model)
             actions: list[str] = ["retry"]
             if latest_research is not None:
@@ -455,7 +492,7 @@ class MessagesService:
                 ordinal=ordinal,
                 role="assistant",
                 text=body_text,
-                parts=tuple(parts_map[pid] for pid in parts_order),
+                parts=snapshots,
                 sources=tuple(sources),
                 artifacts=tuple(artifacts),
                 research=latest_research,
@@ -479,8 +516,7 @@ class MessagesService:
                 elif isinstance(event, ThinkingDelta):
                     if thinking_start is None:
                         thinking_start = time.monotonic()
-                    _upsert_part(event.part_id, "thinking", delta=event.delta)
-                    _record_delta_rate(event.delta)
+                    _record_delta_rate(_upsert_part(event.part_id, "thinking", delta=event.delta))
                     m = _current_metrics()
                     yield StreamUpdate(
                         kind="thinking_delta",
@@ -576,25 +612,19 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, ToolEvent):
-                    pid = event.part_id or f"tool_{len(parts_order)}"
-                    existing_part = parts_map.get(pid)
+                    pid = event.part_id or f"tool_{len(parts)}"
+                    existing_part = parts.get(pid)
                     compact_text = event.text[:512] if event.text else ""
                     tool_meta = {
                         "tool": event.tool,
                         "role": event.role,
                         "content_type": event.content_type,
                         "recipient": event.recipient,
-                        **dict(event.metadata),
+                        **event.metadata,
                     }
-                    if pid not in parts_map:
-                        parts_order.append(pid)
-                    parts_map[pid] = PartRecord(
-                        id=pid,
-                        kind="tool",
-                        text=compact_text,
-                        metadata=tool_meta,
-                    )
-                    if existing_part is not None and existing_part.text:
+                    part = parts[pid] = _StreamPart("tool", metadata=tool_meta)
+                    part.append(compact_text)
+                    if existing_part is not None and existing_part.chars:
                         continue
                     yield StreamUpdate(
                         kind="tool",
@@ -689,12 +719,9 @@ class MessagesService:
                 or getattr(final_response, "content", "")
                 or ""
             )
+            ordered_parts = tuple(part.snapshot(pid) for pid, part in parts.items())
             if not final_text:
-                final_text = "".join(
-                    parts_map[pid].text for pid in parts_order if parts_map[pid].kind == "text"
-                )
-
-            ordered_parts = tuple(parts_map[pid] for pid in parts_order)
+                final_text = "".join(part.text for part in ordered_parts if part.kind == "text")
             end_t = time.monotonic()
             final_tok = max(
                 estimate_tokens(final_text) if final_text else 0,
