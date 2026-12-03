@@ -676,6 +676,13 @@ class ChatsService:
             return False
         if summary.temporary or not summary.remote_id:
             return False
+        if str(summary.remote_id).startswith("branch_"):
+            return False
+        open_state = self._open_chats.get(summary.id)
+        if open_state is not None:
+            meta = getattr(open_state.handle, "metadata", None)
+            if isinstance(meta, dict) and meta.get("pending_branch"):
+                return False
 
         page_limit = self._default_window_size if limit is None else max(1, int(limit))
         provider = await self._accounts.provider_for(summary.account_key)
@@ -911,13 +918,18 @@ class ChatsService:
             )
         resp = await handle.get(message_id)
         branched = await resp.branch(title=title)
-        remote_id = getattr(branched, "remote_id", None) or getattr(branched, "id", None)
-        new_id = self._make_chat_id(summary.account_key, str(remote_id) if remote_id else None)
+        raw_remote = getattr(branched, "remote_id", None) or getattr(branched, "id", None)
+        branched_meta = getattr(branched, "metadata", None)
+        is_pending = (
+            isinstance(branched_meta, dict) and bool(branched_meta.get("pending_branch"))
+        ) or str(raw_remote or "").startswith("branch_")
+        effective_remote = None if is_pending else (str(raw_remote) if raw_remote else None)
+        new_id = self._make_chat_id(summary.account_key, effective_remote)
         now = time.time()
         new_summary = ChatSummary(
             id=new_id,
             account_key=summary.account_key,
-            remote_id=str(remote_id) if remote_id else None,
+            remote_id=effective_remote,
             title=str(getattr(branched, "title", None) or title or f"{summary.title} (Branch)"),
             project_id=summary.project_id,
             temporary=False,
@@ -925,21 +937,75 @@ class ChatsService:
             synced_at=now,
         )
         self._open_chats.put(new_id, _OpenChatState(summary=new_summary, handle=branched))
-        await self._db.execute(
+        src_rows = await self._db.fetch_all(
             """
-            INSERT INTO chats(id, account_key, remote_id, title, project_id, updated_at, synced_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?)
+            SELECT id, ordinal, role, text, parts_json, sources_json, artifacts_json,
+                   research_json, metrics_json, model, effort, actions_json,
+                   user_attachments_json, created_at
+            FROM messages
+            WHERE chat_id = ?
+            ORDER BY ordinal ASC
             """,
-            (
-                new_summary.id,
-                new_summary.account_key,
-                new_summary.remote_id,
-                new_summary.title,
-                new_summary.project_id,
-                new_summary.updated_at,
-                new_summary.synced_at,
-            ),
+            (chat_id,),
         )
+        copied_rows: list[tuple[Any, ...]] = []
+        cut_idx = len(src_rows)
+        for pos, row in enumerate(src_rows):
+            rid = str(row["id"])
+            if rid == message_id or rid.endswith(f":{message_id}"):
+                cut_idx = pos + 1
+                break
+        for idx, row in enumerate(src_rows[:cut_idx]):
+            copied_rows.append(
+                (
+                    f"{new_id}:{idx}",
+                    new_id,
+                    idx,
+                    row["role"],
+                    row["text"],
+                    row["parts_json"],
+                    row["sources_json"],
+                    row["artifacts_json"],
+                    row["research_json"],
+                    row["metrics_json"],
+                    row["model"],
+                    row["effort"],
+                    row["actions_json"],
+                    row["user_attachments_json"],
+                    row["created_at"],
+                )
+            )
+
+        def _persist_branch(conn: Any) -> None:
+            conn.execute(
+                """
+                INSERT INTO chats(id, account_key, remote_id, title, project_id, updated_at, synced_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_summary.id,
+                    new_summary.account_key,
+                    new_summary.remote_id,
+                    new_summary.title,
+                    new_summary.project_id,
+                    new_summary.updated_at,
+                    new_summary.synced_at,
+                ),
+            )
+            if copied_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO messages(
+                        id, chat_id, ordinal, role, text, parts_json, sources_json,
+                        artifacts_json, research_json, metrics_json, model, effort,
+                        actions_json, user_attachments_json, created_at
+                    )
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    copied_rows,
+                )
+
+        await self._db.transaction(_persist_branch)
         await self._events.emit(
             EventNames.CHAT_CREATED,
             account_key=summary.account_key,
