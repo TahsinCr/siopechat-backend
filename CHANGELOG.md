@@ -9,6 +9,12 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-03
+
+### Changed
+
+- Support `SIOPECHAT_INSTALL_METHOD` env override and `homebrew`, `winget`, `msi`, `portable`, and `aur` targets in `UpdaterService` (dropping official `pacman`), and add `can_self_upgrade()`.
+
 ## [1.0.0] - 2026-12-03
 
 ### Added

@@ -10,7 +10,18 @@ RoleLiteral = Literal["user", "assistant", "system", "tool"]
 PartKind = Literal["thinking", "text", "tool"]
 DownloadState = Literal["pending", "downloading", "completed", "failed"]
 ExportFormat = Literal["markdown", "json"]
-UpdateMethod = Literal["aur", "pacman", "uv_tool", "pipx", "pip", "git", "unknown"]
+UpdateMethod = Literal[
+    "aur",
+    "homebrew",
+    "uv_tool",
+    "pipx",
+    "pip",
+    "winget",
+    "msi",
+    "portable",
+    "git",
+    "unknown",
+]
 StreamEventKind = Literal[
     "started",
     "thinking_begin",

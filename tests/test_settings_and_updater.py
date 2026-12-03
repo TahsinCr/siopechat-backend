@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from siopechat_backend import BackendEvent, EventNames, SiopeBackend
 from tests.fakes import FakeProviderRegistry
@@ -82,6 +84,26 @@ class SettingsAndUpdaterTests(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertLess(_parse_version_tuple("2.0.0rc1"), _parse_version_tuple("2.0.0"))
                     self.assertEqual(_parse_version_tuple("2.0"), _parse_version_tuple("2.0.0"))
+
+                    with patch.dict(os.environ, {"SIOPECHAT_INSTALL_METHOD": "winget"}):
+                        self.assertEqual(backend.updater.detect_install_method(), "winget")
+                        self.assertEqual(
+                            backend.updater.upgrade_command_for("siopechat", "winget"),
+                            "winget upgrade TahsinCr.SiopeChat",
+                        )
+                        self.assertFalse(backend.updater.can_self_upgrade("winget"))
+                    with patch.dict(os.environ, {"SIOPECHAT_INSTALL_METHOD": "msi"}):
+                        self.assertEqual(backend.updater.detect_install_method(), "msi")
+                        self.assertIsNone(backend.updater.upgrade_command_for("siopechat", "msi"))
+                        self.assertFalse(backend.updater.can_self_upgrade("msi"))
+                    self.assertEqual(
+                        backend.updater.detect_install_method(
+                            executable_path="/opt/homebrew/Cellar/siopechat/1.0/bin/python"
+                        ),
+                        "homebrew",
+                    )
+                    self.assertTrue(backend.updater.can_self_upgrade("uv_tool"))
+                    self.assertFalse(backend.updater.can_self_upgrade("aur"))
                 finally:
                     await sub.cancel()
 

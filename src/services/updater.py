@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import json
+import os
 import re
 import sys
 import urllib.request
@@ -73,6 +74,24 @@ class UpdaterService:
     def __init__(self, *, fetcher: JsonFetcher | None = None) -> None:
         self._fetcher: JsonFetcher = fetcher or _default_json_fetch
 
+    _ENV_METHOD_ALIASES: dict[str, UpdateMethod] = {
+        "aur": "aur",
+        "yay": "aur",
+        "paru": "aur",
+        "homebrew": "homebrew",
+        "brew": "homebrew",
+        "uv_tool": "uv_tool",
+        "uv": "uv_tool",
+        "pipx": "pipx",
+        "pip": "pip",
+        "winget": "winget",
+        "msi": "msi",
+        "windows": "msi",
+        "windows_installer": "msi",
+        "portable": "portable",
+        "git": "git",
+    }
+
     def detect_install_method(
         self,
         package_name: str = "siopechat-backend",
@@ -81,6 +100,14 @@ class UpdaterService:
         module_path: str | None = None,
     ) -> UpdateMethod:
         """Infer how the package was installed so clients can display exact upgrade advice."""
+        env_method = (
+            os.environ.get("SIOPECHAT_INSTALL_METHOD", "").strip().lower().replace("-", "_")
+        )
+        if env_method in self._ENV_METHOD_ALIASES:
+            return self._ENV_METHOD_ALIASES[env_method]
+        if os.environ.get("SIOPECHAT_PORTABLE") == "1":
+            return "portable"
+
         exe = (executable_path or sys.executable or "").replace("\\", "/")
         mod = (module_path or str(Path(__file__).resolve())).replace("\\", "/")
 
@@ -88,10 +115,18 @@ class UpdaterService:
             return "uv_tool"
         if "/pipx/venvs/" in exe or "/pipx/venvs/" in mod:
             return "pipx"
-        if Path("/etc/arch-release").exists() and (
-            mod.startswith("/usr/lib/python") or exe.startswith("/usr/bin/")
+        if any(
+            marker in exe or marker in mod
+            for marker in ("/opt/homebrew/", "/usr/local/Cellar/", "/home/linuxbrew/")
         ):
-            return "pacman"
+            return "homebrew"
+        if Path("/etc/arch-release").exists() and (
+            mod.startswith("/usr/lib/python")
+            or exe.startswith("/usr/bin/")
+            or "/opt/siopechat" in exe
+            or "/opt/siopechat" in mod
+        ):
+            return "aur"
 
         try:
             dist = importlib.metadata.distribution(package_name)
@@ -115,11 +150,18 @@ class UpdaterService:
             "uv_tool": f"uv tool upgrade {package_name}",
             "pipx": f"pipx upgrade {package_name}",
             "pip": f"python -m pip install -U {package_name}",
-            "pacman": f"sudo pacman -Syu {package_name}",
+            "homebrew": f"brew upgrade {package_name}",
             "aur": f"yay -Syu {package_name}",
+            "winget": "winget upgrade TahsinCr.SiopeChat",
             "git": "git pull --ff-only && uv sync",
         }
         return mapping.get(method)
+
+    def can_self_upgrade(self, method: UpdateMethod) -> bool:
+        """Return True when in-app self-upgrade is safe without locking or breaking OS packages."""
+        if method in {"uv_tool", "pipx"}:
+            return True
+        return method == "pip" and os.name != "nt"
 
     async def check_update(
         self,
