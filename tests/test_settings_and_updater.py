@@ -71,6 +71,17 @@ class SettingsAndUpdaterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(info.update_available)
                     self.assertEqual(info.latest_version, "1.2.0")
                     self.assertEqual(info.upgrade_command, "uv tool upgrade siopechat-backend")
+
+                    from siopechat_backend.services.updater import _parse_version_tuple
+
+                    self.assertLess(
+                        _parse_version_tuple("2.0.0a0"), _parse_version_tuple("2.0.0b1")
+                    )
+                    self.assertLess(
+                        _parse_version_tuple("2.0.0b1"), _parse_version_tuple("2.0.0rc1")
+                    )
+                    self.assertLess(_parse_version_tuple("2.0.0rc1"), _parse_version_tuple("2.0.0"))
+                    self.assertEqual(_parse_version_tuple("2.0"), _parse_version_tuple("2.0.0"))
                 finally:
                     await sub.cancel()
 

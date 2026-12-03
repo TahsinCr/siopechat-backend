@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import json
+import re
 import sys
 import urllib.request
 from collections.abc import Awaitable, Callable
@@ -16,20 +17,41 @@ from ..types import UpdateInfo, UpdateMethod
 JsonFetcher = Callable[[str], Awaitable[dict[str, Any]]]
 
 
-def _parse_version_tuple(version: str) -> tuple[int, ...]:
-    parts: list[int] = []
-    for piece in version.lstrip("vV").split("."):
-        digits = ""
-        for ch in piece:
-            if ch.isdigit():
-                digits += ch
-            else:
-                break
-        if digits:
-            parts.append(int(digits))
-        else:
-            break
-    return tuple(parts)
+_PEP440_RE = re.compile(
+    r"^\s*v?"
+    r"(?:(?P<epoch>\d+)!)?"
+    r"(?P<release>\d+(?:\.\d+)*)"
+    r"(?P<pre>[-_.]?(?P<pre_l>a|alpha|b|beta|c|rc)[-_.]?(?P<pre_n>\d*))?"
+    r"(?P<post>[-_.]?(?:post|rev|r)[-_.]?(?P<post_n>\d*))?"
+    r"(?P<dev>[-_.]?dev[-_.]?(?P<dev_n>\d*))?"
+    r"(?:\+.*)?\s*$",
+    re.IGNORECASE,
+)
+_PRE_STAGE = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "rc": 2}
+
+
+def _parse_version_tuple(version: str) -> tuple[Any, ...]:
+    """Parse a PEP 440 version string into a comparable ordering key."""
+    match = _PEP440_RE.match(version)
+    if match is None:
+        parts = [int(p) for p in re.findall(r"\d+", version)]
+        return (0, tuple(parts), (1, 0, 0), (0, 0), (1, 0))
+    epoch = int(match.group("epoch") or 0)
+    release = [int(x) for x in match.group("release").split(".")]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+    pre_l = match.group("pre_l")
+    post_g = match.group("post")
+    dev_g = match.group("dev")
+    if pre_l:
+        pre_key: tuple[int, ...] = (0, _PRE_STAGE[pre_l.lower()], int(match.group("pre_n") or 0))
+    elif dev_g and not post_g:
+        pre_key = (-2, 0, 0)
+    else:
+        pre_key = (1, 0, 0)
+    post_key = (1, int(match.group("post_n") or 0)) if post_g else (0, 0)
+    dev_key = (0, int(match.group("dev_n") or 0)) if dev_g else (1, 0)
+    return (epoch, tuple(release), pre_key, post_key, dev_key)
 
 
 async def _default_json_fetch(url: str) -> dict[str, Any]:

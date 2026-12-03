@@ -45,9 +45,37 @@ class StorageAndCacheTests(unittest.IsolatedAsyncioTestCase):
             paths = AppPaths.resolve(tmp).ensure()
             self.assertEqual(paths.config_dir, Path(tmp).resolve() / "config")
             self.assertEqual(paths.db_path, Path(tmp).resolve() / "data" / "siopechat.sqlite3")
+            self.assertEqual(paths.downloads_dir, Path(tmp).resolve() / "downloads")
             if os.name == "posix":
                 mode = stat.S_IMODE(paths.data_dir.stat().st_mode)
                 self.assertEqual(mode, 0o700)
+
+    async def test_app_paths_env_and_default_downloads(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "SIOPECHAT_CONFIG_DIR": f"{tmp}/cfg",
+                "SIOPECHAT_DATA_DIR": f"{tmp}/dat",
+                "SIOPECHAT_CACHE_DIR": f"{tmp}/cch",
+                "SIOPECHAT_ARTIFACTS_DIR": f"{tmp}/art",
+                "SIOPECHAT_SESSIONS_DIR": f"{tmp}/ses",
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch(
+                    "siopechat_backend.paths.user_downloads_dir", return_value=f"{tmp}/OSDownloads"
+                ),
+            ):
+                os.environ.pop("SIOPECHAT_HOME", None)
+                os.environ.pop("SIOPECHAT_DOWNLOADS_DIR", None)
+                paths = AppPaths.resolve().ensure()
+                self.assertEqual(
+                    paths.downloads_dir, Path(f"{tmp}/OSDownloads/SiopeChat").resolve()
+                )
+                self.assertEqual(paths.artifacts_dir, Path(f"{tmp}/art").resolve())
+                self.assertEqual(paths.sessions_dir, Path(f"{tmp}/ses").resolve())
+                self.assertTrue(paths.downloads_dir.is_dir())
 
     async def test_safe_join_and_atomic_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

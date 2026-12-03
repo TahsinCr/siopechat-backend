@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from platformdirs import user_cache_dir, user_config_dir, user_data_dir
+from platformdirs import user_cache_dir, user_config_dir, user_data_dir, user_downloads_dir
 
 APP_NAME = "siopechat"
 APP_AUTHOR = "TahsinCr"
@@ -69,27 +69,37 @@ class AppPaths:
             resolved_downloads = Path(downloads_dir).expanduser()
         elif downloads_env:
             resolved_downloads = Path(downloads_env).expanduser()
+        elif base_root is not None:
+            resolved_downloads = base_root / "downloads"
         else:
-            resolved_downloads = data_dir / "downloads"
+            resolved_downloads = Path(user_downloads_dir()) / "SiopeChat"
+
+        artifacts_env = os.environ.get("SIOPECHAT_ARTIFACTS_DIR")
+        sessions_env = os.environ.get("SIOPECHAT_SESSIONS_DIR")
+        resolved_artifacts = (
+            Path(artifacts_env).expanduser() if artifacts_env else data_dir / "artifacts"
+        )
+        resolved_sessions = (
+            Path(sessions_env).expanduser() if sessions_env else data_dir / "sessions"
+        )
 
         return cls(
             config_dir=config_dir.resolve(),
             data_dir=data_dir.resolve(),
             cache_dir=cache_dir.resolve(),
             downloads_dir=resolved_downloads.resolve(),
-            artifacts_dir=(data_dir / "artifacts").resolve(),
-            sessions_dir=(data_dir / "sessions").resolve(),
+            artifacts_dir=resolved_artifacts.resolve(),
+            sessions_dir=resolved_sessions.resolve(),
             db_path=(data_dir / "siopechat.sqlite3").resolve(),
             settings_path=(config_dir / "config.json").resolve(),
         )
 
     def ensure(self) -> AppPaths:
-        """Create required directories with owner-only 0o700 permissions on POSIX."""
+        """Create required directories, applying 0o700 permissions to internal state dirs on POSIX."""
         for directory in (
             self.config_dir,
             self.data_dir,
             self.cache_dir,
-            self.downloads_dir,
             self.artifacts_dir,
             self.sessions_dir,
         ):
@@ -99,4 +109,5 @@ class AppPaths:
                     os.chmod(directory, 0o700)
                 except OSError:
                     pass
+        self.downloads_dir.mkdir(parents=True, exist_ok=True)
         return self

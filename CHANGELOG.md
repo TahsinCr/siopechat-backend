@@ -5,7 +5,7 @@ All notable changes to `siopechat-backend` are documented here.
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/).
 Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-> **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.2,<3`), removing all terminal UI coupling and legacy compatibility layers.
+> **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
 ## [Unreleased]
 
@@ -14,15 +14,20 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Add SQLite search across chat titles, messages, artifacts, and sources, plus persistent user tags with reserved-name validation.
 - Emit `generation_end` with estimated token and duration metrics before provider confirmation. Prepare the next turn in the background after completion, and retain user attachments for later download.
 - Expose tool activity through `ToolEvent`, `ToolPart`, `StreamUpdate(kind="tool")`, and `PartRecord(kind="tool", metadata=...)`.
-- Create the asynchronous `siopechat_backend` package with typed public records and a PEP 561 marker. The `SiopeBackend` facade exposes settings, accounts, models, chats, messages, projects, downloads, and updates using WebAI Provider (`>=2.1.2,<3`), including its web search, image generation, and Deep Research tools.
+- Create the asynchronous `siopechat_backend` package with typed public records and a PEP 561 marker. The `SiopeBackend` facade exposes settings, accounts, models, chats, messages, projects, downloads, and updates using WebAI Provider (`>=2.1.4,<3`), including its web search, image generation, and Deep Research tools.
 - Add a dedicated SQLite worker with WAL, transactional migrations, bounded in-memory chat state, and explicit `chats.evict()` support.
 - Save inline artifacts to disk and download provider artifacts atomically with path and symlink guards. Offer safe text previews and detect AUR, uv tool, pipx, editable, and pip installations for update guidance.
 - Use FlowEvent, FlowCoord, and FlowPipeline for event delivery, stale-work protection, per-chat serialization, and shutdown. Add bilingual API documentation, CI, CodeQL and release workflows, Dependabot, typing contracts, and offline tests.
 
 ### Changed
 
+- Default `AppPaths.downloads_dir` to `<OS Downloads>/SiopeChat` when not in portable `SIOPECHAT_HOME`/`root` mode, add `SIOPECHAT_ARTIFACTS_DIR` and `SIOPECHAT_SESSIONS_DIR` env overrides, and restrict `0o700` POSIX permissions to internal state directories.
 - Track estimated tokens incrementally as response parts stream in.
 - Persist model catalogs in SQLite and refresh account catalogs and chats concurrently while applying only detected changes.
+
+### Fixed
+
+- Compare PEP 440 pre-release and final versions accurately in `UpdaterService` (for example `2.0.0a0 < 2.0.0`).
 - Reuse one provider project list for account and project-chat synchronization, and compare models against a single cached snapshot.
 - Apply chat listing diffs in one SQLite worker operation.
 - Load and decode archived message windows on the SQLite worker, and reuse one provider history request for local hydration and synchronization.
