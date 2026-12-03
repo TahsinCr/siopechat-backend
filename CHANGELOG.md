@@ -20,6 +20,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Added
 
+- Support `ToolEvent` and `ToolPart` from `webaiprovider` via `StreamUpdate(kind="tool", ...)` and `PartRecord(kind="tool", metadata=...)`, preserving tool metadata across SQLite persistence.
 - Create the greenfield `siopechat-backend` package (`siopechat_backend`) with typed `@dataclass(frozen=True, slots=True)` public contracts and PEP 561 `py.typed` metadata.
 - Add dedicated single-thread `AsyncSQLite` (`WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`, transactional `schema_version` migrations) paired with strict L1 memory bounds (`BoundedLRUCache` for active chats and explicit `chats.evict()`).
 - Add `SiopeBackend` async facade and services (`settings`, `accounts`, `models`, `chats`, `messages`, `projects`, `downloads`, `updater`) using `webaiprovider>=2.1.2,<3` (`AsyncWebAIProvider`, `WebSearchTool`, `ImageGenerationTool`, `DeepResearchTool`, `GeminiDeepResearchTool`, `Artifact`, `Source.cited`).
