@@ -717,6 +717,7 @@ class MessagesService:
                 is_token_estimated=metrics_end.is_token_estimated,
                 spark=metrics_end.spark,
             )
+            await self._chats._bind_confirmed_chat(chat_id, getattr(final_response, "chat", None))
             if not ordered_parts and final_response is not None:
                 converted = response_pair_to_records(
                     chat_id,
@@ -757,36 +758,6 @@ class MessagesService:
                 final_research = (
                     research_to_record(getattr(final_response, "research", None)) or latest_research
                 )
-                open_st = self._chats._open_chats.get(chat_id)
-                if (
-                    open_st is not None
-                    and open_st.summary.remote_id is None
-                    and not open_st.summary.temporary
-                ):
-                    resolved_remote = getattr(open_st.handle, "remote_id", None) or getattr(
-                        getattr(final_response, "chat", None), "remote_id", None
-                    )
-                    if (
-                        isinstance(resolved_remote, str)
-                        and resolved_remote
-                        and not resolved_remote.startswith("branch_")
-                    ):
-                        now_ts = time.time()
-                        await self._db.execute(
-                            "UPDATE chats SET remote_id = ?, updated_at = ? WHERE id = ?",
-                            (resolved_remote, now_ts, chat_id),
-                        )
-                        s = open_st.summary
-                        open_st.summary = type(s)(
-                            id=s.id,
-                            account_key=s.account_key,
-                            remote_id=resolved_remote,
-                            title=s.title,
-                            project_id=s.project_id,
-                            temporary=s.temporary,
-                            updated_at=now_ts,
-                            synced_at=s.synced_at,
-                        )
                 msg_id = str(
                     getattr(final_response, "id", None)
                     or getattr(final_response, "remote_id", None)

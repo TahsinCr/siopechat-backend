@@ -5,12 +5,78 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import unittest
+from dataclasses import replace
+from unittest.mock import AsyncMock, patch
 
-from siopechat_backend import SiopeBackend, WebAIProviderType
+from webaiprovider import TextPart
+
+from siopechat_backend import (
+    MessageMetrics,
+    MessageRecord,
+    PartRecord,
+    SiopeBackend,
+    WebAIProviderType,
+)
 from tests.fakes import FakeProviderRegistry
 
 
 class ChatsAndHistoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_history_sync_preserves_older_rows_and_concurrent_local_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=FakeProviderRegistry()) as backend:
+                account = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "fixture"}
+                )
+                chat = await backend.chats.create(account.key, title="History")
+                for i in range(4):
+                    async for _ in backend.messages.send(chat.id, f"Prompt {i}"):
+                        pass
+                await backend.chats.sync_chat(chat.id, limit=10)
+                history = await backend.chats.get_all_messages(chat.id)
+                measured = replace(history[-1], metrics=MessageMetrics(duration_seconds=17))
+                await backend.chats.save_messages(chat.id, [measured])
+                provider = await backend.accounts.provider_for(account.key)
+                remote = provider.chats.items[chat.remote_id]
+                remote.history[-1]._set_parts([TextPart("corrected", "Updated answer")])
+                await backend.chats.evict(chat.id)
+
+                with patch.object(provider.chats, "get", wraps=provider.chats.get) as get_metadata:
+                    self.assertTrue(await backend.chats.sync_chat(chat.id, limit=1))
+                    self.assertFalse(await backend.chats.sync_chat(chat.id, limit=1))
+                    get_metadata.assert_not_awaited()
+                synced = await backend.chats.get_all_messages(chat.id)
+                self.assertEqual(synced[:-1], history[:-1])
+                self.assertEqual(synced[-1].text, "Updated answer")
+                self.assertEqual(synced[-1].metrics, measured.metrics)
+                trace = PartRecord("tool_1", "tool", "Result", {"tool": "lookup"})
+                await backend.chats.save_messages(
+                    chat.id, [replace(synced[-1], parts=(trace, *synced[-1].parts))]
+                )
+                self.assertFalse(await backend.chats.sync_chat(chat.id, limit=1))
+                synced = await backend.chats.get_all_messages(chat.id)
+                self.assertEqual(synced[-1].parts[0], trace)
+
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def delayed_history(*_args, **_kwargs):
+                    started.set()
+                    await release.wait()
+                    return remote, remote.history[-1:]
+
+                with patch.object(
+                    provider.chats, "get_with_responses", AsyncMock(side_effect=delayed_history)
+                ):
+                    sync = asyncio.create_task(backend.chats.sync_chat(chat.id, limit=1))
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    pending = MessageRecord("pending", chat.id, len(synced), "user", "New prompt")
+                    try:
+                        await backend.chats.save_messages(chat.id, [pending])
+                        remote.history[-1]._set_parts([TextPart("old", "Late snapshot")])
+                    finally:
+                        release.set()
+                    self.assertFalse(await sync)
+                self.assertEqual(await backend.chats.get_all_messages(chat.id), (*synced, pending))
+
     async def test_l1_bounded_eviction_and_windowed_paging(self) -> None:
         registry = FakeProviderRegistry()
         with tempfile.TemporaryDirectory() as tmp:
@@ -143,6 +209,41 @@ class ChatsAndHistoryTests(unittest.IsolatedAsyncioTestCase):
                     "SELECT id FROM chats WHERE id = ?", (branched.id,)
                 )
                 self.assertIsNone(row)
+
+    async def test_pending_branch_binds_on_first_confirmed_reply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=FakeProviderRegistry()) as backend:
+                account = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "fixture"}
+                )
+                chat = await backend.chats.create(account.key)
+                async for _ in backend.messages.send(chat.id, "Original"):
+                    pass
+                reply = (await backend.chats.get_all_messages(chat.id))[-1]
+                provider = await backend.accounts.provider_for(account.key)
+                remote = provider.chats.items[chat.remote_id]
+                draft = await provider.chats.create(title="Draft")
+                draft.remote_id = "branch_pending"
+                with patch.object(remote.by_id[reply.id], "branch", return_value=draft):
+                    branch = await backend.chats.branch(chat.id, reply.id)
+                self.assertIsNone(branch.remote_id)
+
+                create = draft.responses.create
+
+                async def confirm(*args, **kwargs):
+                    draft.remote_id = draft.id
+                    return await create(*args, **kwargs)
+
+                with patch.object(draft.responses, "create", side_effect=confirm):
+                    async for _ in backend.messages.send(branch.id, "First reply"):
+                        pass
+                await backend.chats.sync_account(account.key)
+                await backend.chats.evict(branch.id)
+                self.assertEqual((await backend.chats.get_summary(branch.id)).remote_id, draft.id)
+                chats = await backend.chats.list(account.key)
+                self.assertEqual(
+                    [item.id for item in chats.items if item.remote_id == draft.id], [branch.id]
+                )
 
 
 if __name__ == "__main__":

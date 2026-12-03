@@ -248,7 +248,15 @@ def response_pair_to_records(
 
 def message_record_to_row(msg: MessageRecord) -> tuple[Any, ...]:
     """Serialize a MessageRecord into the SQLite messages INSERT tuple."""
-    parts_payload = [{"id": p.id, "kind": p.kind, "text": p.text} for p in msg.parts]
+    parts_payload = [
+        {
+            "id": p.id,
+            "kind": p.kind,
+            "text": p.text,
+            **({"metadata": p.metadata} if p.metadata else {}),
+        }
+        for p in msg.parts
+    ]
     sources_payload = [
         {
             "id": s.id,

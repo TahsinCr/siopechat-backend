@@ -410,7 +410,7 @@ class FakeChatsCollection:
     ) -> tuple[FakeChat, list[Response]]:
         del include_projects
         chat = self.items[item_id]
-        return chat, list(chat.history[: limit or 50])
+        return chat, list(chat.history if limit is None else chat.history[-limit:] if limit else ())
 
 
 class FakeModelsCollection:
