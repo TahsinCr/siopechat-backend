@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -19,6 +20,26 @@ from siopechat_backend.types import StorageError
 
 
 class StorageAndCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_batch_and_transaction_leave_no_partial_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = await AsyncSQLite(Path(tmp) / "test.sqlite3").open()
+            try:
+                await db.execute("CREATE TABLE batch_test (id INTEGER PRIMARY KEY)")
+                insert = "INSERT INTO batch_test VALUES (?)"
+                with self.assertRaises(sqlite3.IntegrityError):
+                    await db.execute_many(insert, [(1,), (1,)])
+
+                def fail(conn: sqlite3.Connection) -> None:
+                    conn.execute(insert, (2,))
+                    raise RuntimeError("abort")
+
+                with self.assertRaisesRegex(RuntimeError, "abort"):
+                    await db.transaction(fail)
+                self.assertEqual(await db.fetch_all("SELECT id FROM batch_test"), [])
+                self.assertEqual(await db.execute_many(insert, [(3,), (4,)]), 2)
+            finally:
+                await db.close()
+
     async def test_app_paths_ensure_permissions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths = AppPaths.resolve(tmp).ensure()

@@ -17,6 +17,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Fixed
 
 - Preserve archived messages when a chat is missing from a remote list.
+- Make bulk SQLite writes atomic and roll back incomplete batches.
 
 ### Added
 

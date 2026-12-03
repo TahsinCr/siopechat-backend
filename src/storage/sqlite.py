@@ -107,13 +107,7 @@ class AsyncSQLite:
 
     async def execute_many(self, sql: str, seq_of_params: Sequence[Sequence[Any]]) -> int:
         """Run a parameterized batch write inside one transaction."""
-        return await self.run(self._execute_many_sync, sql, seq_of_params)
-
-    def _execute_many_sync(self, sql: str, seq_of_params: Sequence[Sequence[Any]]) -> int:
-        conn = self._require_conn()
-        with conn:
-            cursor = conn.executemany(sql, seq_of_params)
-            return cursor.rowcount
+        return await self.transaction(lambda conn: conn.executemany(sql, seq_of_params).rowcount)
 
     async def fetch_one(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
         """Fetch zero or one row cleanly."""
@@ -131,12 +125,16 @@ class AsyncSQLite:
         conn = self._require_conn()
         return conn.execute(sql, params).fetchall()
 
+    async def read(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+        """Read and decode related rows in one turn on the SQLite worker."""
+        return await self.run(lambda: fn(self._require_conn()))
+
     async def transaction(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
         """Run an atomic multi-statement unit of work inside one SQLite transaction."""
 
         def _tx() -> _T:
-            conn = self._require_conn()
-            with conn:
+            with self._require_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 return fn(conn)
 
         return await self.run(_tx)
