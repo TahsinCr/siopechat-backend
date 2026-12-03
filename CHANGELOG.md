@@ -9,13 +9,25 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Add SQLite search across chat titles, messages, artifacts, and sources, plus persistent user tags with reserved-name validation.
+- Emit `generation_end` with estimated token and duration metrics before provider confirmation. Prepare the next turn in the background after completion, and retain user attachments for later download.
+- Expose tool activity through `ToolEvent`, `ToolPart`, `StreamUpdate(kind="tool")`, and `PartRecord(kind="tool", metadata=...)`.
+- Create the asynchronous `siopechat_backend` package with typed public records and a PEP 561 marker. The `SiopeBackend` facade exposes settings, accounts, models, chats, messages, projects, downloads, and updates using WebAI Provider (`>=2.1.2,<3`), including its web search, image generation, and Deep Research tools.
+- Add a dedicated SQLite worker with WAL, transactional migrations, bounded in-memory chat state, and explicit `chats.evict()` support.
+- Save inline artifacts to disk and download provider artifacts atomically with path and symlink guards. Offer safe text previews and detect AUR, uv tool, pipx, editable, and pip installations for update guidance.
+- Use FlowEvent, FlowCoord, and FlowPipeline for event delivery, stale-work protection, per-chat serialization, and shutdown. Add bilingual API documentation, CI, CodeQL and release workflows, Dependabot, typing contracts, and offline tests.
+
 ### Changed
 
 - Track estimated tokens incrementally as response parts stream in.
+- Persist model catalogs in SQLite and refresh account catalogs and chats concurrently while applying only detected changes.
 - Reuse one provider project list for account and project-chat synchronization, and compare models against a single cached snapshot.
 - Apply chat listing diffs in one SQLite worker operation.
 - Load and decode archived message windows on the SQLite worker, and reuse one provider history request for local hydration and synchronization.
-- Avoid acquiring the provider lock on local-only chat opens and use per-account synchronization locks.
+- Open archived chats locally without acquiring a provider lock or fetching remote history. Synchronize accounts with separate locks.
+- Load account capabilities when needed and ignore irrelevant cookies when detecting duplicate browser sessions.
 - Bound streamed `ToolEvent` part text to 512 characters and skip redundant `StreamUpdate(kind="tool")` yields for the same part ID.
 
 ### Fixed
@@ -23,15 +35,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Preserve archived messages when a chat is missing from a remote list.
 - Make bulk SQLite writes atomic and roll back incomplete batches.
 - Preserve earlier archived messages and local timing data when synchronizing a recent history window. Ignore remote snapshots superseded by local writes.
+- Include project chats when opening and synchronizing conversations, and remove the fixed 50-chat synchronization cap.
+- Start consuming message operations directly and calculate generation throughput from the start of generation.
 - Keep pending ChatGPT branches local with source messages copied in SQLite, skip remote `sync_chat()` on `pending_branch` handles, and bind the confirmed `remote_id` after the first successful reply.
 - Persist tool part metadata across SQLite storage and history hydration.
-
-### Added
-
-- Support `ToolEvent` and `ToolPart` from `webaiprovider` via `StreamUpdate(kind="tool", ...)` and `PartRecord(kind="tool", metadata=...)`, preserving tool metadata across SQLite persistence.
-- Create the greenfield `siopechat-backend` package (`siopechat_backend`) with typed `@dataclass(frozen=True, slots=True)` public contracts and PEP 561 `py.typed` metadata.
-- Add dedicated single-thread `AsyncSQLite` (`WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`, transactional `schema_version` migrations) paired with strict L1 memory bounds (`BoundedLRUCache` for active chats and explicit `chats.evict()`).
-- Add `SiopeBackend` async facade and services (`settings`, `accounts`, `models`, `chats`, `messages`, `projects`, `downloads`, `updater`) using `webaiprovider>=2.1.2,<3` (`AsyncWebAIProvider`, `WebSearchTool`, `ImageGenerationTool`, `DeepResearchTool`, `GeminiDeepResearchTool`, `Artifact`, `Source.cited`).
-- Add disk-backed inline artifact storage (`data/artifacts/`), atomic download persistence via `chat.download(artifact)` with safe path/symlink guards, safe terminal `read_preview()` for text/code/Markdown/JSON files, and install-method detection (`aur`, `uv_tool`, `pipx`, `editable`, `pip`) in `UpdaterService`.
-- Wire `flowevent` (`AsyncEventBus`), `flowcoord` (`AsyncLatestTaskCoordinator`, `AsyncKeyedConcurrencyLimiter`, `AsyncTaskScope`), and `flowpipeline` (`AsyncPipeline`) for stale-sync protection, per-chat serialization, and graceful shutdown.
-- Add bilingual documentation (`docs/en/`, `docs/tr/`), GitHub Actions CI/CodeQL/Release workflows, Dependabot config, typing contracts, and an offline `unittest` suite.
