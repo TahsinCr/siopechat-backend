@@ -9,6 +9,8 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-03
+
 ### Added
 
 - Add SQLite search across chat titles, messages, artifacts, and sources, plus persistent user tags with reserved-name validation.
