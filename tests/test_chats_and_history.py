@@ -245,6 +245,55 @@ class ChatsAndHistoryTests(unittest.IsolatedAsyncioTestCase):
                     [item.id for item in chats.items if item.remote_id == draft.id], [branch.id]
                 )
 
+    async def test_client_uuid_handle_creates_local_draft_and_binds_without_duplicates(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=FakeProviderRegistry()) as backend:
+                account = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "fixture"}
+                )
+                proj = await backend.projects.create(account.key, "Work")
+                provider = await backend.accounts.provider_for(account.key)
+
+                # Simulate real webaiprovider handle: non-None client UUID `.id`, None `.remote_id` until send
+                draft = await provider.chats.create(title="Draft Title", project=proj.remote_id)
+                server_remote_id = draft.id
+                draft.id = "client-uuid-9999"
+                draft.remote_id = None
+                draft.title = "Draft Title"
+
+                orig_resp_create = draft.responses.create
+
+                async def confirm_on_send(*args, **kwargs):
+                    draft.remote_id = server_remote_id
+                    draft.title = "Server Generated Title"
+                    return await orig_resp_create(*args, **kwargs)
+
+                with patch.object(provider.chats, "create", return_value=draft):
+                    chat = await backend.chats.create(
+                        account.key, title="Draft Title", project_id=proj.id
+                    )
+
+                self.assertIn("::local_", chat.id)
+                self.assertIsNone(chat.remote_id)
+                self.assertEqual(chat.project_id, proj.id)
+
+                with patch.object(draft.responses, "create", side_effect=confirm_on_send):
+                    async for _ in backend.messages.send(chat.id, "Hello project"):
+                        pass
+
+                bound = await backend.chats.get_summary(chat.id)
+                self.assertEqual(bound.remote_id, server_remote_id)
+                self.assertEqual(bound.project_id, proj.id)
+                self.assertEqual(bound.title, "Server Generated Title")
+
+                await backend.chats.sync_account(account.key)
+                all_chats = (await backend.chats.list(account.key, limit=100)).items
+                matching = [item for item in all_chats if item.remote_id == server_remote_id]
+                self.assertEqual([item.id for item in matching], [chat.id])
+                self.assertEqual(matching[0].project_id, proj.id)
+
 
 if __name__ == "__main__":
     unittest.main()
