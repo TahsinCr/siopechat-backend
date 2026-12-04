@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
 
-from webaiprovider import AsyncChat, AsyncProject, Capability
+from webaiprovider import AsyncChat, AsyncProject, Capability, WebAIProviderType
 
 from ..events import BackendEventDispatcher, EventNames
 from ..paths import AppPaths
@@ -18,6 +18,8 @@ from ..types import ChatSummary, MessageRecord
 from ._normalize import message_record_to_row, response_pair_to_records, row_to_message_record
 from .accounts import AccountsService
 from .projects import _list_remote_projects
+
+_WEBAI_PROVIDERS = frozenset(p.value for p in WebAIProviderType)
 
 _SAVE_MESSAGES_SQL = """
     INSERT OR REPLACE INTO messages(
@@ -65,10 +67,12 @@ async def persist_synced_chats_diff(
     *,
     project_id: str | None = None,
     prune: bool = False,
+    prune_archived: bool = False,
+    on_evict: Callable[[str], Any] | None = None,
 ) -> tuple[tuple[ChatSummary, ...], bool]:
     """Upsert/prune remote chat summaries in SQLite while preserving bound `local_` drafts."""
 
-    def _tx(conn: sqlite3.Connection) -> tuple[tuple[ChatSummary, ...], bool]:
+    def _tx(conn: sqlite3.Connection) -> tuple[tuple[ChatSummary, ...], bool, tuple[str, ...]]:
         if project_id is not None:
             existing_rows = conn.execute(
                 "SELECT * FROM chats WHERE account_key = ? AND project_id = ?",
@@ -120,15 +124,36 @@ async def persist_synced_chats_diff(
                 top_existing = {cid for cid, (_t, pid) in existing_map.items() if pid is None}
                 removed_ids = top_existing - set(incoming_map)
 
-        deleted = (
-            conn.executemany(
-                """DELETE FROM chats WHERE id = ? AND remote_id IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_id = chats.id)""",
-                ((chat_id,) for chat_id in removed_ids),
-            ).rowcount
-            if removed_ids
-            else 0
-        )
+        pruned_ids: tuple[str, ...] = ()
+        if removed_ids:
+            placeholders = ",".join("?" for _ in removed_ids)
+            params = tuple(sorted(removed_ids))
+            if prune_archived:
+                pruned_rows = conn.execute(
+                    f"""SELECT id FROM chats WHERE id IN ({placeholders})
+                    AND (
+                        remote_id IS NOT NULL
+                        OR (
+                            remote_id IS NULL
+                            AND synced_at < ?
+                            AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_id = chats.id)
+                        )
+                    )""",
+                    (*params, now - 5.0),
+                ).fetchall()
+            else:
+                pruned_rows = conn.execute(
+                    f"""SELECT id FROM chats WHERE remote_id IS NOT NULL AND id IN ({placeholders})
+                    AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_id = chats.id)""",
+                    params,
+                ).fetchall()
+            pruned_ids = tuple(str(r["id"]) for r in pruned_rows)
+            if pruned_ids:
+                conn.executemany(
+                    "DELETE FROM chats WHERE id = ?",
+                    ((chat_id,) for chat_id in pruned_ids),
+                )
+        deleted = len(pruned_ids)
         changed = bool(deleted) or any(
             existing_map.get(cid) != pair for cid, pair in incoming_map.items()
         )
@@ -136,7 +161,7 @@ async def persist_synced_chats_diff(
             existing_summaries = tuple(
                 row_to_summary(r) for r in existing_rows if str(r["id"]) in incoming_map
             )
-            return existing_summaries, False
+            return existing_summaries, False, ()
 
         conn.executemany(
             """
@@ -152,23 +177,35 @@ async def persist_synced_chats_diff(
                 for chat_id, remote_id, title, proj_id, updated_at in incoming_rows
             ),
         )
-        return tuple(
-            ChatSummary(
-                id=chat_id,
-                account_key=account_key,
-                remote_id=remote_id,
-                title=title,
-                project_id=proj_id,
-                temporary=False,
-                updated_at=updated_at,
-                synced_at=now,
-            )
-            for chat_id, remote_id, title, proj_id, updated_at in incoming_rows
-        ), True
+        return (
+            tuple(
+                ChatSummary(
+                    id=chat_id,
+                    account_key=account_key,
+                    remote_id=remote_id,
+                    title=title,
+                    project_id=proj_id,
+                    temporary=False,
+                    updated_at=updated_at,
+                    synced_at=now,
+                )
+                for chat_id, remote_id, title, proj_id, updated_at in incoming_rows
+            ),
+            True,
+            pruned_ids,
+        )
 
-    summaries, changed = await db.transaction(_tx)
+    summaries, changed, pruned_ids = await db.transaction(_tx)
     if not changed:
         return summaries, False
+    for cid in pruned_ids:
+        if on_evict is not None:
+            on_evict(cid)
+        await events.emit(
+            EventNames.CHAT_DELETED,
+            account_key=account_key,
+            chat_id=cid,
+        )
     await events.emit(
         EventNames.CHAT_SYNCED,
         account_key=account_key,
@@ -188,8 +225,11 @@ async def sync_account_diff(
     limit: int | None = None,
     include_projects: bool = True,
     project_snapshot: Awaitable[list[AsyncProject]] | None = None,
+    on_evict: Callable[[str], Any] | None = None,
 ) -> tuple[tuple[ChatSummary, ...], bool]:
     """Diff-sync top-level and project chats for `account_key`."""
+    info = await accounts.get(account_key)
+    prune_archived = str(info.provider) in _WEBAI_PROVIDERS
     remote_items = await fetch_remote_chats(accounts, account_key, limit=limit)
     summaries, any_changed = await persist_synced_chats_diff(
         db,
@@ -198,6 +238,8 @@ async def sync_account_diff(
         account_key,
         remote_items,
         prune=(limit is None) or (bool(remote_items) and len(remote_items) < limit),
+        prune_archived=prune_archived,
+        on_evict=on_evict,
     )
     all_summaries = {summary.id: summary for summary in summaries}
 
@@ -227,6 +269,8 @@ async def sync_account_diff(
                     remote_chats,
                     project_id=make_chat_id(account_key, str(remote_id)),
                     prune=(limit is None) or len(remote_chats) < limit,
+                    prune_archived=prune_archived,
+                    on_evict=on_evict,
                 )
             except Exception:
                 continue

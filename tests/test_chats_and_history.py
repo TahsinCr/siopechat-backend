@@ -152,13 +152,23 @@ class ChatsAndHistoryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(chat_row)
                 self.assertEqual(msg_rows, [])
 
-    async def test_short_remote_listing_preserves_archived_messages(self) -> None:
+    async def test_webai_sync_prunes_deleted_chats_and_messages_while_non_webai_preserves(
+        self,
+    ) -> None:
         registry = FakeProviderRegistry()
         with tempfile.TemporaryDirectory() as tmp:
             async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
                 acc = await backend.accounts.add_from_cookies(
                     WebAIProviderType.CHATGPT, {"session": "fixture"}
                 )
+                deleted_events: list[str] = []
+
+                async def _on_event(env) -> None:  # type: ignore[no-untyped-def]
+                    if env.event.event_type == "chat.deleted" and env.event.chat_id:
+                        deleted_events.append(env.event.chat_id)
+
+                sub = await backend.events.subscribe(_on_event)
+                del sub
                 archived = await backend.chats.create(acc.key, title="Archived")
                 async for _ in backend.messages.send(archived.id, "Locally retained"):
                     pass
@@ -167,11 +177,50 @@ class ChatsAndHistoryTests(unittest.IsolatedAsyncioTestCase):
                 del provider.chats.items[archived.remote_id]
 
                 await backend.chats.sync_account(acc.key)
-                await backend.chats.evict(archived.id)
-                window = await backend.chats.open(archived.id, auto_prepare=False)
+                await asyncio.sleep(0.02)
+
+                chat_row = await backend.db.fetch_one(
+                    "SELECT id FROM chats WHERE id = ?", (archived.id,)
+                )
+                msg_rows = await backend.db.fetch_all(
+                    "SELECT id FROM messages WHERE chat_id = ?", (archived.id,)
+                )
+                self.assertIsNone(chat_row)
+                self.assertEqual(msg_rows, [])
+                self.assertIn(archived.id, deleted_events)
+                self.assertIsNone(backend.chats._open_chats.peek(archived.id))
+
+                # Non-WebAI (e.g. future API) providers must preserve local chats & messages
+                api_acc_key = "openai_api:key1"
+                await backend.db.execute(
+                    """
+                    INSERT INTO accounts(key, provider, label, enabled, updated_at)
+                    VALUES(?, ?, ?, 1, 1.0)
+                    """,
+                    (api_acc_key, "openai_api", "API"),
+                )
+                api_chat_id = f"{api_acc_key}::r1"
+                await backend.db.execute(
+                    "INSERT INTO chats(id, account_key, remote_id, title, updated_at, synced_at) VALUES(?, ?, 'r1', 'Local API', 1.0, 1.0)",
+                    (api_chat_id, api_acc_key),
+                )
+                await backend.db.execute(
+                    "INSERT INTO messages(id, chat_id, ordinal, role, text, created_at) VALUES('m1', ?, 0, 'user', 'Keep me', 1.0)",
+                    (api_chat_id,),
+                )
+                await backend.chats._persist_synced_chats_diff(
+                    api_acc_key, [], prune=True, prune_archived=False
+                )
+                self.assertIsNotNone(
+                    await backend.db.fetch_one("SELECT id FROM chats WHERE id = ?", (api_chat_id,))
+                )
                 self.assertEqual(
-                    [message.text for message in window.messages],
-                    ["Locally retained", "Echo(Locally retained)"],
+                    len(
+                        await backend.db.fetch_all(
+                            "SELECT id FROM messages WHERE chat_id = ?", (api_chat_id,)
+                        )
+                    ),
+                    1,
                 )
 
     async def test_sync_branch_rename_move_and_delete(self) -> None:

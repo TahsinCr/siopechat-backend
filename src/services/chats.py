@@ -223,6 +223,7 @@ class ChatsService:
             limit=limit,
             include_projects=include_projects,
             project_snapshot=project_snapshot,
+            on_evict=self._open_chats.evict,
         )
 
     async def _fetch_remote_chats(self, account_key: str, *, limit: int | None) -> list[AsyncChat]:
@@ -243,6 +244,7 @@ class ChatsService:
         *,
         project_id: str | None = None,
         prune: bool = False,
+        prune_archived: bool = False,
     ) -> tuple[tuple[ChatSummary, ...], bool]:
         return await persist_synced_chats_diff(
             self._db,
@@ -252,6 +254,8 @@ class ChatsService:
             remote_chats,
             project_id=project_id,
             prune=prune,
+            prune_archived=prune_archived,
+            on_evict=self._open_chats.evict,
         )
 
     async def ensure_handle(
