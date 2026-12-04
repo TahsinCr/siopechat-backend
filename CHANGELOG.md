@@ -9,6 +9,8 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-04
+
 ### Changed
 
 - Extract remote diff-sync and history normalization helpers into `services._chat_sync` and streaming part aggregation into `services._stream_agg` (`StreamPartBuffer`, `StreamAccumulator`), slimming `ChatsService` and `MessagesService`.
