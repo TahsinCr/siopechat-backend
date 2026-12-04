@@ -15,7 +15,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
-- Keep unsent drafts created via `ChatsService.create()` on `local_<uuid>` with `remote_id=None` instead of treating client-side handle IDs as confirmed remote IDs, emit `EventNames.CHAT_UPDATED` with `rebound_from` when `_bind_confirmed_chat()` binds a draft, attach `project` handles when reconstructing project chats in `ensure_handle()`, and query all bound `local_` drafts across the account during sync to prevent duplicate rows.
+- Keep unsent drafts created via `ChatsService.create()` on `local_<uuid>` with `remote_id=None` instead of treating client-side handle IDs as confirmed remote IDs, strip any `account_key::` prefix in the `project_id` fallback, emit `EventNames.CHAT_UPDATED` with `rebound_from` when `_bind_confirmed_chat()` binds a draft, attach `project` handles when reconstructing project chats in `ensure_handle()`, and query all bound `local_` drafts across the account during sync to prevent duplicate rows.
 - Prune remote-deleted `WebAIProviderType` chats (along with their cascaded `messages` and stale empty `local_` drafts) during `sync_account_diff()`, evicting them from `_open_chats` and emitting `EventNames.CHAT_DELETED` while preserving local history for non-WebAI providers.
 
 ## [1.0.1] - 2026-12-03

@@ -372,7 +372,7 @@ class ChatsService:
             project_arg = (
                 str(proj_row["remote_id"])
                 if proj_row is not None and proj_row["remote_id"]
-                else project_id
+                else (project_id.split("::", 1)[-1] if "::" in project_id else project_id)
             )
 
         handle = await provider.chats.create(title=title, project=project_arg, temporary=temporary)
