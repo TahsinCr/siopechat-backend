@@ -178,6 +178,20 @@ class ChatsAndHistoryTests(unittest.IsolatedAsyncioTestCase):
 
                 await backend.chats.sync_account(acc.key)
                 await asyncio.sleep(0.02)
+                # Open/active chat in L1 _open_chats must NOT be pruned during sync
+                self.assertIsNotNone(
+                    await backend.db.fetch_one("SELECT id FROM chats WHERE id = ?", (archived.id,))
+                )
+                self.assertNotIn(archived.id, deleted_events)
+                await backend.chats.save_messages(
+                    archived.id,
+                    [MessageRecord("m_extra", archived.id, 99, "assistant", "Completed")],
+                )
+
+                # Once evicted from L1 _open_chats, sync prunes it and cascades messages
+                await backend.chats.evict(archived.id)
+                await backend.chats.sync_account(acc.key)
+                await asyncio.sleep(0.02)
 
                 chat_row = await backend.db.fetch_one(
                     "SELECT id FROM chats WHERE id = ?", (archived.id,)

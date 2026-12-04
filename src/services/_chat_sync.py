@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import replace
 from typing import Any
 
@@ -69,6 +69,7 @@ async def persist_synced_chats_diff(
     prune: bool = False,
     prune_archived: bool = False,
     on_evict: Callable[[str], Any] | None = None,
+    protected_ids_fn: Callable[[], Iterable[str]] | None = None,
 ) -> tuple[tuple[ChatSummary, ...], bool]:
     """Upsert/prune remote chat summaries in SQLite while preserving bound `local_` drafts."""
 
@@ -123,6 +124,8 @@ async def persist_synced_chats_diff(
             else:
                 top_existing = {cid for cid, (_t, pid) in existing_map.items() if pid is None}
                 removed_ids = top_existing - set(incoming_map)
+            if protected_ids_fn is not None:
+                removed_ids -= set(protected_ids_fn())
 
         pruned_ids: tuple[str, ...] = ()
         if removed_ids:
@@ -135,11 +138,10 @@ async def persist_synced_chats_diff(
                         remote_id IS NOT NULL
                         OR (
                             remote_id IS NULL
-                            AND synced_at < ?
                             AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_id = chats.id)
                         )
                     )""",
-                    (*params, now - 5.0),
+                    params,
                 ).fetchall()
             else:
                 pruned_rows = conn.execute(
@@ -226,6 +228,7 @@ async def sync_account_diff(
     include_projects: bool = True,
     project_snapshot: Awaitable[list[AsyncProject]] | None = None,
     on_evict: Callable[[str], Any] | None = None,
+    protected_ids_fn: Callable[[], Iterable[str]] | None = None,
 ) -> tuple[tuple[ChatSummary, ...], bool]:
     """Diff-sync top-level and project chats for `account_key`."""
     info = await accounts.get(account_key)
@@ -240,6 +243,7 @@ async def sync_account_diff(
         prune=(limit is None) or (bool(remote_items) and len(remote_items) < limit),
         prune_archived=prune_archived,
         on_evict=on_evict,
+        protected_ids_fn=protected_ids_fn,
     )
     all_summaries = {summary.id: summary for summary in summaries}
 
@@ -271,6 +275,7 @@ async def sync_account_diff(
                     prune=(limit is None) or len(remote_chats) < limit,
                     prune_archived=prune_archived,
                     on_evict=on_evict,
+                    protected_ids_fn=protected_ids_fn,
                 )
             except Exception:
                 continue

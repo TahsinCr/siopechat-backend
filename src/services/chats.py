@@ -224,6 +224,7 @@ class ChatsService:
             include_projects=include_projects,
             project_snapshot=project_snapshot,
             on_evict=self._open_chats.evict,
+            protected_ids_fn=self._open_chats.keys,
         )
 
     async def _fetch_remote_chats(self, account_key: str, *, limit: int | None) -> list[AsyncChat]:
@@ -256,6 +257,7 @@ class ChatsService:
             prune=prune,
             prune_archived=prune_archived,
             on_evict=self._open_chats.evict,
+            protected_ids_fn=self._open_chats.keys,
         )
 
     async def ensure_handle(
@@ -614,6 +616,15 @@ class ChatsService:
         now = time.time()
 
         def _tx(conn: sqlite3.Connection) -> None:
+            if open_state is not None:
+                s = open_state.summary
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO chats(id, account_key, remote_id, title, project_id, updated_at, synced_at)
+                    VALUES(?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (s.id, s.account_key, s.remote_id, s.title, s.project_id, now, s.synced_at),
+                )
             conn.executemany(
                 _SAVE_MESSAGES_SQL,
                 [message_record_to_row(m) for m in messages],
