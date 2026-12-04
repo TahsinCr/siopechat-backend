@@ -9,6 +9,10 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Require `webai-provider>=2.1.5,<3` so ChatGPT project chats include `conversation_mode: {"kind": "gizmo_interaction", "gizmo_id": ...}` directly on creation.
+
 ## [1.1.0] - 2026-12-04
 
 ### Changed
