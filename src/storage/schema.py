@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _V1_DDL = (
     """
@@ -145,5 +145,27 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
                 ("3",),
             )
             current_version = 3
+
+        if current_version < 4:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS browser_profiles (
+                    browser TEXT NOT NULL,
+                    profile_id TEXT NOT NULL,
+                    profile_name TEXT NOT NULL,
+                    family TEXT NOT NULL,
+                    cookie_backend TEXT NOT NULL,
+                    cookies_path TEXT,
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0.0,
+                    PRIMARY KEY (browser, profile_id)
+                )
+                """
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                ("4",),
+            )
+            current_version = 4
 
     return current_version

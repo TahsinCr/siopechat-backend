@@ -9,6 +9,17 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-04
+
+### Added
+
+- Add `browser_profiles` SQLite table (`SCHEMA_VERSION = 4`), `AccountsService.get_cached_browser_profiles()`, `AccountsService.sync_browser_profiles()`, and `AccountsService.auth_from_browser()` to cache browser profiles locally and scan one or all profiles for `all` or a specific provider.
+- Extend `BrowserProfileInfo` with `browser`, `profile_id`, `profile_name`, and `is_default`, and add optional `profile=` parameter to `AccountsService.add_from_browser()`.
+
+### Changed
+
+- Require `webai-provider>=2.1.6,<3` for multi-profile discovery and sequential profile fallback.
+
 ## [1.1.1] - 2026-12-04
 
 ### Changed

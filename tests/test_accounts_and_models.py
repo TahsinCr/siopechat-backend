@@ -69,6 +69,49 @@ class AccountsAndModelsTests(unittest.IsolatedAsyncioTestCase):
                 fake_prov = registry.created["chatgpt:personal"]
                 self.assertTrue(fake_prov.opened)
 
+    async def test_browser_profiles_cache_and_auth_from_browser(self) -> None:
+        from unittest.mock import patch
+
+        from siopechat_backend import BrowserProfileInfo, SiopeBackend
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=FakeProviderRegistry()) as backend:
+                fake_profiles = (
+                    BrowserProfileInfo(
+                        family="chromium",
+                        cookie_backend="chrome",
+                        cookies_path="/tmp/p1/Cookies",
+                        browser="chrome",
+                        profile_id="Default",
+                        profile_name="Personal",
+                        is_default=True,
+                    ),
+                    BrowserProfileInfo(
+                        family="chromium",
+                        cookie_backend="chrome",
+                        cookies_path="/tmp/p2/Cookies",
+                        browser="chrome",
+                        profile_id="Profile 1",
+                        profile_name="Work",
+                        is_default=False,
+                    ),
+                )
+                with patch.object(
+                    backend.accounts, "list_browser_profiles", return_value=fake_profiles
+                ) as scan:
+                    first = await backend.accounts.get_cached_browser_profiles()
+                    self.assertEqual(len(first), 2)
+                    self.assertEqual(scan.call_count, 1)
+
+                    # Second read hits SQLite cache without scanning again
+                    second = await backend.accounts.get_cached_browser_profiles("chrome")
+                    self.assertEqual(len(second), 2)
+                    self.assertEqual(scan.call_count, 1)
+
+                    # Explicit sync refreshes SQLite cache
+                    await backend.accounts.sync_browser_profiles()
+                    self.assertEqual(scan.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import orjson
+import webaiprovider.accounts as _webai_accounts
 from webaiprovider import AsyncWebAIProvider, WebAIAccount, WebAIProviderType
 from webaiprovider.accounts import FileCredentialStore, SessionState, list_profiles
 
@@ -296,19 +297,98 @@ class AccountsService:
                     existing_account_key=other_key,
                 )
 
-    def list_browser_profiles(self) -> tuple[BrowserProfileInfo, ...]:
+    def list_browser_profiles(self, browser: str | None = None) -> tuple[BrowserProfileInfo, ...]:
         """Return detected local browser cookie profiles without reading secret cookie values."""
         try:
-            profiles = list_profiles()
+            if browser:
+                profiles = list_profiles(browser)
+            elif hasattr(_webai_accounts, "list_all_profiles"):
+                profiles = _webai_accounts.list_all_profiles()
+            else:
+                profiles = list_profiles()
         except Exception:
             return ()
         return tuple(
             BrowserProfileInfo(
                 family=str(getattr(p, "family", "unknown")),
-                cookie_backend=str(getattr(p, "cookie_backend", "unknown")),
+                cookie_backend=str(getattr(p, "cookie_backend", "") or ""),
                 cookies_path=str(p.cookies) if getattr(p, "cookies", None) else None,
+                browser=str(getattr(p, "browser", "") or getattr(p, "cookie_backend", "") or ""),
+                profile_id=str(getattr(p, "id", "default") or "default"),
+                profile_name=str(getattr(p, "name", "") or getattr(p, "id", "default") or ""),
+                is_default=bool(getattr(p, "is_default", False)),
             )
             for p in profiles
+        )
+
+    async def get_cached_browser_profiles(
+        self, browser: str | None = None
+    ) -> tuple[BrowserProfileInfo, ...]:
+        """Return browser profiles from SQLite cache, scanning once if the cache is empty."""
+        rows = await self._read_cached_browser_profiles()
+        if not rows:
+            rows = await self.sync_browser_profiles()
+        if browser:
+            needle = browser.strip().lower()
+            return tuple(
+                r
+                for r in rows
+                if r.browser.lower() == needle or r.cookie_backend.lower() == needle
+            )
+        return rows
+
+    async def sync_browser_profiles(self) -> tuple[BrowserProfileInfo, ...]:
+        """Scan local browser profiles and persist them to SQLite."""
+        scanned = await asyncio.to_thread(self.list_browser_profiles)
+        now = time.time()
+
+        def _write(conn: Any) -> None:
+            conn.execute("DELETE FROM browser_profiles")
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO browser_profiles(
+                    browser, profile_id, profile_name, family, cookie_backend, cookies_path,
+                    is_default, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        p.browser or p.cookie_backend or p.family,
+                        p.profile_id,
+                        p.profile_name,
+                        p.family,
+                        p.cookie_backend,
+                        p.cookies_path,
+                        1 if p.is_default else 0,
+                        now,
+                    )
+                    for p in scanned
+                ],
+            )
+
+        await self._db.transaction(_write)
+        return scanned
+
+    async def _read_cached_browser_profiles(self) -> tuple[BrowserProfileInfo, ...]:
+        rows = await self._db.fetch_all(
+            """
+            SELECT browser, profile_id, profile_name, family, cookie_backend, cookies_path,
+                   is_default
+            FROM browser_profiles
+            ORDER BY browser ASC, is_default DESC, profile_name ASC
+            """
+        )
+        return tuple(
+            BrowserProfileInfo(
+                family=str(r["family"]),
+                cookie_backend=str(r["cookie_backend"]),
+                cookies_path=str(r["cookies_path"]) if r["cookies_path"] else None,
+                browser=str(r["browser"]),
+                profile_id=str(r["profile_id"]),
+                profile_name=str(r["profile_name"]),
+                is_default=bool(r["is_default"]),
+            )
+            for r in rows
         )
 
     async def add_from_browser(
@@ -317,6 +397,7 @@ class AccountsService:
         *,
         label: str = "default",
         browser: str | None = None,
+        profile: str | None = None,
         default_model: str | None = None,
         default_effort: str | None = None,
         allow_duplicate: bool = False,
@@ -328,12 +409,17 @@ class AccountsService:
         session_file = self._session_file(account_key)
 
         async with self._lock:
+            fb_kwargs: dict[str, Any] = {
+                "browser": browser,
+                "id": account_key,
+                "name": label,
+            }
+            if profile is not None:
+                fb_kwargs["profile"] = profile
             imported = await asyncio.to_thread(
                 WebAIAccount.from_browser,
                 provider_name,
-                browser=browser,
-                id=account_key,
-                name=label,
+                **fb_kwargs,
             )
             payload = await asyncio.to_thread(imported.store().load)
             await self._check_duplicate_session(
@@ -354,6 +440,107 @@ class AccountsService:
                 default_model=default_model,
                 default_effort=default_effort,
             )
+
+    async def auth_from_browser(
+        self,
+        provider: WebAIProviderType | str = "all",
+        *,
+        browser: str | None = None,
+        profile: str | None = None,
+    ) -> dict[str, Any]:
+        """Scan one or all browser profiles for one or all providers without failing on empty profiles."""
+        raw_prov = (
+            provider.value
+            if isinstance(provider, WebAIProviderType)
+            else str(provider).strip().lower()
+        )
+        if not raw_prov or raw_prov == "all":
+            target_providers = tuple(p.value for p in WebAIProviderType)
+        else:
+            target_providers = (_normalize_provider_name(raw_prov),)
+
+        if profile is not None:
+            target_profiles: list[tuple[str | None, str]] = [(profile, profile)]
+        else:
+            detected = await asyncio.to_thread(self.list_browser_profiles, browser)
+            if detected:
+                target_profiles = [
+                    (p.profile_id, p.profile_name or p.profile_id) for p in detected
+                ]
+            else:
+                target_profiles = [(None, "default")]
+
+        added: list[AccountInfo] = []
+        updated: list[AccountInfo] = []
+        errors: list[str] = []
+
+        async with self._lock:
+            existing = await self._list_sync_accounts()
+            existing_by_prov: dict[str, list[AccountInfo]] = {}
+            fp_to_key: dict[tuple[str, str], str] = {}
+            for acc in existing:
+                existing_by_prov.setdefault(acc.provider, []).append(acc)
+                sfile = self._session_file(acc.key)
+                if sfile.exists():
+                    try:
+                        pl = await asyncio.to_thread(FileCredentialStore(sfile).load)
+                        fp = self._session_fingerprint(acc.provider, pl)
+                        if fp:
+                            fp_to_key[(acc.provider, fp)] = acc.key
+                    except Exception:
+                        pass
+
+            for prov in target_providers:
+                for prof_id, prof_name in target_profiles:
+                    fb_kwargs: dict[str, Any] = {"browser": browser, "id": prov, "name": prov}
+                    if prof_id is not None:
+                        fb_kwargs["profile"] = prof_id
+                    try:
+                        imported = await asyncio.to_thread(
+                            WebAIAccount.from_browser,
+                            prov,
+                            **fb_kwargs,
+                        )
+                        payload = await asyncio.to_thread(imported.store().load)
+                    except Exception as exc:
+                        errors.append(f"{prov} ({prof_name}): {exc}")
+                        continue
+
+                    fp = self._session_fingerprint(prov, payload)
+                    matched_key = fp_to_key.get((prov, fp)) if fp else None
+                    if matched_key is not None:
+                        sfile = self._session_file(matched_key)
+                        await asyncio.to_thread(FileCredentialStore(sfile).save, payload)
+                        if os.name == "posix" and sfile.exists():
+                            os.chmod(sfile, 0o600)
+                        self._providers.pop(matched_key, None)
+                        self._accounts_cache.pop(matched_key, None)
+                        updated.append(await self.get(matched_key))
+                        continue
+
+                    used_keys = {a.key for a in existing_by_prov.get(prov, ())}
+                    base_label = prov if f"{prov}:{prov}" not in used_keys else f"{prov}-{_slugify_label(prof_name)}"
+                    candidate_label = base_label
+                    suffix = 2
+                    while f"{prov}:{_slugify_label(candidate_label)}" in used_keys:
+                        candidate_label = f"{base_label}-{suffix}"
+                        suffix += 1
+                    account_key = f"{prov}:{_slugify_label(candidate_label)}"
+                    sfile = self._session_file(account_key)
+                    await asyncio.to_thread(FileCredentialStore(sfile).save, payload)
+                    if os.name == "posix" and sfile.exists():
+                        os.chmod(sfile, 0o600)
+                    info = await self._persist_new_account(
+                        account_key=account_key,
+                        provider_name=prov,
+                        label=candidate_label,
+                    )
+                    existing_by_prov.setdefault(prov, []).append(info)
+                    if fp:
+                        fp_to_key[(prov, fp)] = account_key
+                    added.append(info)
+
+        return {"added": added, "updated": updated, "errors": errors}
 
     async def add_from_cookies(
         self,

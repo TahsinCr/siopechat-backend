@@ -241,6 +241,10 @@ class BrowserProfileInfo:
     family: str
     cookie_backend: str
     cookies_path: str | None = None
+    browser: str = ""
+    profile_id: str = "default"
+    profile_name: str = ""
+    is_default: bool = False
 
 
 @dataclass(frozen=True, slots=True)

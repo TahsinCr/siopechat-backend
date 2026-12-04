@@ -24,7 +24,7 @@ finally:
 | Service | Primary Methods | Notes |
 | --- | --- | --- |
 | `backend.settings` | `load()`, `get()`, `update(**changes)` | Atomic `config.json` via `orjson`, emits `settings.changed`. |
-| `backend.accounts` | `list()`, `get()`, `add_from_browser()`, `add_from_cookies()`, `set_enabled()`, `set_preferences()`, `authenticate()`, `session_status()`, `forget_session()`, `remove()`, `prepare_enabled()` | Uses `FileCredentialStore` with `0o600` files in `sessions_dir`. |
+| `backend.accounts` | `list()`, `get()`, `add_from_browser()`, `auth_from_browser()`, `add_from_cookies()`, `get_cached_browser_profiles()`, `sync_browser_profiles()`, `set_enabled()`, `set_preferences()`, `authenticate()`, `session_status()`, `forget_session()`, `remove()`, `prepare_enabled()` | Uses `FileCredentialStore` with `0o600` files in `sessions_dir`. |
 | `backend.models` | `list(account_key, force_refresh=False)`, `resolve(account_key, model, effort=None)` | TTL cache over `webaiprovider` catalog (`AsyncSingleFlight`). |
 | `backend.chats` | `list()`, `open()`, `create()`, `rename()`, `delete()`, `branch()`, `move_to_project()`, `evict()`, `sync_account()` | `BoundedLRUCache` (`max_open_chats`), windowed L2 SQLite reads, `AsyncLatestTaskCoordinator` sync protection. |
 | `backend.messages` | `send()`, `edit()`, `retry()`, `cancel()`, `start_research()`, `pause_research()`, `cancel_research()`, `wait_research()` | `AsyncPipeline` prep + `AsyncKeyedConcurrencyLimiter(1)` per `chat_id`. |
