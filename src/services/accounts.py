@@ -331,9 +331,7 @@ class AccountsService:
         if browser:
             needle = browser.strip().lower()
             return tuple(
-                r
-                for r in rows
-                if r.browser.lower() == needle or r.cookie_backend.lower() == needle
+                r for r in rows if r.browser.lower() == needle or r.cookie_backend.lower() == needle
             )
         return rows
 
@@ -464,9 +462,7 @@ class AccountsService:
         else:
             detected = await asyncio.to_thread(self.list_browser_profiles, browser)
             if detected:
-                target_profiles = [
-                    (p.profile_id, p.profile_name or p.profile_id) for p in detected
-                ]
+                target_profiles = [(p.profile_id, p.profile_name or p.profile_id) for p in detected]
             else:
                 target_profiles = [(None, "default")]
 
@@ -519,7 +515,11 @@ class AccountsService:
                         continue
 
                     used_keys = {a.key for a in existing_by_prov.get(prov, ())}
-                    base_label = prov if f"{prov}:{prov}" not in used_keys else f"{prov}-{_slugify_label(prof_name)}"
+                    base_label = (
+                        prov
+                        if f"{prov}:{prov}" not in used_keys
+                        else f"{prov}-{_slugify_label(prof_name)}"
+                    )
                     candidate_label = base_label
                     suffix = 2
                     while f"{prov}:{_slugify_label(candidate_label)}" in used_keys:
