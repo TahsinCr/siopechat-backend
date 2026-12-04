@@ -7,7 +7,7 @@ import inspect
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -41,21 +41,17 @@ from ..events import BackendEventDispatcher, EventNames
 from ..paths import AppPaths
 from ..storage.cache import BoundedLRUCache
 from ..types import (
-    ArtifactRecord,
     MessageMetrics,
     MessageRecord,
     NotFoundError,
-    PartKind,
     PartRecord,
     ResearchRecord,
-    SourceRecord,
     StreamUpdate,
     UnsupportedFeatureError,
     UserAttachmentRecord,
     ValidationError,
 )
 from ._normalize import (
-    _estimate_tokens_from_counts,
     artifact_to_record,
     estimate_tokens,
     extract_model_and_effort,
@@ -63,6 +59,7 @@ from ._normalize import (
     response_pair_to_records,
     source_to_record,
 )
+from ._stream_agg import StreamAccumulator, StreamPartBuffer
 from .accounts import AccountsService
 from .chats import ChatsService
 from .models import ModelsService
@@ -82,39 +79,6 @@ class _SendContext:
     account_key: str = ""
     user_ordinal: int = 0
     user_message: MessageRecord | None = None
-
-
-@dataclass(slots=True)
-class _StreamPart:
-    kind: PartKind
-    metadata: dict[str, Any] = field(default_factory=dict)
-    chunks: list[str] = field(default_factory=list)
-    chars: int = 0
-    words: int = 0
-    starts_word: bool = False
-    ends_word: bool = False
-
-    def append(self, text: str) -> int:
-        if not text:
-            return 0
-        starts_word = not text[0].isspace()
-        if not self.chars:
-            self.starts_word = starts_word
-        self.words += len(text.split()) - int(self.ends_word and starts_word)
-        self.ends_word = not text[-1].isspace()
-        self.chars += len(text)
-        self.chunks.append(text)
-        return len(text)
-
-    def replace(self, text: str) -> int:
-        previous_chars = self.chars
-        self.chunks.clear()
-        self.chars = self.words = 0
-        self.starts_word = self.ends_word = False
-        return max(0, self.append(text) - previous_chars)
-
-    def snapshot(self, part_id: str) -> PartRecord:
-        return PartRecord(part_id, self.kind, "".join(self.chunks), self.metadata)
 
 
 class MessagesService:
@@ -403,121 +367,25 @@ class MessagesService:
         fallback_effort: str | None,
     ) -> AsyncIterator[StreamUpdate]:
         self._active_ops[chat_id] = op
-        parts: dict[str, _StreamPart] = {}
-        sources: list[SourceRecord] = []
-        artifacts: list[ArtifactRecord] = []
-        latest_research: ResearchRecord | None = None
-        stream_start = time.monotonic()
-        gen_start: float | None = None
-        thinking_start: float | None = None
-        thinking_elapsed: float | None = None
-        last_bucket_t = stream_start
-        bucket_chars = 0
-        spark_samples: list[float] = []
-        emitted_generation_end = False
-
-        def _mark_gen_start() -> None:
-            nonlocal gen_start, last_bucket_t
-            if gen_start is None:
-                now_t = time.monotonic()
-                gen_start = now_t
-                last_bucket_t = now_t
-
-        def _upsert_part(
-            part_id: str | None,
-            kind: PartKind,
-            *,
-            delta: str | None = None,
-            text: str | None = None,
-        ) -> int:
-            _mark_gen_start()
-            resolved_id = part_id or str(kind)
-            part = parts.get(resolved_id)
-            if part is None:
-                part = parts[resolved_id] = _StreamPart(kind)
-            part.kind = kind
-            return part.replace(text) if text is not None else part.append(delta or "")
-
-        def _current_metrics() -> MessageMetrics:
-            now_t = time.monotonic()
-            duration = max(0.05, now_t - stream_start)
-            gen_elapsed = max(0.1, (now_t - gen_start) if gen_start is not None else 0.1)
-            chars = words = 0
-            ends_word = False
-            for part in parts.values():
-                if part.chars:
-                    chars += part.chars
-                    words += part.words - int(ends_word and part.starts_word)
-                    ends_word = part.ends_word
-            tok_count = _estimate_tokens_from_counts(chars, words)
-            tok_s = tok_count / gen_elapsed if tok_count > 0 else 0.0
-            return MessageMetrics(
-                duration_seconds=round(duration, 2),
-                thinking_seconds=round(thinking_elapsed, 2)
-                if thinking_elapsed is not None
-                else None,
-                token_count=tok_count,
-                tokens_per_second=round(tok_s, 1),
-                is_token_estimated=True,
-                spark=tuple(spark_samples),
-            )
-
-        def _record_delta_rate(delta_chars: int, *, force: bool = False) -> None:
-            nonlocal last_bucket_t, bucket_chars
-            bucket_chars += delta_chars
-            now_t = time.monotonic()
-            dt = now_t - last_bucket_t
-            if dt >= 0.15 or (force and bucket_chars > 0):
-                rate = max(0.0, (bucket_chars / 4.0) / max(dt, 0.05))
-                spark_samples.append(round(rate, 1))
-                if len(spark_samples) > 16:
-                    del spark_samples[:-16]
-                last_bucket_t = now_t
-                bucket_chars = 0
-
-        def _build_provisional_record(metrics: MessageMetrics) -> MessageRecord:
-            snapshots = tuple(part.snapshot(pid) for pid, part in parts.items())
-            body_text = "".join(part.text for part in snapshots if part.kind == "text")
-            model_id, effort_id = extract_model_and_effort(fallback_model)
-            actions: list[str] = ["retry"]
-            if latest_research is not None:
-                actions.extend(
-                    ("start_research", "pause_research", "cancel_research", "wait_research")
-                )
-            if artifacts:
-                actions.append("download")
-            return MessageRecord(
-                id=f"{chat_id}:a:{ordinal}",
-                chat_id=chat_id,
-                ordinal=ordinal,
-                role="assistant",
-                text=body_text,
-                parts=snapshots,
-                sources=tuple(sources),
-                artifacts=tuple(artifacts),
-                research=latest_research,
-                metrics=metrics,
-                model=model_id,
-                effort=effort_id or fallback_effort,
-                actions=tuple(actions),
-                created_at=time.time(),
-            )
+        acc = StreamAccumulator(chat_id, ordinal, fallback_model, fallback_effort)
 
         yield StreamUpdate(kind="started", chat_id=chat_id)
         try:
             async for event in op.stream():
                 if isinstance(event, ThinkingBegin):
-                    if thinking_start is None:
-                        thinking_start = time.monotonic()
-                    _upsert_part(event.part_id, "thinking", text="")
+                    if acc.thinking_start is None:
+                        acc.thinking_start = time.monotonic()
+                    acc.upsert_part(event.part_id, "thinking", text="")
                     yield StreamUpdate(
                         kind="thinking_begin", chat_id=chat_id, part_id=event.part_id
                     )
                 elif isinstance(event, ThinkingDelta):
-                    if thinking_start is None:
-                        thinking_start = time.monotonic()
-                    _record_delta_rate(_upsert_part(event.part_id, "thinking", delta=event.delta))
-                    m = _current_metrics()
+                    if acc.thinking_start is None:
+                        acc.thinking_start = time.monotonic()
+                    acc.record_delta_rate(
+                        acc.upsert_part(event.part_id, "thinking", delta=event.delta)
+                    )
+                    m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="thinking_delta",
                         chat_id=chat_id,
@@ -529,9 +397,9 @@ class MessagesService:
                         is_token_estimated=m.is_token_estimated,
                     )
                 elif isinstance(event, ThinkingReplace):
-                    added = _upsert_part(event.part_id, "thinking", text=event.text)
-                    _record_delta_rate(added)
-                    m = _current_metrics()
+                    added = acc.upsert_part(event.part_id, "thinking", text=event.text)
+                    acc.record_delta_rate(added)
+                    m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="thinking_replace",
                         chat_id=chat_id,
@@ -544,18 +412,18 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, ThinkingEnd):
-                    if thinking_start is not None:
-                        thinking_elapsed = time.monotonic() - thinking_start
-                    added = _upsert_part(event.part_id, "thinking", text=event.text)
-                    _record_delta_rate(added, force=True)
-                    m = _current_metrics()
+                    if acc.thinking_start is not None:
+                        acc.thinking_elapsed = time.monotonic() - acc.thinking_start
+                    added = acc.upsert_part(event.part_id, "thinking", text=event.text)
+                    acc.record_delta_rate(added, force=True)
+                    m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="thinking_end",
                         chat_id=chat_id,
                         part_id=event.part_id,
                         text=event.text,
-                        thinking_seconds=round(thinking_elapsed, 2)
-                        if thinking_elapsed is not None
+                        thinking_seconds=round(acc.thinking_elapsed, 2)
+                        if acc.thinking_elapsed is not None
                         else None,
                         duration_seconds=m.duration_seconds,
                         token_count=m.token_count,
@@ -564,12 +432,12 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, OutputBegin):
-                    _upsert_part(event.part_id, "text", text="")
+                    acc.upsert_part(event.part_id, "text", text="")
                     yield StreamUpdate(kind="text_begin", chat_id=chat_id, part_id=event.part_id)
                 elif isinstance(event, OutputDelta):
-                    added = _upsert_part(event.part_id, "text", delta=event.delta)
-                    _record_delta_rate(added)
-                    m = _current_metrics()
+                    added = acc.upsert_part(event.part_id, "text", delta=event.delta)
+                    acc.record_delta_rate(added)
+                    m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="text_delta",
                         chat_id=chat_id,
@@ -582,9 +450,9 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, OutputReplace):
-                    added = _upsert_part(event.part_id, "text", text=event.text)
-                    _record_delta_rate(added)
-                    m = _current_metrics()
+                    added = acc.upsert_part(event.part_id, "text", text=event.text)
+                    acc.record_delta_rate(added)
+                    m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="text_replace",
                         chat_id=chat_id,
@@ -597,9 +465,9 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, OutputEnd):
-                    added = _upsert_part(event.part_id, "text", text=event.text)
-                    _record_delta_rate(added, force=True)
-                    m = _current_metrics()
+                    added = acc.upsert_part(event.part_id, "text", text=event.text)
+                    acc.record_delta_rate(added, force=True)
+                    m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="text_end",
                         chat_id=chat_id,
@@ -612,8 +480,8 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, ToolEvent):
-                    pid = event.part_id or f"tool_{len(parts)}"
-                    existing_part = parts.get(pid)
+                    pid = event.part_id or f"tool_{len(acc.parts)}"
+                    existing_part = acc.parts.get(pid)
                     compact_text = event.text[:512] if event.text else ""
                     tool_meta = {
                         "tool": event.tool,
@@ -622,7 +490,7 @@ class MessagesService:
                         "recipient": event.recipient,
                         **event.metadata,
                     }
-                    part = parts[pid] = _StreamPart("tool", metadata=tool_meta)
+                    part = acc.parts[pid] = StreamPartBuffer("tool", metadata=tool_meta)
                     part.append(compact_text)
                     if existing_part is not None and existing_part.chars:
                         continue
@@ -636,16 +504,16 @@ class MessagesService:
                     )
                 elif isinstance(event, SourceDiscovered):
                     src = source_to_record(event.source)
-                    sources.append(src)
+                    acc.sources.append(src)
                     yield StreamUpdate(kind="source", chat_id=chat_id, source=src)
                 elif isinstance(event, ArtifactDiscovered):
                     art = artifact_to_record(event.artifact, self._paths.artifacts_dir)
-                    artifacts.append(art)
+                    acc.artifacts.append(art)
                     yield StreamUpdate(kind="artifact", chat_id=chat_id, artifact=art)
                 elif isinstance(event, ResearchPlanReady):
-                    latest_research = research_to_record(event.state)
-                    if latest_research is None and event.plan is not None:
-                        latest_research = ResearchRecord(
+                    acc.latest_research = research_to_record(event.state)
+                    if acc.latest_research is None and event.plan is not None:
+                        acc.latest_research = ResearchRecord(
                             status="waiting_for_approval",
                             plan_id=getattr(event.plan, "plan_id", None),
                             plan_title=getattr(event.plan, "title", None),
@@ -655,14 +523,14 @@ class MessagesService:
                             countdown_seconds=getattr(event.plan, "countdown_seconds", None),
                         )
                     yield StreamUpdate(
-                        kind="research_plan", chat_id=chat_id, research=latest_research
+                        kind="research_plan", chat_id=chat_id, research=acc.latest_research
                     )
                 elif isinstance(event, ResearchProgressEvent):
-                    latest_research = research_to_record(event.state)
+                    acc.latest_research = research_to_record(event.state)
                     yield StreamUpdate(
                         kind="research_progress",
                         chat_id=chat_id,
-                        research=latest_research,
+                        research=acc.latest_research,
                         progress_message=getattr(event, "message", None),
                     )
                 elif isinstance(event, RateLimited):
@@ -672,11 +540,11 @@ class MessagesService:
                 elif isinstance(event, VerificationBegin):
                     yield StreamUpdate(kind="verification_begin", chat_id=chat_id)
                 elif isinstance(event, GenerationEnd):
-                    if bucket_chars > 0:
-                        _record_delta_rate(0, force=True)
-                    metrics_now = _current_metrics()
-                    provisional = _build_provisional_record(metrics_now)
-                    emitted_generation_end = True
+                    if acc.bucket_chars > 0:
+                        acc.record_delta_rate(0, force=True)
+                    metrics_now = acc.current_metrics()
+                    provisional = acc.build_provisional_record(metrics_now)
+                    acc.emitted_generation_end = True
                     yield StreamUpdate(
                         kind="generation_end",
                         chat_id=chat_id,
@@ -690,11 +558,11 @@ class MessagesService:
                         metadata={"spark": list(metrics_now.spark)},
                     )
 
-            if bucket_chars > 0:
-                _record_delta_rate(0, force=True)
-            metrics_end = _current_metrics()
-            if not emitted_generation_end:
-                provisional = _build_provisional_record(metrics_end)
+            if acc.bucket_chars > 0:
+                acc.record_delta_rate(0, force=True)
+            metrics_end = acc.current_metrics()
+            if not acc.emitted_generation_end:
+                provisional = acc.build_provisional_record(metrics_end)
                 yield StreamUpdate(
                     kind="generation_end",
                     chat_id=chat_id,
@@ -719,7 +587,7 @@ class MessagesService:
                 or getattr(final_response, "content", "")
                 or ""
             )
-            ordered_parts = tuple(part.snapshot(pid) for pid, part in parts.items())
+            ordered_parts = acc.ordered_parts()
             if not final_text:
                 final_text = "".join(part.text for part in ordered_parts if part.kind == "text")
             end_t = time.monotonic()
@@ -729,7 +597,9 @@ class MessagesService:
             )
             final_gen_elapsed = max(
                 0.1,
-                (end_t - gen_start) if gen_start is not None else metrics_end.duration_seconds,
+                (end_t - acc.gen_start)
+                if acc.gen_start is not None
+                else metrics_end.duration_seconds,
             )
             final_avg_tok_s = (
                 round(final_tok / final_gen_elapsed, 1)
@@ -772,18 +642,19 @@ class MessagesService:
                 )
             else:
                 if final_response is not None and getattr(final_response, "sources", None):
-                    sources = [source_to_record(s) for s in final_response.sources]
+                    acc.sources = [source_to_record(s) for s in final_response.sources]
                 if (
                     final_response is not None
                     and getattr(final_response, "artifacts", None)
-                    and not artifacts
+                    and not acc.artifacts
                 ):
-                    artifacts = [
+                    acc.artifacts = [
                         artifact_to_record(a, self._paths.artifacts_dir)
                         for a in final_response.artifacts
                     ]
                 final_research = (
-                    research_to_record(getattr(final_response, "research", None)) or latest_research
+                    research_to_record(getattr(final_response, "research", None))
+                    or acc.latest_research
                 )
                 msg_id = str(
                     getattr(final_response, "id", None)
@@ -795,7 +666,7 @@ class MessagesService:
                     actions.extend(
                         ("start_research", "pause_research", "cancel_research", "wait_research")
                     )
-                if artifacts:
+                if acc.artifacts:
                     actions.append("download")
                 assistant_record = MessageRecord(
                     id=msg_id,
@@ -804,8 +675,8 @@ class MessagesService:
                     role="assistant",
                     text=final_text,
                     parts=ordered_parts,
-                    sources=tuple(sources),
-                    artifacts=tuple(artifacts),
+                    sources=tuple(acc.sources),
+                    artifacts=tuple(acc.artifacts),
                     research=final_research,
                     metrics=final_metrics,
                     model=model_id,
