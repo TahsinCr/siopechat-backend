@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 import time
 import uuid
@@ -26,17 +27,16 @@ from ..types import (
     UnsupportedFeatureError,
     ValidationError,
 )
-from ._normalize import message_record_to_row, response_pair_to_records, row_to_message_record
+from ._chat_sync import (
+    _SAVE_MESSAGES_SQL,
+    fetch_remote_chats,
+    make_chat_id,
+    persist_synced_chats_diff,
+    refresh_chat_history,
+    sync_account_diff,
+)
+from ._normalize import message_record_to_row, row_to_message_record
 from .accounts import AccountsService
-from .projects import _list_remote_projects
-
-_SAVE_MESSAGES_SQL = """
-    INSERT OR REPLACE INTO messages(
-        id, chat_id, ordinal, role, text, parts_json, sources_json,
-        artifacts_json, research_json, model, effort, actions_json,
-        created_at, metrics_json, user_attachments_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-"""
 
 
 class _OpenChatState:
@@ -120,7 +120,7 @@ class ChatsService:
 
     def _make_chat_id(self, account_key: str, remote_id: str | None) -> str:
         if remote_id:
-            return f"{account_key}::{remote_id}"
+            return make_chat_id(account_key, remote_id)
         return f"{account_key}::local_{uuid.uuid4().hex[:12]}"
 
     async def get_summary(self, chat_id: str) -> ChatSummary:
@@ -214,54 +214,19 @@ class ChatsService:
         include_projects: bool = True,
         project_snapshot: Awaitable[list[AsyncProject]] | None = None,
     ) -> tuple[tuple[ChatSummary, ...], bool]:
-        remote_items = await self._fetch_remote_chats(account_key, limit=limit)
-        summaries, any_changed = await self._persist_synced_chats_diff(
+        return await sync_account_diff(
+            self._db,
+            self._accounts,
+            self._events,
+            self._row_to_summary,
             account_key,
-            remote_items,
-            prune=(limit is None) or (bool(remote_items) and len(remote_items) < limit),
+            limit=limit,
+            include_projects=include_projects,
+            project_snapshot=project_snapshot,
         )
-        all_summaries = {summary.id: summary for summary in summaries}
-
-        if include_projects:
-            try:
-                projects = (
-                    await project_snapshot
-                    if project_snapshot is not None
-                    else await _list_remote_projects(self._accounts, account_key)
-                )
-            except Exception:
-                projects = None
-            for project in projects or ():
-                remote_id = project.remote_id or project.id
-                if not remote_id or not hasattr(project, "chats"):
-                    continue
-                try:
-                    try:
-                        remote_chats = await project.chats.list(limit=limit)
-                    except TypeError:
-                        remote_chats = await project.chats.list()
-                    project_summaries, changed = await self._persist_synced_chats_diff(
-                        account_key,
-                        remote_chats,
-                        project_id=self._make_chat_id(account_key, str(remote_id)),
-                        prune=(limit is None) or len(remote_chats) < limit,
-                    )
-                except Exception:
-                    continue
-                any_changed |= changed
-                all_summaries.update((summary.id, summary) for summary in project_summaries)
-
-        return tuple(all_summaries.values()), any_changed
 
     async def _fetch_remote_chats(self, account_key: str, *, limit: int | None) -> list[AsyncChat]:
-        info = await self._accounts.get(account_key)
-        if Capability.HISTORY.value not in info.capabilities:
-            return []
-        provider = await self._accounts.provider_for(account_key)
-        try:
-            return await provider.chats.list(limit=limit)
-        except TypeError:
-            return await provider.chats.list()
+        return await fetch_remote_chats(self._accounts, account_key, limit=limit)
 
     async def _persist_synced_chats(
         self,
@@ -279,116 +244,15 @@ class ChatsService:
         project_id: str | None = None,
         prune: bool = False,
     ) -> tuple[tuple[ChatSummary, ...], bool]:
-        def _tx(conn: sqlite3.Connection) -> tuple[tuple[ChatSummary, ...], bool]:
-            if project_id is not None:
-                existing_rows = conn.execute(
-                    "SELECT * FROM chats WHERE account_key = ? AND project_id = ?",
-                    (account_key, project_id),
-                ).fetchall()
-            else:
-                existing_rows = conn.execute(
-                    "SELECT * FROM chats WHERE account_key = ?",
-                    (account_key,),
-                ).fetchall()
-            existing_map: dict[str, tuple[str, str | None]] = {
-                str(r["id"]): (str(r["title"]), r["project_id"]) for r in existing_rows
-            }
-            bound_drafts = {
-                row["remote_id"]: row["id"]
-                for row in existing_rows
-                if row["remote_id"] and row["id"].startswith(f"{account_key}::local_")
-            }
-
-            now = time.time()
-            incoming_rows: list[tuple[str, str, str, str | None, float]] = []
-            incoming_map: dict[str, tuple[str, str | None]] = {}
-            for idx, chat in enumerate(remote_chats):
-                remote_id = getattr(chat, "remote_id", None) or getattr(chat, "id", None)
-                if not remote_id:
-                    continue
-                chat_id = bound_drafts.get(remote_id) or self._make_chat_id(
-                    account_key, str(remote_id)
-                )
-                project = getattr(chat, "project", None)
-                project_remote = getattr(project, "remote_id", None) or getattr(project, "id", None)
-                proj_id = (
-                    project_id
-                    if project_id is not None
-                    else (
-                        f"{account_key}::{project_remote}"
-                        if project_remote
-                        else existing_map.get(chat_id, ("", None))[1]
-                    )
-                )
-                title = str(getattr(chat, "title", None) or "New Chat")
-                updated_at = now - (idx * 0.001)
-                incoming_rows.append((chat_id, str(remote_id), title, proj_id, updated_at))
-                incoming_map[chat_id] = (title, proj_id)
-
-            removed_ids: set[str] = set()
-            if prune:
-                if project_id is not None:
-                    removed_ids = set(existing_map) - set(incoming_map)
-                else:
-                    top_existing = {cid for cid, (_t, pid) in existing_map.items() if pid is None}
-                    removed_ids = top_existing - set(incoming_map)
-
-            deleted = (
-                conn.executemany(
-                    """DELETE FROM chats WHERE id = ? AND remote_id IS NOT NULL
-                AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_id = chats.id)""",
-                    ((chat_id,) for chat_id in removed_ids),
-                ).rowcount
-                if removed_ids
-                else 0
-            )
-            changed = bool(deleted) or any(
-                existing_map.get(cid) != pair for cid, pair in incoming_map.items()
-            )
-            if not changed:
-                existing_summaries = tuple(
-                    self._row_to_summary(r) for r in existing_rows if str(r["id"]) in incoming_map
-                )
-                return existing_summaries, False
-
-            conn.executemany(
-                """
-                INSERT INTO chats(id, account_key, remote_id, title, project_id, updated_at, synced_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    title=excluded.title,
-                    project_id=COALESCE(excluded.project_id, chats.project_id),
-                    synced_at=excluded.synced_at
-                """,
-                (
-                    (chat_id, account_key, remote_id, title, proj_id, updated_at, now)
-                    for chat_id, remote_id, title, proj_id, updated_at in incoming_rows
-                ),
-            )
-            return tuple(
-                ChatSummary(
-                    id=chat_id,
-                    account_key=account_key,
-                    remote_id=remote_id,
-                    title=title,
-                    project_id=proj_id,
-                    temporary=False,
-                    updated_at=updated_at,
-                    synced_at=now,
-                )
-                for chat_id, remote_id, title, proj_id, updated_at in incoming_rows
-            ), True
-
-        summaries, changed = await self._db.transaction(_tx)
-        if not changed:
-            return summaries, False
-        await self._events.emit(
-            EventNames.CHAT_SYNCED,
-            account_key=account_key,
+        return await persist_synced_chats_diff(
+            self._db,
+            self._events,
+            self._row_to_summary,
+            account_key,
+            remote_chats,
             project_id=project_id,
-            data={"count": len(summaries), "changed": True},
+            prune=prune,
         )
-        return summaries, True
 
     async def ensure_handle(
         self, chat_id: str, *, fetch_remote: bool = True
@@ -414,11 +278,29 @@ class ChatsService:
             except Exception:
                 handle = None
         if handle is None:
+            proj_handle = None
+            if (
+                summary.project_id
+                and hasattr(provider, "projects")
+                and hasattr(provider.projects, "_new")
+            ):
+                proj_row = await self._db.fetch_one(
+                    "SELECT remote_id FROM projects WHERE id = ? AND account_key = ?",
+                    (summary.project_id, summary.account_key),
+                )
+                proj_remote = (
+                    str(proj_row["remote_id"])
+                    if proj_row is not None and proj_row["remote_id"]
+                    else summary.project_id.split("::", 1)[-1]
+                )
+                with contextlib.suppress(Exception):
+                    proj_handle = provider.projects._new(remote_id=proj_remote)
             handle = AsyncChat(
                 id=summary.remote_id or summary.id,
                 title=summary.title,
                 provider=provider,
                 remote_id=summary.remote_id,
+                project=proj_handle,
                 temporary=summary.temporary,
             )
         self._open_chats.put(chat_id, _OpenChatState(summary=summary, handle=handle))
@@ -428,21 +310,38 @@ class ChatsService:
         state = self._open_chats.peek(chat_id)
         if state is None or state.summary.temporary or state.summary.remote_id is not None:
             return
+        remote_id: str | None = None
+        confirmed_title: str | None = None
         for handle in (state.handle, response_chat):
-            remote_id = getattr(handle, "remote_id", None)
-            if isinstance(remote_id, str) and remote_id and not remote_id.startswith("branch_"):
+            cand = getattr(handle, "remote_id", None)
+            if isinstance(cand, str) and cand and not cand.startswith("branch_"):
+                remote_id = cand
+                raw_title = str(getattr(handle, "title", None) or "").strip()
+                if raw_title and raw_title != "New Chat" and raw_title != state.summary.title:
+                    confirmed_title = raw_title
                 break
-        else:
+        if remote_id is None:
             return
         now = time.time()
         if (
             await self._db.execute(
-                "UPDATE chats SET remote_id = ?, updated_at = ? WHERE id = ? AND remote_id IS NULL",
-                (remote_id, now, chat_id),
+                "UPDATE chats SET remote_id = ?, title = COALESCE(?, title), updated_at = ? WHERE id = ? AND remote_id IS NULL",
+                (remote_id, confirmed_title, now, chat_id),
             )
             and self._open_chats.peek(chat_id) is state
         ):
-            state.summary = replace(state.summary, remote_id=remote_id, updated_at=now)
+            state.summary = replace(
+                state.summary,
+                remote_id=remote_id,
+                title=confirmed_title or state.summary.title,
+                updated_at=now,
+            )
+            await self._events.emit(
+                EventNames.CHAT_UPDATED,
+                account_key=state.summary.account_key,
+                chat_id=chat_id,
+                data={"remote_id": remote_id, "title": state.summary.title},
+            )
 
     async def create(
         self,
@@ -473,7 +372,10 @@ class ChatsService:
             )
 
         handle = await provider.chats.create(title=title, project=project_arg, temporary=temporary)
-        remote_id = getattr(handle, "remote_id", None) or getattr(handle, "id", None)
+        # Never treat a client-side local handle.id as a server-confirmed remote_id.
+        remote_id = getattr(handle, "remote_id", None)
+        if isinstance(remote_id, str) and remote_id.startswith("branch_"):
+            remote_id = None
         chat_id = (
             f"{account_key}::tmp_{uuid.uuid4().hex[:12]}"
             if temporary
@@ -626,128 +528,18 @@ class ChatsService:
         except Exception:
             pass
 
-    async def _fetch_history(
-        self, summary: ChatSummary, limit: int, now: float
-    ) -> tuple[AsyncChat, list[MessageRecord]]:
-        assert summary.remote_id is not None
-        provider = await self._accounts.provider_for(summary.account_key)
-        remote_chat, responses = await provider.chats.get_with_responses(
-            summary.remote_id, limit=limit, include_projects=True
-        )
-
-        def normalize() -> list[MessageRecord]:
-            records: list[MessageRecord] = []
-            for response in responses:
-                records.extend(
-                    response_pair_to_records(
-                        summary.id,
-                        response,
-                        start_ordinal=len(records),
-                        artifacts_dir=self._paths.artifacts_dir,
-                        now=now,
-                    )
-                )
-            return records
-
-        return remote_chat, await asyncio.to_thread(normalize) if responses else []
-
     async def _refresh_history(
         self, summary: ChatSummary, limit: int, *, update_title: bool
     ) -> tuple[bool, str | None]:
-        revision_sql = "SELECT updated_at, synced_at, title FROM chats WHERE id = ?"
-        revision = await self._db.fetch_one(revision_sql, (summary.id,))
-        if revision is None:
-            return False, None
-        now = time.time()
-        remote_chat, records = await self._fetch_history(summary, limit, now)
-        remote_title = str(remote_chat.title or "").strip()
-        new_title = (
-            remote_title
-            if update_title and remote_title and remote_title != revision["title"]
-            else None
+        changed, new_title, remote_chat, accepted = await refresh_chat_history(
+            self._db,
+            self._accounts,
+            self._paths,
+            summary,
+            limit,
+            update_title=update_title,
         )
-
-        def persist(conn: sqlite3.Connection) -> tuple[bool, str | None, bool]:
-            current = conn.execute(revision_sql, (summary.id,)).fetchone()
-            if current != revision:
-                return False, None, False
-            changed = False
-            if records:
-                anchor = conn.execute(
-                    "SELECT ordinal FROM messages WHERE chat_id = ? AND id = ?",
-                    (summary.id, records[0].id),
-                ).fetchone()
-                if (
-                    anchor is None
-                    and conn.execute(
-                        "SELECT 1 FROM messages WHERE chat_id = ? AND ordinal >= ? LIMIT 1",
-                        (summary.id, len(records)),
-                    ).fetchone()
-                ):
-                    return (
-                        False,
-                        None,
-                        False,
-                    )  # A short unanchored page cannot replace a longer archive.
-                offset = int(anchor[0]) if anchor is not None else 0
-                existing = conn.execute(
-                    "SELECT * FROM messages WHERE chat_id = ? AND ordinal >= ? ORDER BY ordinal",
-                    (summary.id, offset),
-                ).fetchall()
-                local = {row["id"]: row_to_message_record(row) for row in existing}
-
-                def merged(msg: MessageRecord) -> MessageRecord:
-                    previous = local.get(msg.id)
-                    if previous is None:
-                        return replace(msg, ordinal=offset + msg.ordinal)
-                    parts = msg.parts
-                    if (
-                        previous.text == msg.text
-                        and all(part.kind == "text" for part in parts)
-                        and any(part.kind != "text" for part in previous.parts)
-                    ):
-                        parts = previous.parts
-                    return replace(
-                        msg,
-                        ordinal=offset + msg.ordinal,
-                        parts=parts,
-                        attachments=previous.attachments,
-                        metrics=previous.metrics,
-                        created_at=previous.created_at,
-                    )
-
-                def signature(msg: MessageRecord) -> tuple[Any, ...]:
-                    return (
-                        msg.id,
-                        msg.role,
-                        msg.text,
-                        tuple((part.kind, part.text) for part in msg.parts),
-                        msg.sources,
-                        msg.artifacts,
-                    )
-
-                aligned = [merged(msg) for msg in records]
-                changed = [signature(msg) for msg in aligned] != [
-                    signature(msg) for msg in local.values()
-                ]
-                if changed:
-                    conn.execute(
-                        "DELETE FROM messages WHERE chat_id = ? AND ordinal >= ?",
-                        (summary.id, offset),
-                    )
-                    conn.executemany(
-                        _SAVE_MESSAGES_SQL,
-                        (message_record_to_row(msg) for msg in aligned),
-                    )
-            if changed or new_title:
-                conn.execute(
-                    "UPDATE chats SET title = COALESCE(?, title), synced_at = ? WHERE id = ?",
-                    (new_title, now, summary.id),
-                )
-            return changed, new_title, True
-
-        changed, new_title, accepted = await self._db.transaction(persist)
-        if accepted:
+        if accepted and remote_chat is not None:
             open_state = self._open_chats.peek(summary.id)
             if open_state is None:
                 self._open_chats.put(summary.id, _OpenChatState(summary, remote_chat))
