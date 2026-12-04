@@ -9,9 +9,15 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-04
+
 ### Changed
 
 - Require `webai-provider>=2.1.5,<3` so ChatGPT project chats include `conversation_mode: {"kind": "gizmo_interaction", "gizmo_id": ...}` directly on creation.
+
+### Fixed
+
+- Protect open/streaming L1 chats (`_open_chats.keys()`) from being pruned during `sync_account_diff()` and ensure `ChatsService.save_messages()` preserves the parent `chats` row in SQLite, preventing `FOREIGN KEY constraint failed` errors on long streams without arbitrary timeouts.
 
 ## [1.1.0] - 2026-12-04
 
