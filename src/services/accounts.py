@@ -471,7 +471,7 @@ class AccountsService:
         errors: list[str] = []
 
         async with self._lock:
-            existing = await self._list_sync_accounts()
+            existing = await self.list()
             existing_by_prov: dict[str, list[AccountInfo]] = {}
             fp_to_key: dict[tuple[str, str], str] = {}
             for acc in existing:
@@ -510,7 +510,7 @@ class AccountsService:
                         if os.name == "posix" and sfile.exists():
                             os.chmod(sfile, 0o600)
                         self._providers.pop(matched_key, None)
-                        self._accounts_cache.pop(matched_key, None)
+                        self._account_cache.pop(matched_key, None)
                         updated.append(await self.get(matched_key))
                         continue
 
@@ -534,6 +534,8 @@ class AccountsService:
                         account_key=account_key,
                         provider_name=prov,
                         label=candidate_label,
+                        default_model=None,
+                        default_effort=None,
                     )
                     existing_by_prov.setdefault(prov, []).append(info)
                     if fp:

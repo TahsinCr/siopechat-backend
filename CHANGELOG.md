@@ -9,6 +9,12 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-04
+
+### Fixed
+
+- Fix `AccountsService.auth_from_browser()` calling nonexistent `_list_sync_accounts()` and `_accounts_cache` instead of `self.list()` and `self._account_cache`.
+
 ## [1.1.2] - 2026-12-04
 
 ### Added

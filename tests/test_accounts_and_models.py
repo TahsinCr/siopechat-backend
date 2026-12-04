@@ -112,6 +112,35 @@ class AccountsAndModelsTests(unittest.IsolatedAsyncioTestCase):
                     await backend.accounts.sync_browser_profiles()
                     self.assertEqual(scan.call_count, 2)
 
+                    # auth_from_browser scans profiles, adds new accounts, and updates matching sessions
+                    from webaiprovider import WebAIAccount
+
+                    def _fake_from_browser(prov: str, **kw: object) -> WebAIAccount:
+                        if prov == "chatgpt" and kw.get("profile") == "Default":
+                            return WebAIAccount.from_cookies(
+                                "chatgpt", {"__Secure-next-auth.session-token": "tok-1"}
+                            )
+                        if prov == "chatgpt" and kw.get("profile") == "Profile 1":
+                            return WebAIAccount.from_cookies(
+                                "chatgpt", {"__Secure-next-auth.session-token": "tok-2"}
+                            )
+                        raise RuntimeError("no session")
+
+                    with patch(
+                        "siopechat_backend.services.accounts.WebAIAccount.from_browser",
+                        side_effect=_fake_from_browser,
+                    ):
+                        res1 = await backend.accounts.auth_from_browser("all", browser="chrome")
+                        self.assertEqual(
+                            [a.key for a in res1["added"]],
+                            ["chatgpt:chatgpt", "chatgpt:chatgpt-Work"],
+                        )
+                        self.assertEqual(res1["updated"], [])
+
+                        res2 = await backend.accounts.auth_from_browser("chatgpt", browser="chrome")
+                        self.assertEqual(res2["added"], [])
+                        self.assertEqual(len(res2["updated"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
