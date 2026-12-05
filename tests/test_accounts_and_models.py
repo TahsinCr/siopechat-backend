@@ -6,6 +6,7 @@ import os
 import stat
 import tempfile
 import unittest
+from dataclasses import replace
 
 from siopechat_backend import BackendEvent, EventNames, SiopeBackend, WebAIProviderType
 from siopechat_backend.types import AccountAuthError
@@ -74,8 +75,9 @@ class AccountsAndModelsTests(unittest.IsolatedAsyncioTestCase):
 
         from siopechat_backend import BrowserProfileInfo, SiopeBackend
 
+        registry = FakeProviderRegistry()
         with tempfile.TemporaryDirectory() as tmp:
-            async with SiopeBackend.open(tmp, provider_factory=FakeProviderRegistry()) as backend:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
                 fake_profiles = (
                     BrowserProfileInfo(
                         family="chromium",
@@ -87,25 +89,26 @@ class AccountsAndModelsTests(unittest.IsolatedAsyncioTestCase):
                         is_default=True,
                     ),
                     BrowserProfileInfo(
-                        family="chromium",
-                        cookie_backend="chrome",
+                        family="firefox",
+                        cookie_backend="firefox",
                         cookies_path="/tmp/p2/Cookies",
-                        browser="chrome",
-                        profile_id="Profile 1",
+                        browser="firefox",
+                        profile_id="Default",
                         profile_name="Work",
                         is_default=False,
                     ),
                 )
+                fake_profiles += (replace(fake_profiles[-1], profile_id="Duplicate"),)
                 with patch.object(
                     backend.accounts, "list_browser_profiles", return_value=fake_profiles
                 ) as scan:
                     first = await backend.accounts.get_cached_browser_profiles()
-                    self.assertEqual(len(first), 2)
+                    self.assertEqual(len(first), 3)
                     self.assertEqual(scan.call_count, 1)
 
                     # Second read hits SQLite cache without scanning again
                     second = await backend.accounts.get_cached_browser_profiles("chrome")
-                    self.assertEqual(len(second), 2)
+                    self.assertEqual(len(second), 1)
                     self.assertEqual(scan.call_count, 1)
 
                     # Explicit sync refreshes SQLite cache
@@ -116,11 +119,11 @@ class AccountsAndModelsTests(unittest.IsolatedAsyncioTestCase):
                     from webaiprovider import WebAIAccount
 
                     def _fake_from_browser(prov: str, **kw: object) -> WebAIAccount:
-                        if prov == "chatgpt" and kw.get("profile") == "Default":
+                        if prov == "chatgpt" and kw.get("browser") == "chrome":
                             return WebAIAccount.from_cookies(
                                 "chatgpt", {"__Secure-next-auth.session-token": "tok-1"}
                             )
-                        if prov == "chatgpt" and kw.get("profile") == "Profile 1":
+                        if prov == "chatgpt" and kw.get("browser") == "firefox":
                             return WebAIAccount.from_cookies(
                                 "chatgpt", {"__Secure-next-auth.session-token": "tok-2"}
                             )
@@ -130,16 +133,25 @@ class AccountsAndModelsTests(unittest.IsolatedAsyncioTestCase):
                         "siopechat_backend.services.accounts.WebAIAccount.from_browser",
                         side_effect=_fake_from_browser,
                     ):
-                        res1 = await backend.accounts.auth_from_browser("all", browser="chrome")
+                        res1 = await backend.accounts.auth_from_browser("all")
                         self.assertEqual(
                             [a.key for a in res1["added"]],
                             ["chatgpt:chatgpt", "chatgpt:chatgpt-Work"],
                         )
                         self.assertEqual(res1["updated"], [])
 
-                        res2 = await backend.accounts.auth_from_browser("chatgpt", browser="chrome")
+                        original = {k: registry.created[k] for k in registry.created}
+                        res2 = await backend.accounts.auth_from_browser("chatgpt")
                         self.assertEqual(res2["added"], [])
                         self.assertEqual(len(res2["updated"]), 2)
+                        for account in res2["updated"]:
+                            self.assertTrue(account.authenticated)
+                            self.assertTrue(original[account.key].closed)
+                            self.assertIs(
+                                await backend.accounts.provider_for(account.key),
+                                registry.created[account.key],
+                            )
+                            self.assertIsNot(original[account.key], registry.created[account.key])
 
 
 if __name__ == "__main__":

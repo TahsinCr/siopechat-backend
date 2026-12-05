@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 import re
 import time
 from collections.abc import Callable
@@ -12,9 +11,13 @@ from pathlib import Path
 from typing import Any
 
 import orjson
-import webaiprovider.accounts as _webai_accounts
 from webaiprovider import AsyncWebAIProvider, WebAIAccount, WebAIProviderType
-from webaiprovider.accounts import FileCredentialStore, SessionState, list_profiles
+from webaiprovider.accounts import (
+    FileCredentialStore,
+    SessionState,
+    list_all_profiles,
+    list_profiles,
+)
 
 from ..events import BackendEventDispatcher, EventNames
 from ..paths import AppPaths
@@ -300,12 +303,7 @@ class AccountsService:
     def list_browser_profiles(self, browser: str | None = None) -> tuple[BrowserProfileInfo, ...]:
         """Return detected local browser cookie profiles without reading secret cookie values."""
         try:
-            if browser:
-                profiles = list_profiles(browser)
-            elif hasattr(_webai_accounts, "list_all_profiles"):
-                profiles = _webai_accounts.list_all_profiles()
-            else:
-                profiles = list_profiles()
+            profiles = list_profiles(browser) if browser else list_all_profiles()
         except Exception:
             return ()
         return tuple(
@@ -428,8 +426,6 @@ class AccountsService:
             )
             store = FileCredentialStore(session_file)
             await asyncio.to_thread(store.save, payload)
-            if os.name == "posix" and session_file.exists():
-                os.chmod(session_file, 0o600)
 
             return await self._persist_new_account(
                 account_key=account_key,
@@ -458,13 +454,13 @@ class AccountsService:
             target_providers = (_normalize_provider_name(raw_prov),)
 
         if profile is not None:
-            target_profiles: list[tuple[str | None, str]] = [(profile, profile)]
+            target_profiles = [(browser, profile, profile)]
         else:
             detected = await asyncio.to_thread(self.list_browser_profiles, browser)
-            if detected:
-                target_profiles = [(p.profile_id, p.profile_name or p.profile_id) for p in detected]
-            else:
-                target_profiles = [(None, "default")]
+            target_profiles = [
+                (p.browser or browser, p.profile_id, p.profile_name or p.profile_id)
+                for p in detected
+            ] or [(browser, None, "default")]
 
         added: list[AccountInfo] = []
         updated: list[AccountInfo] = []
@@ -472,10 +468,10 @@ class AccountsService:
 
         async with self._lock:
             existing = await self.list()
-            existing_by_prov: dict[str, list[AccountInfo]] = {}
+            accounts = {acc.key: acc for acc in existing}
             fp_to_key: dict[tuple[str, str], str] = {}
+            seen_sessions: set[tuple[str, str]] = set()
             for acc in existing:
-                existing_by_prov.setdefault(acc.provider, []).append(acc)
                 sfile = self._session_file(acc.key)
                 if sfile.exists():
                     try:
@@ -487,15 +483,15 @@ class AccountsService:
                         pass
 
             for prov in target_providers:
-                for prof_id, prof_name in target_profiles:
-                    fb_kwargs: dict[str, Any] = {"browser": browser, "id": prov, "name": prov}
-                    if prof_id is not None:
-                        fb_kwargs["profile"] = prof_id
+                for prof_browser, prof_id, prof_name in target_profiles:
                     try:
                         imported = await asyncio.to_thread(
                             WebAIAccount.from_browser,
                             prov,
-                            **fb_kwargs,
+                            browser=prof_browser,
+                            profile=prof_id,
+                            id=prov,
+                            name=prov,
                         )
                         payload = await asyncio.to_thread(imported.store().load)
                     except Exception as exc:
@@ -503,33 +499,31 @@ class AccountsService:
                         continue
 
                     fp = self._session_fingerprint(prov, payload)
+                    if fp:
+                        identity = (prov, fp)
+                        if identity in seen_sessions:
+                            continue
+                        seen_sessions.add(identity)
                     matched_key = fp_to_key.get((prov, fp)) if fp else None
                     if matched_key is not None:
-                        sfile = self._session_file(matched_key)
-                        await asyncio.to_thread(FileCredentialStore(sfile).save, payload)
-                        if os.name == "posix" and sfile.exists():
-                            os.chmod(sfile, 0o600)
-                        self._providers.pop(matched_key, None)
-                        self._account_cache.pop(matched_key, None)
-                        updated.append(await self.get(matched_key))
+                        refreshed = await self._replace_credentials(accounts[matched_key], payload)
+                        accounts[matched_key] = refreshed
+                        updated.append(refreshed)
                         continue
 
-                    used_keys = {a.key for a in existing_by_prov.get(prov, ())}
                     base_label = (
                         prov
-                        if f"{prov}:{prov}" not in used_keys
+                        if f"{prov}:{prov}" not in accounts
                         else f"{prov}-{_slugify_label(prof_name)}"
                     )
                     candidate_label = base_label
                     suffix = 2
-                    while f"{prov}:{_slugify_label(candidate_label)}" in used_keys:
+                    while f"{prov}:{_slugify_label(candidate_label)}" in accounts:
                         candidate_label = f"{base_label}-{suffix}"
                         suffix += 1
                     account_key = f"{prov}:{_slugify_label(candidate_label)}"
                     sfile = self._session_file(account_key)
                     await asyncio.to_thread(FileCredentialStore(sfile).save, payload)
-                    if os.name == "posix" and sfile.exists():
-                        os.chmod(sfile, 0o600)
                     info = await self._persist_new_account(
                         account_key=account_key,
                         provider_name=prov,
@@ -537,11 +531,11 @@ class AccountsService:
                         default_model=None,
                         default_effort=None,
                     )
-                    existing_by_prov.setdefault(prov, []).append(info)
-                    if fp:
-                        fp_to_key[(prov, fp)] = account_key
+                    accounts[account_key] = info
                     added.append(info)
 
+        for account in updated:
+            await self._emit_credentials_updated(account)
         return {"added": added, "updated": updated, "errors": errors}
 
     async def add_from_cookies(
@@ -577,8 +571,6 @@ class AccountsService:
             )
             store = FileCredentialStore(session_file)
             await asyncio.to_thread(store.save, payload)
-            if os.name == "posix" and session_file.exists():
-                os.chmod(session_file, 0o600)
 
             return await self._persist_new_account(
                 account_key=account_key,
@@ -597,10 +589,8 @@ class AccountsService:
         allow_duplicate: bool = False,
     ) -> AccountInfo:
         """Refresh cookies for an existing account from explicit cookies or local browser."""
-        current = await self.get(account_key)
-        session_file = self._session_file(account_key)
-
         async with self._lock:
+            current = await self.get(account_key)
             if cookies is not None:
                 imported = await asyncio.to_thread(
                     WebAIAccount.from_cookies,
@@ -624,15 +614,20 @@ class AccountsService:
                 payload=payload,
                 allow_duplicate=allow_duplicate,
             )
-            store = FileCredentialStore(session_file)
-            await asyncio.to_thread(store.save, payload)
-            if os.name == "posix" and session_file.exists():
-                os.chmod(session_file, 0o600)
+            updated = await self._replace_credentials(current, payload)
+        await self._emit_credentials_updated(updated)
+        return updated
 
-            existing_provider = self._providers.pop(account_key, None)
+    async def _replace_credentials(
+        self, current: AccountInfo, payload: dict[str, Any]
+    ) -> AccountInfo:
+        async with self._account_locks.setdefault(current.key, asyncio.Lock()):
+            session_file = self._session_file(current.key)
+            await asyncio.to_thread(FileCredentialStore(session_file).save, payload)
+            existing_provider = self._providers.pop(current.key, None)
             if existing_provider is not None:
                 await existing_provider.close()
-            updated = await self._build_and_store_provider(
+            return await self._build_and_store_provider(
                 account_key=current.key,
                 provider_name=current.provider,
                 label=current.label,
@@ -642,12 +637,13 @@ class AccountsService:
                 default_effort=current.default_effort,
                 open_provider=current.enabled,
             )
+
+    async def _emit_credentials_updated(self, account: AccountInfo) -> None:
         await self._events.emit(
             EventNames.ACCOUNT_AUTH_CHANGED,
-            account_key=account_key,
-            data={"updated_credentials": True, "authenticated": updated.authenticated},
+            account_key=account.key,
+            data={"updated_credentials": True, "authenticated": account.authenticated},
         )
-        return updated
 
     async def _persist_new_account(
         self,

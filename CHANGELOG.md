@@ -9,6 +9,10 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- Import each detected profile from its own browser and process duplicate sessions once per scan. Close replaced provider sessions and publish an account update when refreshing matching credentials.
+
 ## [1.1.3] - 2026-12-04
 
 ### Fixed
