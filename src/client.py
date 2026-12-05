@@ -24,6 +24,7 @@ from .services.settings import SettingsService
 from .services.tags import TagsService
 from .services.updater import JsonFetcher, UpdaterService
 from .storage.sqlite import AsyncSQLite
+from .types import BackendError
 
 
 class _OpenBackendHandle:
@@ -191,32 +192,47 @@ class SiopeBackend:
     async def sync_account(self, account_key: str) -> dict[str, bool]:
         """Concurrently diff-sync models, projects, and chats (incl. project chats) for one account."""
         changed = {"models": False, "projects": False, "chats": False}
+        errors: dict[str, Exception] = {}
+        attempted = 0
 
         async def _sync_models() -> None:
+            nonlocal attempted
+            attempted += 1
             try:
                 changed["models"] = await self.models.sync_account(account_key)
-            except Exception:
-                pass
+            except Exception as exc:
+                errors["models"] = exc
 
         async def _sync_projects() -> list[AsyncProject]:
+            nonlocal attempted
+            attempted += 1
             try:
                 _, changed["projects"], handles = await self.projects._sync_with_handles(
                     account_key
                 )
-            except Exception:
+            except Exception as exc:
+                errors["projects"] = exc
                 return []
             return handles
 
         async def _sync_chats(project_snapshot: asyncio.Task[list[AsyncProject]]) -> None:
+            nonlocal attempted
+            attempted += 1
             try:
                 _, changed["chats"] = await self.chats._sync_account_diff(
                     account_key, project_snapshot=project_snapshot
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                errors["chats"] = exc
 
         project_snapshot = asyncio.create_task(_sync_projects())
         await asyncio.gather(_sync_models(), project_snapshot, _sync_chats(project_snapshot))
+        if attempted and len(errors) == attempted:
+            detail = "; ".join(f"{name}: {err}" for name, err in errors.items())
+            raise BackendError(
+                f"Account sync failed for {account_key}: {detail}",
+                code="sync_failed",
+            ) from next(iter(errors.values()))
         return changed
 
     async def sync_all(self) -> dict[str, dict[str, bool]]:
@@ -225,8 +241,20 @@ class SiopeBackend:
         enabled = [a for a in accounts if a.enabled]
         if not enabled:
             return {}
-        results = await asyncio.gather(*(self.sync_account(a.key) for a in enabled))
-        return {acc.key: res for acc, res in zip(enabled, results, strict=False)}
+        results = await asyncio.gather(
+            *(self.sync_account(a.key) for a in enabled),
+            return_exceptions=True,
+        )
+        succeeded: dict[str, dict[str, bool]] = {}
+        failures: list[BaseException] = []
+        for acc, res in zip(enabled, results, strict=False):
+            if isinstance(res, BaseException):
+                failures.append(res)
+            else:
+                succeeded[acc.key] = res
+        if failures and not succeeded:
+            raise failures[0]
+        return succeeded
 
     async def close(self) -> None:
         """Deterministically cancel pending tasks, flush SQLite WAL, and release providers."""
