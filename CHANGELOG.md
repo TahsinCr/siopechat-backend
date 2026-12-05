@@ -9,6 +9,12 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-05
+
+### Changed
+
+- Require `webai-provider>=2.1.7,<3` for Edge browser profile discovery and unambiguous profile selection.
+
 ### Fixed
 
 - Import each detected profile from its own browser and process duplicate sessions once per scan. Close replaced provider sessions and publish an account update when refreshing matching credentials.
