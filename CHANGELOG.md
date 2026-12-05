@@ -12,6 +12,18 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ### Fixed
 
 - Import each detected profile from its own browser and process duplicate sessions once per scan. Close replaced provider sessions and publish an account update when refreshing matching credentials.
+- Prevent `sync_account_diff()` from pruning local chat archives on partial remote lists (`limit is not None`) and verify prune candidates via `provider.chats.get(..., metadata_only=True)` before deleting locally cached chats or messages.
+- Surface `BackendError(code="sync_failed")` from `SiopeBackend.sync_account()` and `sync_all()` when all attempted sync legs fail instead of silently returning all-`False` flags.
+- Isolate temporary chats in `_temp_chats` away from `_open_chats` LRU eviction so opening persistent chats past `max_open_chats` never drops open temporary chat history.
+- Enforce account ownership in `ChatsService.move_to_project()`, raising `ValidationError(code="project_account_mismatch")` for foreign-account projects and `NotFoundError(code="project_not_found")` for unknown projects.
+- Update edited user message text/parts and clear superseded tail turns in `ChatsService.prepare_edit_turn()` and `prepare_retry_turn()` so `MessagesService.edit()` and `retry()` store regenerated replies in turn order.
+- Reserve download paths atomically via `reserve_unique_path()` (`O_CREAT | O_EXCL`) in `DownloadsService` and unlink the placeholder on failure.
+- Apply `0o700` directory permissions in `atomic_write_bytes()` only when creating a new parent directory so existing `0755` export folders keep their permissions.
+- Add a 12-character SHA-256 hash suffix (`__{digest}.json`) in `AccountsService._session_file()` for long or sanitized `account_key` values while preserving existing short legacy files.
+- Clear `_closed` and `_executor` in `AsyncSQLite.close()` only after `_close_sync()` finishes so cancelled close calls remain retryable.
+- Support Turkish casefolding (`İ`/`ı`/`Ş`) and literal `%`/`_` matching in `SearchService.query()` via `fold_search_text()` and the `unicode_contains` SQLite function.
+- Coerce validated numeric and boolean values to their concrete `int`/`float`/`bool` types in `SettingsService.update()` and reject booleans for numeric settings.
+- Honor `SIOPECHAT_PORTABLE` and `SIOPECHAT_PORTABLE_ROOT` in `AppPaths.resolve()` when explicit `root` and `SIOPECHAT_HOME` are unset.
 
 ## [1.1.3] - 2026-12-04
 
