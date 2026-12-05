@@ -310,7 +310,7 @@ class MessagesService:
             op = handle.responses.edit(message_id, new_content, model=resolved_model)
             if inspect.isawaitable(op) and not hasattr(op, "stream"):
                 op = await op
-            ordinal = await self._chats.next_ordinal(chat_id)
+            ordinal = await self._chats.prepare_edit_turn(chat_id, message_id, new_content)
             async for update in self._consume_operation(
                 chat_id=chat_id,
                 op=op,
@@ -339,7 +339,7 @@ class MessagesService:
             op = handle.responses.retry(message_id, model=resolved_model)
             if inspect.isawaitable(op) and not hasattr(op, "stream"):
                 op = await op
-            ordinal = await self._chats.next_ordinal(chat_id)
+            ordinal = await self._chats.prepare_retry_turn(chat_id, message_id)
             async for update in self._consume_operation(
                 chat_id=chat_id,
                 op=op,

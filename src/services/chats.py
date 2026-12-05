@@ -24,6 +24,7 @@ from ..types import (
     ChatWindow,
     MessageRecord,
     NotFoundError,
+    PartRecord,
     UnsupportedFeatureError,
     ValidationError,
 )
@@ -37,6 +38,7 @@ from ._chat_sync import (
 )
 from ._normalize import message_record_to_row, row_to_message_record
 from .accounts import AccountsService
+from .projects import _list_remote_projects
 
 
 class _OpenChatState:
@@ -72,10 +74,28 @@ class ChatsService:
         self._evict_scope = AsyncTaskScope(max_pending=64)
         self._prepare_tasks: dict[str, asyncio.Task[None]] = {}
         self._closing = False
+        self._temp_chats: dict[str, _OpenChatState] = {}
         self._open_chats: BoundedLRUCache[str, _OpenChatState] = BoundedLRUCache(
             max(1, max_open_chats),
             on_evict=self._on_lru_evict,
         )
+
+    def _peek_state(self, chat_id: str) -> _OpenChatState | None:
+        return self._temp_chats.get(chat_id) or self._open_chats.peek(chat_id)
+
+    def _get_state(self, chat_id: str) -> _OpenChatState | None:
+        temp = self._temp_chats.get(chat_id)
+        if temp is not None:
+            return temp
+        return self._open_chats.get(chat_id)
+
+    def _put_state(self, chat_id: str, state: _OpenChatState) -> None:
+        if state.summary.temporary:
+            self._open_chats.evict(chat_id)
+            self._temp_chats[chat_id] = state
+            return
+        self._temp_chats.pop(chat_id, None)
+        self._open_chats.put(chat_id, state)
 
     def _on_lru_evict(self, chat_id: str, state: _OpenChatState) -> None:
         state.ephemeral_messages.clear()
@@ -99,10 +119,14 @@ class ChatsService:
     @property
     def open_chat_ids(self) -> tuple[str, ...]:
         """Return currently retained L1 open-chat IDs in LRU->MRU order."""
-        return self._open_chats.keys()
+        return tuple(dict.fromkeys((*self._open_chats.keys(), *self._temp_chats)))
 
     async def evict(self, chat_id: str) -> bool:
         """Explicitly remove an inactive chat from L1 RAM (e.g., on split pane close)."""
+        removed_temp = self._temp_chats.pop(chat_id, None)
+        if removed_temp is not None:
+            self._on_lru_evict(chat_id, removed_temp)
+            return True
         removed = self._open_chats.evict(chat_id)
         return removed is not None
 
@@ -125,7 +149,7 @@ class ChatsService:
 
     async def get_summary(self, chat_id: str) -> ChatSummary:
         """Return ChatSummary from L1 or L2 SQLite without hydrating all messages."""
-        open_state = self._open_chats.peek(chat_id)
+        open_state = self._peek_state(chat_id)
         if open_state is not None:
             return open_state.summary
         return await self._db.read(lambda conn: self._load_summary(conn, chat_id))
@@ -264,7 +288,7 @@ class ChatsService:
         self, chat_id: str, *, fetch_remote: bool = True
     ) -> tuple[ChatSummary, AsyncChat]:
         """Return cached or freshly bound (ChatSummary, AsyncChat), pinning it in L1 LRU."""
-        existing = self._open_chats.get(chat_id)
+        existing = self._get_state(chat_id)
         if existing is not None:
             return existing.summary, existing.handle
 
@@ -309,11 +333,11 @@ class ChatsService:
                 project=proj_handle,
                 temporary=summary.temporary,
             )
-        self._open_chats.put(chat_id, _OpenChatState(summary=summary, handle=handle))
+        self._put_state(chat_id, _OpenChatState(summary=summary, handle=handle))
         return summary, handle
 
     async def _bind_confirmed_chat(self, chat_id: str, response_chat: object | None) -> None:
-        state = self._open_chats.peek(chat_id)
+        state = self._peek_state(chat_id)
         if state is None or state.summary.temporary or state.summary.remote_id is not None:
             return
         remote_id: str | None = None
@@ -334,7 +358,7 @@ class ChatsService:
                 "UPDATE chats SET remote_id = ?, title = COALESCE(?, title), updated_at = ? WHERE id = ? AND remote_id IS NULL",
                 (remote_id, confirmed_title, now, chat_id),
             )
-            and self._open_chats.peek(chat_id) is state
+            and self._peek_state(chat_id) is state
         ):
             state.summary = replace(
                 state.summary,
@@ -399,7 +423,7 @@ class ChatsService:
             synced_at=0.0 if temporary else now,
         )
 
-        self._open_chats.put(chat_id, _OpenChatState(summary=summary, handle=handle))
+        self._put_state(chat_id, _OpenChatState(summary=summary, handle=handle))
 
         if not temporary:
             await self._db.execute(
@@ -444,7 +468,7 @@ class ChatsService:
     ) -> ChatWindow:
         """Open a chat window of at most `limit` messages without retaining history in L1."""
         page_limit = self._default_window_size if limit is None else max(1, int(limit))
-        open_state = self._open_chats.get(chat_id)
+        open_state = self._get_state(chat_id)
 
         if open_state is not None and open_state.summary.temporary:
             summary = open_state.summary
@@ -586,7 +610,7 @@ class ChatsService:
 
     async def next_ordinal(self, chat_id: str) -> int:
         """Compute the next chronological message ordinal for a persistent or temporary chat."""
-        open_state = self._open_chats.peek(chat_id)
+        open_state = self._peek_state(chat_id)
         if open_state is not None and open_state.summary.temporary:
             if not open_state.ephemeral_messages:
                 return 0
@@ -597,11 +621,117 @@ class ChatsService:
         )
         return (int(row["max_ord"]) + 1) if row is not None else 0
 
+    async def prepare_edit_turn(self, chat_id: str, message_id: str, new_content: str) -> int:
+        """Update an edited user turn locally, drop superseded tail messages, and return reply ordinal."""
+        updated_part = (PartRecord(id="text", kind="text", text=new_content),)
+        open_state = self._peek_state(chat_id)
+        if open_state is not None and open_state.summary.temporary:
+            msgs = open_state.ephemeral_messages
+            target = next((m for m in msgs if m.id == message_id), None)
+            if target is None:
+                return await self.next_ordinal(chat_id)
+            if target.role == "user":
+                cutoff = target.ordinal
+                user_target = target
+            else:
+                cutoff = target.ordinal - 1
+                user_target = max(
+                    (m for m in msgs if m.role == "user" and m.ordinal < target.ordinal),
+                    key=lambda m: m.ordinal,
+                    default=None,
+                )
+            if user_target is not None:
+                idx = next(i for i, m in enumerate(msgs) if m.id == user_target.id)
+                msgs[idx] = replace(user_target, text=new_content, parts=updated_part)
+            msgs[:] = [m for m in msgs if m.ordinal <= cutoff]
+            return cutoff + 1
+
+        def _tx(conn: sqlite3.Connection) -> tuple[int | None, MessageRecord | None]:
+            target_row = conn.execute(
+                "SELECT * FROM messages WHERE chat_id = ? AND id = ?",
+                (chat_id, message_id),
+            ).fetchone()
+            if target_row is None:
+                return None, None
+            target = row_to_message_record(target_row)
+            if target.role == "user":
+                cutoff = target.ordinal
+                user_target: MessageRecord | None = target
+            else:
+                cutoff = target.ordinal - 1
+                user_row = conn.execute(
+                    "SELECT * FROM messages WHERE chat_id = ? AND role = 'user' AND ordinal < ? ORDER BY ordinal DESC LIMIT 1",
+                    (chat_id, target.ordinal),
+                ).fetchone()
+                user_target = row_to_message_record(user_row) if user_row is not None else None
+            updated_user: MessageRecord | None = None
+            if user_target is not None:
+                updated_user = replace(user_target, text=new_content, parts=updated_part)
+                row_vals = message_record_to_row(updated_user)
+                conn.execute(
+                    "UPDATE messages SET text = ?, parts_json = ? WHERE chat_id = ? AND id = ?",
+                    (row_vals[4], row_vals[5], chat_id, updated_user.id),
+                )
+            conn.execute(
+                "DELETE FROM messages WHERE chat_id = ? AND ordinal > ?",
+                (chat_id, cutoff),
+            )
+            conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (time.time(), chat_id))
+            return cutoff + 1, updated_user
+
+        reply_ordinal, updated_user = await self._db.transaction(_tx)
+        if reply_ordinal is None:
+            return await self.next_ordinal(chat_id)
+        if updated_user is not None:
+            await self._events.emit(
+                EventNames.MESSAGE_SAVED,
+                chat_id=chat_id,
+                data={
+                    "message_id": updated_user.id,
+                    "role": updated_user.role,
+                    "ordinal": updated_user.ordinal,
+                },
+            )
+        return reply_ordinal
+
+    async def prepare_retry_turn(self, chat_id: str, message_id: str) -> int:
+        """Clear the target reply and stale tail messages so regenerated output lands in turn order."""
+        open_state = self._peek_state(chat_id)
+        if open_state is not None and open_state.summary.temporary:
+            msgs = open_state.ephemeral_messages
+            target = next((m for m in msgs if m.id == message_id), None)
+            if target is None:
+                return await self.next_ordinal(chat_id)
+            cutoff = target.ordinal if target.role == "user" else target.ordinal - 1
+            msgs[:] = [m for m in msgs if m.ordinal <= cutoff]
+            return cutoff + 1
+
+        def _tx(conn: sqlite3.Connection) -> int | None:
+            target_row = conn.execute(
+                "SELECT ordinal, role FROM messages WHERE chat_id = ? AND id = ?",
+                (chat_id, message_id),
+            ).fetchone()
+            if target_row is None:
+                return None
+            target_ordinal = int(target_row["ordinal"])
+            cutoff = target_ordinal if str(target_row["role"]) == "user" else target_ordinal - 1
+            conn.execute(
+                "DELETE FROM messages WHERE chat_id = ? AND ordinal > ?",
+                (chat_id, cutoff),
+            )
+            conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (time.time(), chat_id))
+            return cutoff + 1
+
+        reply_ordinal = await self._db.transaction(_tx)
+        if reply_ordinal is None:
+            return await self.next_ordinal(chat_id)
+        return reply_ordinal
+
     async def save_messages(self, chat_id: str, messages: list[MessageRecord]) -> None:
         """Save messages either to temporary L1 buffer or persistently in L2 SQLite."""
         if not messages:
             return
-        open_state = self._open_chats.peek(chat_id)
+        open_state = self._peek_state(chat_id)
         if open_state is not None and open_state.summary.temporary:
             existing_ids = {m.id: idx for idx, m in enumerate(open_state.ephemeral_messages)}
             for msg in messages:
@@ -642,7 +772,7 @@ class ChatsService:
     async def get_all_messages(self, chat_id: str) -> tuple[MessageRecord, ...]:
         """Load full chronological messages on demand (for export/search), never retaining them in L1."""
         summary = await self.get_summary(chat_id)
-        open_state = self._open_chats.peek(chat_id)
+        open_state = self._peek_state(chat_id)
         if summary.temporary and open_state is not None:
             return tuple(open_state.ephemeral_messages)
         return await self._db.read(
@@ -680,7 +810,7 @@ class ChatsService:
             updated_at=now,
             synced_at=summary.synced_at,
         )
-        open_state = self._open_chats.get(chat_id)
+        open_state = self._get_state(chat_id)
         if open_state is not None:
             open_state.summary = updated
         if not summary.temporary:
@@ -708,6 +838,9 @@ class ChatsService:
                 )
             await handle.delete()
 
+        removed_temp = self._temp_chats.pop(chat_id, None)
+        if removed_temp is not None:
+            removed_temp.ephemeral_messages.clear()
         self._open_chats.evict(chat_id)
         if not summary.temporary:
             await self._db.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
@@ -821,7 +954,7 @@ class ChatsService:
                 )
 
         await self._db.transaction(_persist_branch)
-        self._open_chats.put(new_id, _OpenChatState(summary=new_summary, handle=branched))
+        self._put_state(new_id, _OpenChatState(summary=new_summary, handle=branched))
         await self._events.emit(
             EventNames.CHAT_CREATED,
             account_key=summary.account_key,
@@ -843,15 +976,47 @@ class ChatsService:
                 f"Account {summary.account_key} does not support moving chats to projects",
                 code="project_membership_unsupported",
             )
+        if "::" in project_id and project_id.split("::", 1)[0] != summary.account_key:
+            raise ValidationError(
+                f"Project {project_id!r} belongs to another account",
+                code="project_account_mismatch",
+            )
         proj_row = await self._db.fetch_one(
-            "SELECT remote_id FROM projects WHERE id = ? AND account_key = ?",
-            (project_id, summary.account_key),
+            "SELECT id, remote_id FROM projects WHERE account_key = ? AND (id = ? OR remote_id = ?)",
+            (summary.account_key, project_id, project_id),
         )
-        remote_proj = (
-            str(proj_row["remote_id"])
-            if proj_row is not None and proj_row["remote_id"]
-            else project_id
-        )
+        canonical_project_id: str
+        remote_proj: str
+        if proj_row is not None:
+            canonical_project_id = str(proj_row["id"])
+            remote_proj = str(proj_row["remote_id"] or canonical_project_id.split("::", 1)[-1])
+        else:
+            foreign_row = await self._db.fetch_one(
+                "SELECT account_key FROM projects WHERE id = ? OR remote_id = ?",
+                (project_id, project_id),
+            )
+            if foreign_row is not None:
+                raise ValidationError(
+                    f"Project {project_id!r} belongs to account {foreign_row['account_key']}",
+                    code="project_account_mismatch",
+                )
+            remote_target = project_id.split("::", 1)[-1]
+            matched_remote: str | None = None
+            with contextlib.suppress(Exception):
+                for remote_project in await _list_remote_projects(
+                    self._accounts, summary.account_key
+                ):
+                    candidate = str(remote_project.remote_id or remote_project.id or "")
+                    if candidate and candidate == remote_target:
+                        matched_remote = candidate
+                        break
+            if matched_remote is None:
+                raise NotFoundError(
+                    f"Unknown project {project_id!r} for account {summary.account_key}",
+                    code="project_not_found",
+                )
+            remote_proj = matched_remote
+            canonical_project_id = make_chat_id(summary.account_key, matched_remote)
         moved_handle = await handle.move_to(remote_proj)  # type: ignore[attr-defined]
         now = time.time()
         updated = ChatSummary(
@@ -859,23 +1024,21 @@ class ChatsService:
             account_key=summary.account_key,
             remote_id=summary.remote_id,
             title=summary.title,
-            project_id=project_id,
+            project_id=canonical_project_id,
             temporary=False,
             updated_at=now,
             synced_at=summary.synced_at,
         )
-        self._open_chats.put(
-            chat_id, _OpenChatState(summary=updated, handle=moved_handle or handle)
-        )
+        self._put_state(chat_id, _OpenChatState(summary=updated, handle=moved_handle or handle))
         await self._db.execute(
             "UPDATE chats SET project_id = ?, updated_at = ? WHERE id = ?",
-            (project_id, now, chat_id),
+            (canonical_project_id, now, chat_id),
         )
         await self._events.emit(
             EventNames.CHAT_UPDATED,
             account_key=summary.account_key,
             chat_id=chat_id,
-            project_id=project_id,
+            project_id=canonical_project_id,
         )
         return updated
 
@@ -887,6 +1050,9 @@ class ChatsService:
         if self._prepare_tasks:
             await asyncio.gather(*self._prepare_tasks.values(), return_exceptions=True)
         self._prepare_tasks.clear()
+        for state in self._temp_chats.values():
+            state.ephemeral_messages.clear()
+        self._temp_chats.clear()
         self._open_chats.clear()
         await self._sync_coordinator.aclose()
         await self._evict_scope.aclose()
