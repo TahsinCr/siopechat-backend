@@ -132,12 +132,17 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
 
-                barrier = asyncio.Barrier(2)
+                arrived = 0
+                both_arrived = asyncio.Event()
                 _, handle = await backend.chats.ensure_handle(chat.id)
                 payloads = {"a1": b"first", "a2": b"second"}
 
                 async def _slow_download(target_arg: object) -> bytes:
-                    await barrier.wait()
+                    nonlocal arrived
+                    arrived += 1
+                    if arrived == 2:
+                        both_arrived.set()
+                    await both_arrived.wait()
                     return payloads[str(target_arg)]
 
                 handle.download = _slow_download  # type: ignore[method-assign]
