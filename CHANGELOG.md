@@ -9,6 +9,8 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-05
+
 ### Added
 
 - Add `AccountsService.auth_with_login()` for single-provider interactive temporary-profile Chromium login (via `WebAIAccount.from_login()`), with session-fingerprint deduplication.
@@ -17,6 +19,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Changed
 
+- Require `webai-provider>=2.2.0,<3` for OS default browser detection (`default_browser()`), persistent session fingerprinting (`session_fingerprint()`), temporary-profile CDP login (`WebAIAccount.from_login()`), and pure-Python Firefox LZ4 decoding.
 - Scan only the OS default browser (via `webaiprovider.accounts.default_browser()`) in `AccountsService.auth_from_browser()` when `browser` is omitted, falling back to all profiles if no default browser is detected.
 - Delegate session deduplication in `AccountsService` to `webaiprovider.accounts.session_fingerprint()` so rotating Cloudflare/CSRF cookies in `headers.Cookie` payloads do not create duplicate accounts in `/auth` or bypass `DuplicateSessionError` in `add_from_browser()`.
 

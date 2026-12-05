@@ -9,7 +9,7 @@
 
 [Depo][repository] · [Değişiklik Günlüğü][changelog] · [Son Sürüm][releases] · [SiopeChat][siopechat] · [GPL-3.0 Lisansı][license]
 
-[SiopeChat][siopechat] için [WebAI Provider][webai-provider] (`>=2.1.7,<3`) üzerine sıfırdan yazılmış, tamamen asenkron (`asyncio`) bağımsız uygulama çekirdeği. Hesap yönetimi, tek-yazıcılı SQLite `WAL` kalıcılığı, sıkı sınırlı L1 sohbet belleği, araç (`Tool`) ve Deep Research destekli akışlar, proje ekleri, dosya indirme/terminal önizleme ve kurulum kaynağına duyarlı güncelleme kontrolü sunar.
+[SiopeChat][siopechat] için [WebAI Provider][webai-provider] (`>=2.2.0,<3`) üzerine sıfırdan yazılmış, tamamen asenkron (`asyncio`) bağımsız uygulama çekirdeği. Hesap yönetimi, tek-yazıcılı SQLite `WAL` kalıcılığı, sıkı sınırlı L1 sohbet belleği, araç (`Tool`) ve Deep Research destekli akışlar, proje ekleri, dosya indirme/terminal önizleme ve kurulum kaynağına duyarlı güncelleme kontrolü sunar.
 
 > [Türkçe belgeler][docs] mimariyi ve `SiopeBackend` asenkron API başvuru referansını içerir.
 
@@ -53,7 +53,7 @@ asyncio.run(main())
 
 ## Temel Mimari
 
-- **Thread köprüsüz saf `asyncio`:** Doğrudan `webaiprovider>=2.1.7,<3` içindeki `AsyncWebAIProvider` sınıflarını kullanır; sağlayıcının kendi single-flight, rate-limit soğutma veya HTTP indirme katmanlarını tekrarlamaz.
+- **Thread köprüsüz saf `asyncio`:** Doğrudan `webaiprovider>=2.2.0,<3` içindeki `AsyncWebAIProvider` sınıflarını kullanır; sağlayıcının kendi single-flight, rate-limit soğutma veya HTTP indirme katmanlarını tekrarlamaz.
 - **Adanmış Tek-Yazıcılı `AsyncSQLite`:** SQLite işlemlerini tek adanmış worker thread üzerinde (`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`) çalıştırarak event loop'un bloklanmasını önler.
 - **Sıkı L1 Bellek Sınırı:** Aktif olmayan sohbetler RAM'de tutulmaz (`BoundedLRUCache` + açık `backend.chats.evict(chat_id)`), büyük inline artifact'lar `data/artifacts/` altına diske yazılır.
 - **Hedefli `flow*` Koordinasyonu:** `flowevent` (`AsyncEventBus`), `flowcoord` (`AsyncLatestTaskCoordinator`, `AsyncKeyedConcurrencyLimiter`, `AsyncTaskScope`) ve `flowpipeline` (`AsyncPipeline`) kullanır.

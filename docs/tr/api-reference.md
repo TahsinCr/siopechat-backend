@@ -24,7 +24,7 @@ finally:
 | Servis | Ana Metotlar | Açıklama |
 | --- | --- | --- |
 | `backend.settings` | `load()`, `get()`, `update(**changes)` | `orjson` ile atomik `config.json`, `settings.changed` olayı üretir. |
-| `backend.accounts` | `list()`, `get()`, `add_from_browser()`, `auth_from_browser()`, `add_from_cookies()`, `get_cached_browser_profiles()`, `sync_browser_profiles()`, `set_enabled()`, `set_preferences()`, `authenticate()`, `session_status()`, `forget_session()`, `remove()`, `prepare_enabled()` | `sessions_dir` içinde `0o600` izinli `FileCredentialStore` kullanır. |
+| `backend.accounts` | `list()`, `get()`, `add_from_browser()`, `auth_from_browser()`, `auth_with_login()`, `add_from_cookies()`, `rename()`, `verify()`, `get_cached_browser_profiles()`, `sync_browser_profiles()`, `set_enabled()`, `set_preferences()`, `authenticate()`, `session_status()`, `forget_session()`, `remove()`, `prepare_enabled()` | `sessions_dir` içinde `0o600` izinli `FileCredentialStore` kullanır. |
 | `backend.models` | `list(account_key, force_refresh=False)`, `resolve(account_key, model, effort=None)` | `webaiprovider` tek-uçuş önbelleği üzerine TTL listesi sunar. |
 | `backend.chats` | `list()`, `open()`, `create()`, `rename()`, `delete()`, `branch()`, `move_to_project()`, `evict()`, `sync_account()` | `BoundedLRUCache`, L2 sayfalı okuma ve `AsyncLatestTaskCoordinator` bayat-veri koruması. |
 | `backend.messages` | `send()`, `edit()`, `retry()`, `cancel()`, `start_research()`, `pause_research()`, `cancel_research()`, `wait_research()` | `AsyncPipeline` hazırlığı + sohbet başına `AsyncKeyedConcurrencyLimiter(1)`. |

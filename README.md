@@ -9,7 +9,7 @@
 
 [Repository][repository] · [Changelog][changelog] · [Latest release][releases] · [SiopeChat][siopechat] · [GPL-3.0 License][license]
 
-Pure-asyncio application backend for [SiopeChat][siopechat], extracted into a standalone library powered by [WebAI Provider][webai-provider] (`>=2.1.7,<3`). It provides an embeddable, UI-agnostic core for accounts, bounded SQLite `WAL` persistence, active-chat L1 caching, streaming responses with tools and Deep Research, project attachments, artifact downloads, terminal file previews, and install-aware update checks.
+Pure-asyncio application backend for [SiopeChat][siopechat], extracted into a standalone library powered by [WebAI Provider][webai-provider] (`>=2.2.0,<3`). It provides an embeddable, UI-agnostic core for accounts, bounded SQLite `WAL` persistence, active-chat L1 caching, streaming responses with tools and Deep Research, project attachments, artifact downloads, terminal file previews, and install-aware update checks.
 
 > [English documentation][docs] covers the architecture and `SiopeBackend` async API reference.
 
@@ -53,7 +53,7 @@ asyncio.run(main())
 
 ## Core Architecture
 
-- **Pure `asyncio` without thread bridges:** Built directly over `AsyncWebAIProvider` facades from `webaiprovider>=2.1.7,<3` without duplicating provider single-flight, rate-limit cooldown, or HTTP download policies.
+- **Pure `asyncio` without thread bridges:** Built directly over `AsyncWebAIProvider` facades from `webaiprovider>=2.2.0,<3` without duplicating provider single-flight, rate-limit cooldown, or HTTP download policies.
 - **Dedicated Single-Writer `AsyncSQLite`:** Runs SQLite on one dedicated worker thread (`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`) so database I/O never blocks the caller's event loop.
 - **Strict L1 Memory Bounds:** Inactive chats are never kept in RAM (`BoundedLRUCache` + explicit `backend.chats.evict(chat_id)`), and large inline artifacts are offloaded atomically to disk under `data/artifacts/`.
 - **Targeted `flow*` Coordination:** Uses `flowevent` (`AsyncEventBus`), `flowcoord` (`AsyncLatestTaskCoordinator`, `AsyncKeyedConcurrencyLimiter`, `AsyncTaskScope`), and `flowpipeline` (`AsyncPipeline`).
