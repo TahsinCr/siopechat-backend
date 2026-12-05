@@ -10,13 +10,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import orjson
 from webaiprovider import AsyncWebAIProvider, WebAIAccount, WebAIProviderType
 from webaiprovider.accounts import (
     FileCredentialStore,
     SessionState,
+    default_browser,
     list_all_profiles,
     list_profiles,
+    session_fingerprint,
 )
 
 from ..events import BackendEventDispatcher, EventNames
@@ -244,35 +245,6 @@ class AccountsService:
         await asyncio.gather(*(_prep(item) for item in enabled_accounts), return_exceptions=False)
         return await self.list()
 
-    _AUTH_COOKIE_KEYS: dict[str, tuple[str, ...]] = {
-        "chatgpt": (
-            "__Secure-next-auth.session-token",
-            "__Secure-next-auth.session-token.0",
-            "__Secure-next-auth.session-token.1",
-        ),
-        "claude": ("sessionKey",),
-        "gemini": ("__Secure-1PSID", "__Secure-3PSID", "SID"),
-        "grok": ("sso", "sso-rw"),
-    }
-
-    _NOISE_COOKIE_KEYS: frozenset[str] = frozenset(
-        {"__cf_bm", "cf_clearance", "_ga", "_gid", "_gat", "oai-did"}
-    )
-
-    def _session_fingerprint(self, provider_name: str, payload: dict[str, Any]) -> str:
-        auth_keys = self._AUTH_COOKIE_KEYS.get(provider_name, ())
-        selected = {k: payload[k] for k in auth_keys if k in payload and payload[k]}
-        if not selected:
-            selected = {
-                k: v
-                for k, v in payload.items()
-                if k not in self._NOISE_COOKIE_KEYS and v not in (None, "")
-            }
-        if not selected:
-            return ""
-        raw = orjson.dumps(selected, option=orjson.OPT_SORT_KEYS)
-        return hashlib.sha256(raw).hexdigest()
-
     async def _check_duplicate_session(
         self,
         *,
@@ -283,7 +255,7 @@ class AccountsService:
     ) -> None:
         if allow_duplicate or not payload:
             return
-        fp = self._session_fingerprint(provider_name, payload)
+        fp = session_fingerprint(provider_name, payload)
         if not fp:
             return
         rows = await self._db.fetch_all(
@@ -299,7 +271,7 @@ class AccountsService:
                 other_payload = await asyncio.to_thread(FileCredentialStore(other_file).load)
             except Exception:
                 continue
-            if self._session_fingerprint(provider_name, other_payload) == fp:
+            if session_fingerprint(provider_name, other_payload) == fp:
                 raise DuplicateSessionError(
                     f"Imported session matches existing account '{other_key}'",
                     existing_account_key=other_key,
@@ -461,11 +433,22 @@ class AccountsService:
         if profile is not None:
             target_profiles = [(browser, profile, profile)]
         else:
-            detected = await asyncio.to_thread(self.list_browser_profiles, browser)
+            effective_browser = browser
+            detected: tuple[BrowserProfileInfo, ...] = ()
+            if effective_browser is None:
+                os_default_browser = await asyncio.to_thread(default_browser)
+                if os_default_browser:
+                    detected = await asyncio.to_thread(
+                        self.list_browser_profiles, os_default_browser
+                    )
+                    if detected:
+                        effective_browser = os_default_browser
+            if not detected:
+                detected = await asyncio.to_thread(self.list_browser_profiles, effective_browser)
             target_profiles = [
-                (p.browser or browser, p.profile_id, p.profile_name or p.profile_id)
+                (p.browser or effective_browser, p.profile_id, p.profile_name or p.profile_id)
                 for p in detected
-            ] or [(browser, None, "default")]
+            ] or [(effective_browser, None, "default")]
 
         added: list[AccountInfo] = []
         updated: list[AccountInfo] = []
@@ -481,7 +464,7 @@ class AccountsService:
                 if sfile.exists():
                     try:
                         pl = await asyncio.to_thread(FileCredentialStore(sfile).load)
-                        fp = self._session_fingerprint(acc.provider, pl)
+                        fp = session_fingerprint(acc.provider, pl)
                         if fp:
                             fp_to_key[(acc.provider, fp)] = acc.key
                     except Exception:
@@ -500,10 +483,15 @@ class AccountsService:
                         )
                         payload = await asyncio.to_thread(imported.store().load)
                     except Exception as exc:
-                        errors.append(f"{prov} ({prof_name}): {exc}")
+                        msg = str(exc)
+                        low_msg = msg.lower()
+                        if "denied" in low_msg or "used by another process" in low_msg:
+                            bname = prof_browser or "the browser"
+                            msg = f"{msg} (Close {bname} completely if it locks the cookie DB on Windows and retry.)"
+                        errors.append(f"{prov} ({prof_name}): {msg}")
                         continue
 
-                    fp = self._session_fingerprint(prov, payload)
+                    fp = session_fingerprint(prov, payload)
                     if fp:
                         identity = (prov, fp)
                         if identity in seen_sessions:

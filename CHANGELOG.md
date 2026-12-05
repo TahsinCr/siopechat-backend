@@ -9,6 +9,15 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Scan only the OS default browser (via `webaiprovider.accounts.default_browser()`) in `AccountsService.auth_from_browser()` when `browser` is omitted, falling back to all profiles if no default browser is detected.
+- Delegate session deduplication in `AccountsService` to `webaiprovider.accounts.session_fingerprint()` so rotating Cloudflare/CSRF cookies in `headers.Cookie` payloads do not create duplicate accounts in `/auth` or bypass `DuplicateSessionError` in `add_from_browser()`.
+
+### Fixed
+
+- Add a clear hint when `auth_from_browser()` hits a Windows browser cookie file lock (`Access to profile file was denied` / `used by another process`).
+
 ## [1.2.0] - 2026-12-05
 
 ### Changed

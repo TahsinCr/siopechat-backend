@@ -378,6 +378,110 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
                 paths = AppPaths.resolve()
             self.assertEqual(paths.data_dir, Path(tmp).resolve() / ".siopechat" / "data")
 
+    async def test_auth_from_browser_uses_default_browser_and_dedupes_headers_cookie(
+        self,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from siopechat_backend import BrowserProfileInfo, DuplicateSessionError
+
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                seen_browsers: list[str | None] = []
+                clearance_seq = 0
+
+                def _fake_list_profiles(
+                    browser: str | None = None,
+                ) -> tuple[BrowserProfileInfo, ...]:
+                    if browser == "brave-origin":
+                        return (
+                            BrowserProfileInfo(
+                                browser="brave-origin",
+                                family="chromium",
+                                cookie_backend="chromium",
+                                profile_id="Default",
+                                profile_name="Kişisel",
+                                is_default=True,
+                            ),
+                        )
+                    return (
+                        BrowserProfileInfo(
+                            browser="brave-origin",
+                            family="chromium",
+                            cookie_backend="chromium",
+                            profile_id="Default",
+                            profile_name="Kişisel",
+                            is_default=True,
+                        ),
+                        BrowserProfileInfo(
+                            browser="chrome",
+                            family="chromium",
+                            cookie_backend="chromium",
+                            profile_id="Default",
+                            profile_name="Work",
+                            is_default=True,
+                        ),
+                    )
+
+                def _fake_from_browser(
+                    prov: str,
+                    *,
+                    browser: str | None = None,
+                    profile: str | None = None,
+                    id: str = "",
+                    name: str = "",
+                ) -> object:
+                    nonlocal clearance_seq
+                    del profile, id, name
+                    seen_browsers.append(browser)
+                    if prov != "chatgpt":
+                        raise RuntimeError("no session")
+                    clearance_seq += 1
+                    payload = {
+                        "headers": {
+                            "Cookie": (
+                                "__Secure-next-auth.session-token.0=tok_part_0; "
+                                "__Secure-next-auth.session-token.1=tok_part_1; "
+                                f"cf_clearance=cf_{clearance_seq}; oai-did=did_{clearance_seq}"
+                            )
+                        },
+                        "url": "https://chatgpt.com",
+                        "version": 1,
+                    }
+                    return SimpleNamespace(store=lambda: SimpleNamespace(load=lambda: payload))
+
+                with (
+                    patch(
+                        "siopechat_backend.services.accounts.default_browser",
+                        return_value="brave-origin",
+                    ),
+                    patch.object(
+                        backend.accounts, "list_browser_profiles", side_effect=_fake_list_profiles
+                    ),
+                    patch(
+                        "siopechat_backend.services.accounts.WebAIAccount.from_browser",
+                        side_effect=_fake_from_browser,
+                    ),
+                ):
+                    first = await backend.accounts.auth_from_browser("all")
+                    self.assertEqual(len(first["added"]), 1)
+                    self.assertEqual(first["added"][0].key, "chatgpt:chatgpt")
+                    self.assertTrue(all(b == "brave-origin" for b in seen_browsers))
+
+                    # Second /auth with rotated cf_clearance must update without adding duplicates
+                    second = await backend.accounts.auth_from_browser("all")
+                    self.assertEqual(second["added"], [])
+                    self.assertEqual(len(second["updated"]), 1)
+                    self.assertEqual(second["updated"][0].key, "chatgpt:chatgpt")
+
+                    # Explicit account-add must raise DuplicateSessionError naming existing account
+                    with self.assertRaises(DuplicateSessionError) as dup_ctx:
+                        await backend.accounts.add_from_browser(
+                            "chatgpt", browser="brave-origin", label="second"
+                        )
+                    self.assertEqual(dup_ctx.exception.existing_account_key, "chatgpt:chatgpt")
+
 
 if __name__ == "__main__":
     unittest.main()
