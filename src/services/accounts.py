@@ -160,7 +160,12 @@ class AccountsService:
             await provider_instance.open()
             status = await provider_instance.session_status()
             state_str = status.state.value if hasattr(status.state, "value") else str(status.state)
-            authenticated = status.state == SessionState.AUTHENTICATED
+            saved = (
+                bool(getattr(status, "saved", False)) or self._session_file(account_key).exists()
+            )
+            authenticated = status.state == SessionState.AUTHENTICATED or (
+                status.state == SessionState.UNKNOWN and saved
+            )
             requires_verification = state_str == SessionState.LOGIN_REQUIRED.value
             reason = getattr(status, "reason", None)
         else:
@@ -763,9 +768,20 @@ class AccountsService:
         """Verify live session freshness; if stale, re-import using the stored auth provenance."""
         await self.get(account_key)
         provider = await self.provider_for(account_key)
-        status = await provider.session_status()
-        checked = await self._apply_session_status(account_key, status)
-        if checked.authenticated:
+        live_ok = False
+        try:
+            status = await provider.authenticate()
+            checked = await self._apply_session_status(account_key, status)
+            state_val = status.state.value if hasattr(status.state, "value") else str(status.state)
+            live_ok = state_val == SessionState.AUTHENTICATED.value
+        except Exception as exc:
+            status = type(
+                "_FailedStatus",
+                (),
+                {"state": SessionState.LOGIN_REQUIRED, "reason": str(exc), "saved": False},
+            )()
+            checked = await self._apply_session_status(account_key, status)
+        if live_ok:
             return {"account": checked, "refreshed": False, "method": None}
 
         method = checked.auth_method
@@ -1026,7 +1042,10 @@ class AccountsService:
     async def _apply_session_status(self, account_key: str, status: Any) -> AccountInfo:
         current = await self.get(account_key)
         state_val = status.state.value if hasattr(status.state, "value") else str(status.state)
-        authenticated = state_val == SessionState.AUTHENTICATED.value
+        saved = bool(getattr(status, "saved", False)) or self._session_file(account_key).exists()
+        authenticated = state_val == SessionState.AUTHENTICATED.value or (
+            state_val == SessionState.UNKNOWN.value and saved
+        )
         requires_verification = state_val == SessionState.LOGIN_REQUIRED.value
         updated = replace(
             current,

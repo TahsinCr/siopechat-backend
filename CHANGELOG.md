@@ -22,6 +22,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Treat saved `SessionState.UNKNOWN` (`snapshot_not_verified`) credentials consistently as authenticated in `AccountsService` (matching cold-start behavior) while performing real live `provider.authenticate()` checks inside `AccountsService.verify()`.
 - Add a clear hint when `auth_from_browser()` hits a Windows browser cookie file lock (`Access to profile file was denied` / `used by another process`).
 
 ## [1.2.0] - 2026-12-05

@@ -536,7 +536,7 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
 
                 # verify(): stale login account invokes from_login with stored browser
                 prov = await backend.accounts.provider_for(acc.key)
-                prov.session_status = lambda: __import__("asyncio").sleep(  # type: ignore[method-assign]
+                prov.authenticate = lambda: __import__("asyncio").sleep(  # type: ignore[method-assign]
                     0, result=SessionStatus(SessionState.LOGIN_REQUIRED, reason="expired")
                 )
                 with patch(
@@ -557,7 +557,7 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(manual_acc.auth_method, "manual")
                 mprov = await backend.accounts.provider_for(manual_acc.key)
-                mprov.session_status = lambda: __import__("asyncio").sleep(  # type: ignore[method-assign]
+                mprov.authenticate = lambda: __import__("asyncio").sleep(  # type: ignore[method-assign]
                     0, result=SessionStatus(SessionState.LOGIN_REQUIRED, reason="expired")
                 )
                 manual_res = await backend.accounts.verify(manual_acc.key)
@@ -578,7 +578,7 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cookie_acc.auth_browser, "brave")
                 self.assertEqual(cookie_acc.auth_profile, "Profile 1")
                 gprov = await backend.accounts.provider_for(cookie_acc.key)
-                gprov.session_status = lambda: __import__("asyncio").sleep(  # type: ignore[method-assign]
+                gprov.authenticate = lambda: __import__("asyncio").sleep(  # type: ignore[method-assign]
                     0, result=SessionStatus(SessionState.LOGIN_REQUIRED, reason="expired")
                 )
                 with patch(
