@@ -1,0 +1,378 @@
+"""Regression tests covering all audit findings fixed in siopechat-backend."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import stat
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from siopechat_backend import (
+    AppPaths,
+    ArtifactRecord,
+    BackendError,
+    MessageRecord,
+    NotFoundError,
+    PartRecord,
+    SiopeBackend,
+    ValidationError,
+    WebAIProviderType,
+)
+from tests.fakes import FakeProviderRegistry
+
+
+class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_or_accessible_remote_list_does_not_prune_local_archive(self) -> None:
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                acc = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "tok"}
+                )
+                c1 = await backend.chats.create(acc.key, title="Keep 1")
+                c2 = await backend.chats.create(acc.key, title="Keep 2")
+                async for _ in backend.messages.send(c1.id, "msg 1"):
+                    pass
+                async for _ in backend.messages.send(c2.id, "msg 2"):
+                    pass
+                await asyncio.sleep(0.02)
+                await backend.chats.evict(c1.id)
+                await backend.chats.evict(c2.id)
+
+                prov = registry.created[acc.key]
+                assert c1.remote_id and c2.remote_id
+                orig_list = prov.chats.list
+
+                async def _partial_list(*, limit: int | None = None) -> list[object]:
+                    items = await orig_list(limit=limit)
+                    return [items[0]]
+
+                prov.chats.list = _partial_list  # type: ignore[method-assign]
+
+                # Partial list shorter than limit=10 must NOT prune c2
+                await backend.chats.sync_account(acc.key, limit=10)
+                self.assertEqual(len(await backend.chats.get_all_messages(c2.id)), 2)
+
+                # Even with limit=None, still-accessible c2 via chats.get must NOT prune
+                await backend.chats.sync_account(acc.key, limit=None)
+                self.assertEqual(len(await backend.chats.get_all_messages(c2.id)), 2)
+
+                # Once actually gone from remote provider, limit=None sync prunes c2
+                await asyncio.sleep(0.02)
+                await backend.chats.evict(c2.id)
+                del prov.chats.items[c2.remote_id]
+                await backend.chats.sync_account(acc.key, limit=None)
+                with self.assertRaises(NotFoundError):
+                    await backend.chats.get_summary(c2.id)
+
+    async def test_long_shared_prefix_accounts_use_distinct_session_files(self) -> None:
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                prefix = "a" * 185
+                a1 = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT,
+                    {"session": "tok1"},
+                    label=f"{prefix}_one",
+                )
+                a2 = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT,
+                    {"session": "tok2"},
+                    label=f"{prefix}_two",
+                )
+                p1 = backend.accounts._session_file(a1.key)
+                p2 = backend.accounts._session_file(a2.key)
+                self.assertNotEqual(p1, p2)
+                self.assertTrue(p1.exists())
+                self.assertTrue(p2.exists())
+                self.assertEqual(
+                    backend.accounts._session_file("chatgpt:personal").name,
+                    "chatgpt__personal.json",
+                )
+
+    async def test_concurrent_downloads_do_not_collide_and_cleanup_on_failure(self) -> None:
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                acc = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "tok"}
+                )
+                chat = await backend.chats.create(acc.key, title="Downloads")
+                art1 = ArtifactRecord(
+                    id="a1",
+                    kind="file",
+                    title="report.txt",
+                    name="report.txt",
+                    mime_type="text/plain",
+                    download_url="a1",
+                )
+                art2 = ArtifactRecord(
+                    id="a2",
+                    kind="file",
+                    title="report.txt",
+                    name="report.txt",
+                    mime_type="text/plain",
+                    download_url="a2",
+                )
+                await backend.chats.save_messages(
+                    chat.id,
+                    [
+                        MessageRecord(
+                            id="m1",
+                            chat_id=chat.id,
+                            ordinal=0,
+                            role="assistant",
+                            text="here",
+                            artifacts=(art1, art2),
+                        )
+                    ],
+                )
+
+                barrier = asyncio.Barrier(2)
+                _, handle = await backend.chats.ensure_handle(chat.id)
+                payloads = {"a1": b"first", "a2": b"second"}
+
+                async def _slow_download(target_arg: object) -> bytes:
+                    await barrier.wait()
+                    return payloads[str(target_arg)]
+
+                handle.download = _slow_download  # type: ignore[method-assign]
+                r1, r2 = await asyncio.gather(
+                    backend.downloads.download_artifact(chat.id, art1),
+                    backend.downloads.download_artifact(chat.id, art2),
+                )
+                self.assertNotEqual(r1.path, r2.path)
+                self.assertEqual(
+                    {Path(r1.path).read_bytes(), Path(r2.path).read_bytes()},
+                    {b"first", b"second"},
+                )
+
+                # Failed download removes pre-reserved empty placeholder
+                async def _failing_download(target_arg: object) -> bytes:
+                    del target_arg
+                    raise RuntimeError("boom")
+
+                handle.download = _failing_download  # type: ignore[method-assign]
+                before = set(backend.paths.downloads_dir.iterdir())
+                with self.assertRaises(RuntimeError):
+                    await backend.downloads.download_artifact(chat.id, art1)
+                self.assertEqual(set(backend.paths.downloads_dir.iterdir()), before)
+
+    async def test_edit_updates_user_turn_and_retry_places_reply_in_order(self) -> None:
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                acc = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "tok"}
+                )
+                chat = await backend.chats.create(acc.key, title="Turns")
+                async for _ in backend.messages.send(chat.id, "first prompt"):
+                    pass
+                async for _ in backend.messages.send(chat.id, "second prompt"):
+                    pass
+                msgs = await backend.chats.get_all_messages(chat.id)
+                self.assertEqual(len(msgs), 4)
+                u1, a1 = msgs[0], msgs[1]
+
+                # Retry turn 1 (from middle of history): regenerated reply lands at ordinal 1
+                async for _ in backend.messages.retry(chat.id, a1.id):
+                    pass
+                after_retry = await backend.chats.get_all_messages(chat.id)
+                self.assertEqual([m.ordinal for m in after_retry], [0, 1])
+                self.assertEqual(after_retry[0].text, "first prompt")
+                self.assertIn("Echo(retried:", after_retry[1].text)
+
+                # Edit user message: user text & parts update cleanly
+                async for _ in backend.messages.edit(chat.id, u1.id, "edited prompt"):
+                    pass
+                after_edit = await backend.chats.get_all_messages(chat.id)
+                self.assertEqual([m.ordinal for m in after_edit], [0, 1])
+                self.assertEqual(after_edit[0].text, "edited prompt")
+                self.assertEqual(
+                    after_edit[0].parts,
+                    (PartRecord(id="text", kind="text", text="edited prompt"),),
+                )
+                self.assertEqual(after_edit[1].text, "Echo(edited:edited prompt)")
+
+    async def test_move_to_project_enforces_account_ownership(self) -> None:
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                acc_a = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "tok-a"}, label="acc-a"
+                )
+                acc_b = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "tok-b"}, label="acc-b"
+                )
+                chat_a = await backend.chats.create(acc_a.key, title="Chat A")
+                proj_b = await backend.projects.create(acc_b.key, "Project B")
+
+                with self.assertRaises(ValidationError) as ctx:
+                    await backend.chats.move_to_project(chat_a.id, proj_b.id)
+                self.assertEqual(ctx.exception.code, "project_account_mismatch")
+
+                with self.assertRaises(NotFoundError) as nf_ctx:
+                    await backend.chats.move_to_project(chat_a.id, "nonexistent_proj")
+                self.assertEqual(nf_ctx.exception.code, "project_not_found")
+
+    async def test_temporary_chat_survives_lru_eviction(self) -> None:
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(
+                tmp, provider_factory=registry, max_open_chats=2
+            ) as backend:
+                acc = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "tok"}
+                )
+                temp = await backend.chats.create(acc.key, title="Temp", temporary=True)
+                async for _ in backend.messages.send(temp.id, "ephemeral"):
+                    pass
+                for i in range(4):
+                    c = await backend.chats.create(acc.key, title=f"Persist {i}")
+                    await backend.chats.open(c.id)
+
+                win = await backend.chats.open(temp.id)
+                self.assertEqual([m.text for m in win.messages], ["ephemeral", "Echo(ephemeral)"])
+                self.assertEqual(len(await backend.chats.get_all_messages(temp.id)), 2)
+
+    async def test_sync_account_and_sync_all_raise_on_total_failure(self) -> None:
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                acc = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "tok"}
+                )
+                prov = registry.created[acc.key]
+
+                async def _boom(*_args: object, **_kwargs: object) -> object:
+                    raise RuntimeError("offline")
+
+                prov.models.list = _boom  # type: ignore[method-assign]
+                prov.models.refresh = _boom  # type: ignore[method-assign]
+                prov.projects.list = _boom  # type: ignore[method-assign]
+                prov.chats.list = _boom  # type: ignore[method-assign]
+
+                with self.assertRaises(BackendError) as ctx:
+                    await backend.sync_account(acc.key)
+                self.assertEqual(ctx.exception.code, "sync_failed")
+
+                with self.assertRaises(BackendError) as all_ctx:
+                    await backend.sync_all()
+                self.assertEqual(all_ctx.exception.code, "sync_failed")
+
+    async def test_sqlite_close_remains_retryable_after_cancellation(self) -> None:
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = await SiopeBackend.open(tmp, provider_factory=registry)
+            db = backend.db
+            orig_close_sync = db._close_sync
+            entered = threading.Event()
+            release = threading.Event()
+            called = 0
+
+            def _slow_close_sync() -> None:
+                nonlocal called
+                called += 1
+                if called == 1:
+                    entered.set()
+                    release.wait(timeout=2.0)
+                    return
+                orig_close_sync()
+
+            with patch.object(db, "_close_sync", _slow_close_sync):
+                task = asyncio.create_task(db.close())
+                await asyncio.to_thread(entered.wait, 2.0)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                release.set()
+                self.assertTrue(db.is_open)
+
+                await db.close()
+                self.assertFalse(db.is_open)
+                self.assertIsNone(db._executor)
+
+    async def test_export_preserves_existing_directory_permissions(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX mode bits only")
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                acc = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "tok"}
+                )
+                chat = await backend.chats.create(acc.key, title="Export Perms")
+                async for _ in backend.messages.send(chat.id, "hello"):
+                    pass
+                export_dir = Path(tmp) / "shared_export"
+                export_dir.mkdir(mode=0o755)
+                os.chmod(export_dir, 0o755)
+
+                out = await backend.downloads.export_chat(
+                    chat.id, fmt="markdown", destination=export_dir
+                )
+                self.assertTrue(out.exists())
+                self.assertEqual(stat.S_IMODE(export_dir.stat().st_mode), 0o755)
+
+    async def test_search_turkish_case_and_literal_like_wildcards(self) -> None:
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                acc = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "tok"}
+                )
+                await backend.chats.create(acc.key, title="Büyük ŞEHİR Planı")
+                await backend.chats.create(acc.key, title="100% Tamamlandı")
+                await backend.chats.create(acc.key, title="dosya_adi")
+                await backend.chats.create(acc.key, title="Düz Başlık")
+
+                tr_hits = await backend.search.query("şehir", scope="chats")
+                self.assertEqual([h.title for h in tr_hits], ["Büyük ŞEHİR Planı"])
+
+                pct_hits = await backend.search.query("%", scope="chats")
+                self.assertEqual([h.title for h in pct_hits], ["100% Tamamlandı"])
+
+                und_hits = await backend.search.query("_", scope="chats")
+                self.assertEqual([h.title for h in und_hits], ["dosya_adi"])
+
+    async def test_settings_update_coerces_types_and_rejects_bool_for_int(self) -> None:
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                updated = await backend.settings.update(
+                    max_open_chats="7",  # type: ignore[arg-type]
+                    history_window_size="30",  # type: ignore[arg-type]
+                    model_cache_ttl_seconds="12.5",  # type: ignore[arg-type]
+                    tool_timeout_seconds="15",  # type: ignore[arg-type]
+                    auto_sync_chats=False,
+                    check_updates_on_start=False,
+                )
+                self.assertIs(type(updated.max_open_chats), int)
+                self.assertEqual(updated.max_open_chats, 7)
+                self.assertIs(type(updated.history_window_size), int)
+                self.assertEqual(updated.history_window_size, 30)
+                self.assertIs(type(updated.model_cache_ttl_seconds), float)
+                self.assertEqual(updated.model_cache_ttl_seconds, 12.5)
+                self.assertFalse(updated.auto_sync_chats)
+                self.assertFalse(updated.check_updates_on_start)
+
+                with self.assertRaises(ValidationError):
+                    await backend.settings.update(max_open_chats=True)  # type: ignore[arg-type]
+
+    def test_portable_paths_resolve_to_portable_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "SIOPECHAT_PORTABLE": "1",
+                "SIOPECHAT_PORTABLE_ROOT": tmp,
+            }
+            with patch.dict(os.environ, env, clear=True):
+                paths = AppPaths.resolve()
+            self.assertEqual(paths.data_dir, Path(tmp).resolve() / ".siopechat" / "data")
+
+
+if __name__ == "__main__":
+    unittest.main()
