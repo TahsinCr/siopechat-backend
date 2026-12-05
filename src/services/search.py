@@ -35,14 +35,15 @@ class SearchService:
         scope: SearchScope = "all",
         chat_id: str | None = None,
         account_key: str | None = None,
-        limit: int = 30,
+        limit: int | None = 30,
     ) -> tuple[SearchResult, ...]:
-        """Search chats, messages, artifacts, and sources matching `text`."""
+        """Search chats, messages, projects, artifacts, and sources matching `text`."""
         q = text.strip()
-        if not q or limit < 1:
+        if not q or (limit is not None and limit < 1):
             return ()
         q_folded = fold_search_text(q)
         results: list[SearchResult] = []
+        limit_sql = " LIMIT ?" if limit is not None else ""
 
         if scope in ("all", "chats") and chat_id is None:
             params: list[Any] = [q]
@@ -50,9 +51,10 @@ class SearchService:
             if account_key is not None:
                 where += " AND account_key = ?"
                 params.append(account_key)
-            params.append(limit)
+            if limit is not None:
+                params.append(limit)
             rows = await self._db.fetch_all(
-                f"SELECT id, title, account_key FROM chats WHERE {where} ORDER BY updated_at DESC LIMIT ?",
+                f"SELECT id, title, account_key FROM chats WHERE {where} ORDER BY updated_at DESC{limit_sql}",
                 params,
             )
             for r in rows:
@@ -66,6 +68,29 @@ class SearchService:
                     )
                 )
 
+        if scope in ("all", "projects") and chat_id is None:
+            params = [q, q]
+            where = "(unicode_contains(name, ?) OR unicode_contains(instructions, ?))"
+            if account_key is not None:
+                where += " AND account_key = ?"
+                params.append(account_key)
+            if limit is not None:
+                params.append(limit)
+            rows = await self._db.fetch_all(
+                f"SELECT id, name, instructions, account_key FROM projects WHERE {where} ORDER BY updated_at DESC{limit_sql}",
+                params,
+            )
+            for r in rows:
+                hay = str(r["instructions"] or "").strip()
+                results.append(
+                    SearchResult(
+                        kind="project",
+                        id=str(r["id"]),
+                        title=str(r["name"]),
+                        snippet=_excerpt(hay, q_folded) if hay else str(r["account_key"]),
+                    )
+                )
+
         if scope in ("all", "messages"):
             params = [q]
             where = "unicode_contains(m.text, ?)"
@@ -75,15 +100,15 @@ class SearchService:
             if account_key is not None:
                 where += " AND c.account_key = ?"
                 params.append(account_key)
-            params.append(limit)
+            if limit is not None:
+                params.append(limit)
             rows = await self._db.fetch_all(
                 f"""
                 SELECT m.id, m.chat_id, m.ordinal, m.role, m.text, c.title AS chat_title
                 FROM messages m
                 JOIN chats c ON c.id = m.chat_id
                 WHERE {where}
-                ORDER BY m.created_at DESC, m.ordinal DESC
-                LIMIT ?
+                ORDER BY m.created_at DESC, m.ordinal DESC{limit_sql}
                 """,
                 params,
             )
@@ -109,15 +134,15 @@ class SearchService:
             if account_key is not None:
                 where += " AND c.account_key = ?"
                 params.append(account_key)
-            params.append(limit)
+            if limit is not None:
+                params.append(limit)
             rows = await self._db.fetch_all(
                 f"""
                 SELECT m.id, m.chat_id, m.ordinal, m.artifacts_json
                 FROM messages m
                 JOIN chats c ON c.id = m.chat_id
                 WHERE {where}
-                ORDER BY m.created_at DESC
-                LIMIT ?
+                ORDER BY m.created_at DESC{limit_sql}
                 """,
                 params,
             )
@@ -149,15 +174,15 @@ class SearchService:
             if account_key is not None:
                 where += " AND c.account_key = ?"
                 params.append(account_key)
-            params.append(limit)
+            if limit is not None:
+                params.append(limit)
             rows = await self._db.fetch_all(
                 f"""
                 SELECT m.id, m.chat_id, m.ordinal, m.sources_json
                 FROM messages m
                 JOIN chats c ON c.id = m.chat_id
                 WHERE {where}
-                ORDER BY m.created_at DESC
-                LIMIT ?
+                ORDER BY m.created_at DESC{limit_sql}
                 """,
                 params,
             )
@@ -181,4 +206,4 @@ class SearchService:
                             )
                         )
 
-        return tuple(results[:limit])
+        return tuple(results[:limit]) if limit is not None else tuple(results)

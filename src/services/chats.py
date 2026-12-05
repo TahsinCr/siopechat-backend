@@ -7,7 +7,7 @@ import contextlib
 import sqlite3
 import time
 import uuid
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Sequence
 from dataclasses import replace
 from typing import Any
 
@@ -166,11 +166,11 @@ class ChatsService:
         *,
         project_id: str | None = None,
         offset: int = 0,
-        limit: int = 50,
+        limit: int | None = 50,
         sync: bool = True,
     ) -> ChatPage:
         """Return paginated chats from SQLite immediately, triggering background remote sync if enabled."""
-        if offset < 0 or limit < 1:
+        if offset < 0 or (limit is not None and limit < 1):
             raise ValidationError("offset must be >= 0 and limit must be >= 1")
         await self._accounts.get(account_key)
 
@@ -179,27 +179,40 @@ class ChatsService:
         if project_id is not None:
             where_clause += " AND project_id = ?"
             params.append(project_id)
-        params.extend([limit + 1, offset])
+        if limit is not None:
+            params.extend([limit + 1, offset])
+            limit_clause = "LIMIT ? OFFSET ?"
+        else:
+            params.append(offset)
+            limit_clause = "LIMIT -1 OFFSET ?"
 
         rows = await self._db.fetch_all(
             f"""
             SELECT * FROM chats
             WHERE {where_clause}
             ORDER BY updated_at DESC, id DESC
-            LIMIT ? OFFSET ?
+            {limit_clause}
             """,
             params,
         )
-        has_more = len(rows) > limit
-        items = tuple(self._row_to_summary(row) for row in rows[:limit])
+        if limit is not None:
+            has_more = len(rows) > limit
+            items = tuple(self._row_to_summary(row) for row in rows[:limit])
+            sync_limit = max(50, offset + limit)
+            page_limit = limit
+        else:
+            has_more = False
+            items = tuple(self._row_to_summary(row) for row in rows)
+            sync_limit = max(50, offset + len(items))
+            page_limit = len(items)
 
         if sync:
-            self._schedule_account_sync(account_key, limit=max(50, offset + limit))
+            self._schedule_account_sync(account_key, limit=sync_limit)
 
         return ChatPage(
             items=items,
             offset=offset,
-            limit=limit,
+            limit=page_limit,
             has_more=has_more,
             from_cache=True,
         )
@@ -783,6 +796,89 @@ class ChatsService:
                 )
             )
         )
+
+    async def get_messages(
+        self,
+        chat_id: str,
+        *,
+        tail: int | None = None,
+        head: int | None = None,
+        from_ordinal: int | None = None,
+        to_ordinal: int | None = None,
+        roles: Sequence[str] | None = None,
+        sync: bool = False,
+    ) -> tuple[tuple[MessageRecord, ...], int]:
+        """Load a bounded chronological slice of messages directly from SQLite plus total match count."""
+        if tail is not None and head is not None:
+            raise ValidationError("Cannot specify both tail and head")
+        if tail is not None and tail < 1:
+            raise ValidationError("tail must be >= 1")
+        if head is not None and head < 1:
+            raise ValidationError("head must be >= 1")
+        if from_ordinal is not None and to_ordinal is not None and from_ordinal > to_ordinal:
+            raise ValidationError("from_ordinal cannot exceed to_ordinal")
+
+        role_filter = tuple(r.strip().lower() for r in roles if r and r.strip()) if roles else ()
+        summary = await self.get_summary(chat_id)
+        if sync and not summary.temporary:
+            await self.sync_chat(chat_id)
+
+        open_state = self._peek_state(chat_id)
+        if summary.temporary and open_state is not None:
+            filtered = [
+                m
+                for m in open_state.ephemeral_messages
+                if (from_ordinal is None or m.ordinal >= from_ordinal)
+                and (to_ordinal is None or m.ordinal <= to_ordinal)
+                and (not role_filter or m.role.lower() in role_filter)
+            ]
+            total = len(filtered)
+            if head is not None:
+                filtered = filtered[:head]
+            elif tail is not None:
+                filtered = filtered[-tail:]
+            return tuple(filtered), total
+
+        clauses = ["chat_id = ?"]
+        params: list[Any] = [chat_id]
+        if from_ordinal is not None:
+            clauses.append("ordinal >= ?")
+            params.append(from_ordinal)
+        if to_ordinal is not None:
+            clauses.append("ordinal <= ?")
+            params.append(to_ordinal)
+        if role_filter:
+            placeholders = ",".join("?" for _ in role_filter)
+            clauses.append(f"LOWER(role) IN ({placeholders})")
+            params.extend(role_filter)
+        where_sql = " AND ".join(clauses)
+
+        def _query(conn: sqlite3.Connection) -> tuple[tuple[MessageRecord, ...], int]:
+            count_row = conn.execute(
+                f"SELECT COUNT(*) FROM messages WHERE {where_sql}", params
+            ).fetchone()
+            total_count = int(count_row[0]) if count_row is not None else 0
+            if tail is not None:
+                rows = conn.execute(
+                    f"SELECT * FROM messages WHERE {where_sql} ORDER BY ordinal DESC LIMIT ?",
+                    [*params, tail],
+                ).fetchall()
+                records = tuple(row_to_message_record(row) for row in reversed(rows))
+            elif head is not None:
+                rows = conn.execute(
+                    f"SELECT * FROM messages WHERE {where_sql} ORDER BY ordinal ASC LIMIT ?",
+                    [*params, head],
+                ).fetchall()
+                records = tuple(row_to_message_record(row) for row in rows)
+            else:
+                rows = conn.execute(
+                    f"SELECT * FROM messages WHERE {where_sql} ORDER BY ordinal ASC",
+                    params,
+                ).fetchall()
+                records = tuple(row_to_message_record(row) for row in rows)
+            return records, total_count
+
+        return await self._db.read(_query)
 
     async def rename(self, chat_id: str, title: str) -> ChatSummary:
         """Rename a chat remotely (when supported) and update SQLite/L1 summary."""

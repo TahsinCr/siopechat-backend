@@ -241,6 +241,42 @@ class AccountsService:
         self._account_cache[account_key] = info
         return info
 
+    async def resolve(
+        self,
+        account: str | None = None,
+        *,
+        provider: WebAIProviderType | str | None = None,
+    ) -> AccountInfo:
+        """Resolve an account by key/label, or pick the first enabled account matching provider."""
+        target_provider = _normalize_provider_name(provider) if provider is not None else None
+        accounts = await self.list()
+        needle = account.strip() if isinstance(account, str) else ""
+        if needle:
+            low = needle.casefold()
+            matched = next((a for a in accounts if a.key == needle), None) or next(
+                (a for a in accounts if a.label.casefold() == low), None
+            )
+            if matched is None:
+                raise NotFoundError(f"Unknown account: {account}", code="account_not_found")
+            if target_provider is not None and matched.provider != target_provider:
+                raise ValidationError(
+                    f"Account '{matched.key}' belongs to '{matched.provider}', not '{target_provider}'"
+                )
+            return matched
+
+        candidates = [
+            a
+            for a in accounts
+            if a.enabled and (target_provider is None or a.provider == target_provider)
+        ]
+        if not candidates:
+            detail = f" for provider '{target_provider}'" if target_provider else ""
+            raise NotFoundError(
+                f"No enabled account available{detail}",
+                code="no_enabled_accounts",
+            )
+        return candidates[0]
+
     async def prepare_enabled(self) -> tuple[AccountInfo, ...]:
         """Concurrently initialize all enabled accounts and refresh session statuses."""
         accounts = await self.list()

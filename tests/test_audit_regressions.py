@@ -593,6 +593,66 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mock_from_browser.call_args.kwargs["browser"], "brave")
                 self.assertEqual(mock_from_browser.call_args.kwargs["profile"], "Profile 1")
 
+    async def test_windowed_get_messages_project_search_limit_none_and_account_resolve(
+        self,
+    ) -> None:
+        from siopechat_backend import NotFoundError
+
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                acc = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CHATGPT, {"session": "tok1"}, label="primary"
+                )
+                acc2 = await backend.accounts.add_from_cookies(
+                    WebAIProviderType.CLAUDE, {"session": "tok2"}, label="work"
+                )
+                self.assertEqual((await backend.accounts.resolve()).key, acc.key)
+                self.assertEqual((await backend.accounts.resolve(provider="claude")).key, acc2.key)
+                self.assertEqual((await backend.accounts.resolve("WORK")).key, acc2.key)
+                with self.assertRaises(NotFoundError):
+                    await backend.accounts.resolve("missing")
+
+                proj = await backend.projects.create(
+                    acc.key, "Architecture Specs", instructions="Keep responses ultra-concise."
+                )
+                c1 = await backend.chats.create(acc.key, title="Chat One", project_id=proj.id)
+                await backend.chats.create(acc.key, title="Chat Two")
+                async for _ in backend.messages.send(c1.id, "first prompt"):
+                    pass
+                async for _ in backend.messages.send(c1.id, "second prompt"):
+                    pass
+                async for _ in backend.messages.send(c1.id, "third prompt"):
+                    pass
+
+                # ChatsService.list(limit=None) returns all persisted chats cleanly
+                all_page = await backend.chats.list(acc.key, limit=None, sync=False)
+                self.assertEqual(len(all_page.items), 2)
+                self.assertFalse(all_page.has_more)
+
+                # ChatsService.get_messages supports tail, head, ordinal bounds, and roles
+                tail_msgs, total = await backend.chats.get_messages(c1.id, tail=2)
+                self.assertEqual(total, 6)
+                self.assertEqual([m.ordinal for m in tail_msgs], [4, 5])
+
+                head_msgs, total_head = await backend.chats.get_messages(c1.id, head=2)
+                self.assertEqual(total_head, 6)
+                self.assertEqual([m.ordinal for m in head_msgs], [0, 1])
+
+                sliced, total_slice = await backend.chats.get_messages(
+                    c1.id, from_ordinal=1, to_ordinal=5, roles=("user",)
+                )
+                self.assertEqual(total_slice, 2)
+                self.assertEqual([m.ordinal for m in sliced], [2, 4])
+
+                # SearchService.query supports scope="projects" and limit=None
+                proj_hits = await backend.search.query(
+                    "ultra-concise", scope="projects", account_key=acc.key, limit=None
+                )
+                self.assertEqual(len(proj_hits), 1)
+                self.assertEqual(proj_hits[0].kind, "project")
+                self.assertEqual(proj_hits[0].id, proj.id)
+
 
 if __name__ == "__main__":
     unittest.main()

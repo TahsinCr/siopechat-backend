@@ -282,8 +282,8 @@ class TagRecord:
     updated_at: float = 0.0
 
 
-SearchScope = Literal["all", "chats", "messages", "artifacts", "sources"]
-SearchResultKind = Literal["chat", "message", "artifact", "source"]
+SearchScope = Literal["all", "chats", "messages", "projects", "artifacts", "sources"]
+SearchResultKind = Literal["chat", "message", "project", "artifact", "source"]
 
 
 @dataclass(frozen=True, slots=True)
