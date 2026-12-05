@@ -21,24 +21,26 @@ def sanitize_filename(name: str, *, fallback: str = "file") -> str:
     return cleaned[:200]
 
 
+def _resolve_within(resolved_base: Path, target: Path) -> Path:
+    resolved = target.resolve()
+    if resolved != resolved_base and resolved_base not in resolved.parents:
+        raise StorageError(f"Path escapes target directory: {target}", code="path_traversal")
+    if target.exists() and target.is_symlink():
+        link_target = target.resolve()
+        if resolved_base not in link_target.parents and link_target != resolved_base:
+            raise StorageError(
+                f"Unsafe symlink target outside base directory: {target}", code="unsafe_symlink"
+            )
+    return resolved
+
+
 def safe_join(base_dir: Path, relative_name: str, *, unique: bool = False) -> Path:
     """Resolve a target path inside base_dir, rejecting traversal and escaping symlinks."""
     resolved_base = base_dir.resolve()
     clean_name = sanitize_filename(relative_name)
     candidate = resolved_base / clean_name
 
-    def _assert_within(target: Path) -> None:
-        resolved = target.resolve()
-        if resolved != resolved_base and resolved_base not in resolved.parents:
-            raise StorageError(f"Path escapes target directory: {target}", code="path_traversal")
-        if target.exists() and target.is_symlink():
-            link_target = target.resolve()
-            if resolved_base not in link_target.parents and link_target != resolved_base:
-                raise StorageError(
-                    f"Unsafe symlink target outside base directory: {target}", code="unsafe_symlink"
-                )
-
-    _assert_within(candidate)
+    _resolve_within(resolved_base, candidate)
     if not unique or not candidate.exists():
         return candidate
 
@@ -47,10 +49,33 @@ def safe_join(base_dir: Path, relative_name: str, *, unique: bool = False) -> Pa
     counter = 1
     while True:
         numbered = resolved_base / f"{stem}_{counter}{suffix}"
-        _assert_within(numbered)
+        _resolve_within(resolved_base, numbered)
         if not numbered.exists():
             return numbered
         counter += 1
+
+
+def reserve_unique_path(base_dir: Path, relative_name: str, *, mode: int = 0o600) -> Path:
+    """Atomically reserve and create a unique empty file inside base_dir via O_CREAT|O_EXCL."""
+    resolved_base = base_dir.resolve()
+    resolved_base.mkdir(parents=True, exist_ok=True)
+    clean_name = sanitize_filename(relative_name)
+    candidate = resolved_base / clean_name
+    stem = candidate.stem
+    suffix = candidate.suffix
+    counter = 0
+    while True:
+        name = clean_name if counter == 0 else f"{stem}_{counter}{suffix}"
+        target = resolved_base / name
+        _resolve_within(resolved_base, target)
+        try:
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+        except FileExistsError:
+            counter += 1
+            continue
+        os.close(fd)
+        ensure_private_file(target, mode=mode)
+        return target
 
 
 def ensure_private_file(path: Path, mode: int = 0o600) -> None:
@@ -65,8 +90,9 @@ def ensure_private_file(path: Path, mode: int = 0o600) -> None:
 def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> Path:
     """Atomically write bytes via sibling temp file + fsync + os.replace."""
     parent = path.parent
+    parent_existed = parent.exists()
     parent.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
+    if os.name == "posix" and not parent_existed:
         try:
             os.chmod(parent, 0o700)
         except OSError:

@@ -14,7 +14,13 @@ import orjson
 
 from ..events import BackendEventDispatcher, EventNames
 from ..paths import AppPaths
-from ..storage.files import atomic_write_bytes, atomic_write_text, safe_join, sanitize_filename
+from ..storage.files import (
+    atomic_write_bytes,
+    atomic_write_text,
+    reserve_unique_path,
+    safe_join,
+    sanitize_filename,
+)
 from ..storage.sqlite import AsyncSQLite
 from ..types import (
     ArtifactRecord,
@@ -116,7 +122,9 @@ class DownloadsService:
         )
         art_title = str(getattr(artifact, "title", None) or art_name)
         mime_type = str(getattr(artifact, "mime_type", None) or "application/octet-stream")
-        target = safe_join(self._paths.downloads_dir, art_name, unique=True)
+        target = await asyncio.to_thread(
+            reserve_unique_path, self._paths.downloads_dir, art_name, mode=0o600
+        )
         download_id = f"dl_{uuid.uuid4().hex[:12]}"
         now = time.time()
 
@@ -167,6 +175,7 @@ class DownloadsService:
             )
             return record
         except Exception as exc:
+            await asyncio.to_thread(target.unlink, True)
             failed = DownloadRecord(
                 id=download_id,
                 account_key=summary.account_key,
@@ -276,8 +285,14 @@ class DownloadsService:
                 f"Attachment source is not a regular file: {src}", code="invalid_file"
             )
         payload = await asyncio.to_thread(src.read_bytes)
-        target = safe_join(self._paths.downloads_dir, match.name, unique=True)
-        await asyncio.to_thread(atomic_write_bytes, target, payload, mode=0o600)
+        target = await asyncio.to_thread(
+            reserve_unique_path, self._paths.downloads_dir, match.name, mode=0o600
+        )
+        try:
+            await asyncio.to_thread(atomic_write_bytes, target, payload, mode=0o600)
+        except Exception:
+            await asyncio.to_thread(target.unlink, True)
+            raise
         record = DownloadRecord(
             id=f"dl_{uuid.uuid4().hex[:12]}",
             account_key=summary.account_key,

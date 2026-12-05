@@ -30,6 +30,17 @@ def loads_json(raw: str | bytes | None, *, default: Any = None) -> Any:
     return orjson.loads(raw)
 
 
+def fold_search_text(text: str) -> str:
+    """Normalize text for case-insensitive Unicode/Turkish substring matching."""
+    return text.replace("İ", "i").casefold().replace("\u0307", "")
+
+
+def _unicode_contains(haystack: Any, needle: Any) -> int:
+    if haystack is None or needle is None:
+        return 0
+    return 1 if fold_search_text(str(needle)) in fold_search_text(str(haystack)) else 0
+
+
 class AsyncSQLite:
     """All SQLite I/O serialized on one dedicated worker thread so the event loop never blocks."""
 
@@ -77,6 +88,7 @@ class AsyncSQLite:
             check_same_thread=True,
         )
         conn.row_factory = sqlite3.Row
+        conn.create_function("unicode_contains", 2, _unicode_contains, deterministic=True)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
@@ -144,12 +156,16 @@ class AsyncSQLite:
         if self._closed:
             return
         executor = self._executor
-        self._closed = True
         if executor is not None:
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(executor, self._close_sync)
-            executor.shutdown(wait=True)
-            self._executor = None
+            try:
+                executor.shutdown(wait=True)
+            finally:
+                self._executor = None
+                self._closed = True
+        else:
+            self._closed = True
 
     def _close_sync(self) -> None:
         if self._conn is not None:

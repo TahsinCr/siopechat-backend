@@ -73,8 +73,13 @@ class AccountsService:
         self._account_locks: dict[str, asyncio.Lock] = {}
 
     def _session_file(self, account_key: str) -> Path:
-        safe_key = sanitize_filename(account_key.replace(":", "__"), fallback="account")
-        return self._paths.sessions_dir / f"{safe_key}.json"
+        raw_name = account_key.replace(":", "__")
+        safe_key = sanitize_filename(raw_name, fallback="account")
+        legacy = self._paths.sessions_dir / f"{safe_key}.json"
+        if len(raw_name) <= 180 and safe_key == raw_name:
+            return legacy
+        digest = hashlib.sha256(account_key.encode("utf-8")).hexdigest()[:12]
+        return self._paths.sessions_dir / f"{safe_key[:180]}__{digest}.json"
 
     def _capabilities_for_provider(self, provider: AsyncWebAIProvider[Any, Any]) -> tuple[str, ...]:
         raw_caps = getattr(provider, "capabilities", ()) or ()
