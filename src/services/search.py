@@ -4,19 +4,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..storage.sqlite import AsyncSQLite, loads_json
+from ..storage.sqlite import AsyncSQLite, fold_search_text, loads_json
 from ..types import SearchResult, SearchScope
 
 
-def _excerpt(text: str, query_lower: str, *, radius: int = 48) -> str:
+def _excerpt(text: str, query_folded: str, *, radius: int = 48) -> str:
     compact = " ".join(text.split())
     if len(compact) <= radius * 2:
         return compact
-    idx = compact.lower().find(query_lower)
+    idx = fold_search_text(compact).find(query_folded)
     if idx < 0:
         return compact[: radius * 2 - 1] + "…"
     start = max(0, idx - radius)
-    end = min(len(compact), idx + len(query_lower) + radius)
+    end = min(len(compact), idx + len(query_folded) + radius)
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(compact) else ""
     return f"{prefix}{compact[start:end]}{suffix}"
@@ -41,13 +41,12 @@ class SearchService:
         q = text.strip()
         if not q or limit < 1:
             return ()
-        q_lower = q.lower()
-        like = f"%{q}%"
+        q_folded = fold_search_text(q)
         results: list[SearchResult] = []
 
         if scope in ("all", "chats") and chat_id is None:
-            params: list[Any] = [like]
-            where = "title LIKE ?"
+            params: list[Any] = [q]
+            where = "unicode_contains(title, ?)"
             if account_key is not None:
                 where += " AND account_key = ?"
                 params.append(account_key)
@@ -68,8 +67,8 @@ class SearchService:
                 )
 
         if scope in ("all", "messages"):
-            params = [like]
-            where = "m.text LIKE ?"
+            params = [q]
+            where = "unicode_contains(m.text, ?)"
             if chat_id is not None:
                 where += " AND m.chat_id = ?"
                 params.append(chat_id)
@@ -94,7 +93,7 @@ class SearchService:
                         kind="message",
                         id=str(r["id"]),
                         title=f"{r['chat_title']} (#{int(r['ordinal'])})",
-                        snippet=_excerpt(str(r["text"]), q_lower),
+                        snippet=_excerpt(str(r["text"]), q_folded),
                         chat_id=str(r["chat_id"]),
                         message_id=str(r["id"]),
                         ordinal=int(r["ordinal"]),
@@ -102,8 +101,8 @@ class SearchService:
                 )
 
         if scope in ("all", "artifacts"):
-            params = [like]
-            where = "m.artifacts_json LIKE ?"
+            params = [q]
+            where = "unicode_contains(m.artifacts_json, ?)"
             if chat_id is not None:
                 where += " AND m.chat_id = ?"
                 params.append(chat_id)
@@ -126,7 +125,7 @@ class SearchService:
                 for art in loads_json(r["artifacts_json"], default=[]) or []:
                     name = str(art.get("name") or "")
                     title = str(art.get("title") or name)
-                    if q_lower in name.lower() or q_lower in title.lower():
+                    if q_folded in fold_search_text(name) or q_folded in fold_search_text(title):
                         results.append(
                             SearchResult(
                                 kind="artifact",
@@ -142,8 +141,8 @@ class SearchService:
                         )
 
         if scope in ("all", "sources"):
-            params = [like]
-            where = "m.sources_json LIKE ?"
+            params = [q]
+            where = "unicode_contains(m.sources_json, ?)"
             if chat_id is not None:
                 where += " AND m.chat_id = ?"
                 params.append(chat_id)
@@ -167,14 +166,14 @@ class SearchService:
                     title = str(src.get("title") or "")
                     url = str(src.get("url") or "")
                     snippet = str(src.get("snippet") or "")
-                    hay = f"{title} {url} {snippet}".lower()
-                    if q_lower in hay:
+                    hay = f"{title} {url} {snippet}"
+                    if q_folded in fold_search_text(hay):
                         results.append(
                             SearchResult(
                                 kind="source",
                                 id=str(src.get("id") or url),
                                 title=title or url,
-                                snippet=_excerpt(snippet or url, q_lower),
+                                snippet=_excerpt(snippet or url, q_folded),
                                 chat_id=str(r["chat_id"]),
                                 message_id=str(r["id"]),
                                 ordinal=int(r["ordinal"]),

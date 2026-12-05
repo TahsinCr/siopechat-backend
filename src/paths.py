@@ -34,10 +34,25 @@ class AppPaths:
     ) -> AppPaths:
         """Resolve paths from explicit root, SIOPECHAT_* env vars, or OS XDG directories."""
         env_root = os.environ.get("SIOPECHAT_HOME")
+        portable_flag = os.environ.get("SIOPECHAT_PORTABLE", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        portable_base = os.environ.get("SIOPECHAT_PORTABLE_ROOT")
         base_root = (
             Path(root).expanduser()
             if root is not None
-            else (Path(env_root).expanduser() if env_root else None)
+            else (
+                Path(env_root).expanduser()
+                if env_root
+                else (
+                    (Path(portable_base).expanduser() if portable_base else Path.cwd())
+                    / ".siopechat"
+                    if portable_flag
+                    else None
+                )
+            )
         )
 
         if base_root is not None:

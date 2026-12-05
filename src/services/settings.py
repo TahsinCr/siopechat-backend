@@ -72,12 +72,46 @@ class SettingsService:
             if unknown:
                 raise ValidationError(f"Unknown settings field(s): {sorted(unknown)}")
 
-            if "max_open_chats" in changes and int(changes["max_open_chats"]) < 1:
-                raise ValidationError("max_open_chats must be >= 1")
-            if "history_window_size" in changes and int(changes["history_window_size"]) < 1:
-                raise ValidationError("history_window_size must be >= 1")
-            if "tool_timeout_seconds" in changes and float(changes["tool_timeout_seconds"]) < 1.0:
-                raise ValidationError("tool_timeout_seconds must be >= 1.0")
+            for int_field in ("max_open_chats", "history_window_size"):
+                if int_field in changes:
+                    raw = changes[int_field]
+                    if isinstance(raw, bool):
+                        raise ValidationError(f"{int_field} must be an integer >= 1")
+                    try:
+                        coerced_int = int(raw)
+                    except (TypeError, ValueError) as exc:
+                        raise ValidationError(f"{int_field} must be an integer >= 1") from exc
+                    if coerced_int < 1:
+                        raise ValidationError(f"{int_field} must be >= 1")
+                    changes[int_field] = coerced_int
+
+            if "model_cache_ttl_seconds" in changes:
+                raw_ttl = changes["model_cache_ttl_seconds"]
+                if isinstance(raw_ttl, bool):
+                    raise ValidationError("model_cache_ttl_seconds must be >= 0")
+                try:
+                    coerced_ttl = float(raw_ttl)
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError("model_cache_ttl_seconds must be numeric") from exc
+                if coerced_ttl < 0:
+                    raise ValidationError("model_cache_ttl_seconds must be >= 0")
+                changes["model_cache_ttl_seconds"] = coerced_ttl
+
+            if "tool_timeout_seconds" in changes:
+                raw_timeout = changes["tool_timeout_seconds"]
+                if isinstance(raw_timeout, bool):
+                    raise ValidationError("tool_timeout_seconds must be >= 1.0")
+                try:
+                    coerced_timeout = float(raw_timeout)
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError("tool_timeout_seconds must be numeric") from exc
+                if coerced_timeout < 1.0:
+                    raise ValidationError("tool_timeout_seconds must be >= 1.0")
+                changes["tool_timeout_seconds"] = coerced_timeout
+
+            for bool_field in ("auto_sync_chats", "check_updates_on_start"):
+                if bool_field in changes and not isinstance(changes[bool_field], bool):
+                    raise ValidationError(f"{bool_field} must be a boolean")
 
             updated = replace(self._current, **changes)
             payload = orjson.dumps(
