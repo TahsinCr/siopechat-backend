@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _V1_DDL = (
     """
@@ -167,5 +167,19 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
                 ("4",),
             )
             current_version = 4
+
+        if current_version < 5:
+            acc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+            if "auth_method" not in acc_cols:
+                conn.execute("ALTER TABLE accounts ADD COLUMN auth_method TEXT")
+            if "auth_browser" not in acc_cols:
+                conn.execute("ALTER TABLE accounts ADD COLUMN auth_browser TEXT")
+            if "auth_profile" not in acc_cols:
+                conn.execute("ALTER TABLE accounts ADD COLUMN auth_profile TEXT")
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+                ("5",),
+            )
+            current_version = 5
 
     return current_version

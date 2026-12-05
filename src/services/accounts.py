@@ -7,6 +7,7 @@ import hashlib
 import re
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -108,6 +109,7 @@ class AccountsService:
         key = str(row["key"])
         provider_name = str(row["provider"])
         label = str(row["label"])
+        keys = row.keys() if hasattr(row, "keys") else ()
         return AccountInfo(
             key=key,
             provider=provider_name,
@@ -120,6 +122,9 @@ class AccountsService:
             active_chat_id=row["active_chat_id"],
             default_model=row["default_model"],
             default_effort=row["default_effort"],
+            auth_method=row["auth_method"] if "auth_method" in keys else None,
+            auth_browser=row["auth_browser"] if "auth_browser" in keys else None,
+            auth_profile=row["auth_profile"] if "auth_profile" in keys else None,
             updated_at=float(row["updated_at"]),
         )
 
@@ -143,6 +148,9 @@ class AccountsService:
         active_chat_id: str | None = None,
         default_model: str | None = None,
         default_effort: str | None = None,
+        auth_method: str | None = None,
+        auth_browser: str | None = None,
+        auth_profile: str | None = None,
         account_obj: WebAIAccount | None = None,
         open_provider: bool = True,
     ) -> AccountInfo:
@@ -179,6 +187,9 @@ class AccountsService:
             active_chat_id=active_chat_id,
             default_model=default_model,
             default_effort=default_effort,
+            auth_method=auth_method,
+            auth_browser=auth_browser,
+            auth_profile=auth_profile,
             updated_at=now,
         )
         self._account_cache[account_key] = info
@@ -188,7 +199,8 @@ class AccountsService:
         """List all persisted accounts sorted by provider and label."""
         rows = await self._db.fetch_all(
             """
-            SELECT key, provider, label, enabled, active_chat_id, default_model, default_effort, updated_at
+            SELECT key, provider, label, enabled, active_chat_id, default_model, default_effort,
+                   auth_method, auth_browser, auth_profile, updated_at
             FROM accounts
             ORDER BY provider, label, key
             """
@@ -211,7 +223,8 @@ class AccountsService:
             return self._account_cache[account_key]
         row = await self._db.fetch_one(
             """
-            SELECT key, provider, label, enabled, active_chat_id, default_model, default_effort, updated_at
+            SELECT key, provider, label, enabled, active_chat_id, default_model, default_effort,
+                   auth_method, auth_browser, auth_profile, updated_at
             FROM accounts
             WHERE key = ?
             """,
@@ -239,6 +252,9 @@ class AccountsService:
                 active_chat_id=item.active_chat_id,
                 default_model=item.default_model,
                 default_effort=item.default_effort,
+                auth_method=item.auth_method,
+                auth_browser=item.auth_browser,
+                auth_profile=item.auth_profile,
                 open_provider=True,
             )
 
@@ -410,6 +426,9 @@ class AccountsService:
                 label=label,
                 default_model=default_model,
                 default_effort=default_effort,
+                auth_method="cookies",
+                auth_browser=browser,
+                auth_profile=profile,
             )
 
     async def auth_from_browser(
@@ -499,7 +518,13 @@ class AccountsService:
                         seen_sessions.add(identity)
                     matched_key = fp_to_key.get((prov, fp)) if fp else None
                     if matched_key is not None:
-                        refreshed = await self._replace_credentials(accounts[matched_key], payload)
+                        refreshed = await self._replace_credentials(
+                            accounts[matched_key],
+                            payload,
+                            auth_method="cookies",
+                            auth_browser=prof_browser,
+                            auth_profile=prof_id,
+                        )
                         accounts[matched_key] = refreshed
                         updated.append(refreshed)
                         continue
@@ -523,6 +548,9 @@ class AccountsService:
                         label=candidate_label,
                         default_model=None,
                         default_effort=None,
+                        auth_method="cookies",
+                        auth_browser=prof_browser,
+                        auth_profile=prof_id,
                     )
                     accounts[account_key] = info
                     added.append(info)
@@ -530,6 +558,96 @@ class AccountsService:
         for account in updated:
             await self._emit_credentials_updated(account)
         return {"added": added, "updated": updated, "errors": errors}
+
+    async def auth_with_login(
+        self,
+        provider: WebAIProviderType | str,
+        *,
+        browser: str | None = None,
+        timeout: float = 300.0,
+    ) -> dict[str, Any]:
+        """Launch a temporary Chromium profile to log in to a single provider via CDP."""
+        raw_prov = (
+            provider.value
+            if isinstance(provider, WebAIProviderType)
+            else str(provider).strip().lower()
+        )
+        if not raw_prov or raw_prov == "all":
+            raise ValidationError("Interactive login requires a specific provider (not 'all')")
+        provider_name = _normalize_provider_name(raw_prov)
+        resolved_browser = browser.strip().lower() if browser and browser.strip() else None
+
+        imported = await asyncio.to_thread(
+            WebAIAccount.from_login,
+            provider_name,
+            browser=resolved_browser,
+            timeout=timeout,
+            id=provider_name,
+            name=provider_name,
+        )
+        payload = await asyncio.to_thread(imported.store().load)
+        fp = session_fingerprint(provider_name, payload)
+
+        added: list[AccountInfo] = []
+        updated: list[AccountInfo] = []
+
+        async with self._lock:
+            existing = await self.list()
+            accounts = {acc.key: acc for acc in existing}
+            matched_key: str | None = None
+            if fp:
+                for acc in existing:
+                    if acc.provider != provider_name:
+                        continue
+                    sfile = self._session_file(acc.key)
+                    if not sfile.exists():
+                        continue
+                    try:
+                        pl = await asyncio.to_thread(FileCredentialStore(sfile).load)
+                        if session_fingerprint(acc.provider, pl) == fp:
+                            matched_key = acc.key
+                            break
+                    except Exception:
+                        continue
+
+            if matched_key is not None:
+                refreshed = await self._replace_credentials(
+                    accounts[matched_key],
+                    payload,
+                    auth_method="login",
+                    auth_browser=resolved_browser,
+                    auth_profile=None,
+                )
+                updated.append(refreshed)
+            else:
+                base_label = (
+                    provider_name
+                    if f"{provider_name}:{provider_name}" not in accounts
+                    else f"{provider_name}-login"
+                )
+                candidate_label = base_label
+                suffix = 2
+                while f"{provider_name}:{_slugify_label(candidate_label)}" in accounts:
+                    candidate_label = f"{base_label}-{suffix}"
+                    suffix += 1
+                account_key = f"{provider_name}:{_slugify_label(candidate_label)}"
+                sfile = self._session_file(account_key)
+                await asyncio.to_thread(FileCredentialStore(sfile).save, payload)
+                info = await self._persist_new_account(
+                    account_key=account_key,
+                    provider_name=provider_name,
+                    label=candidate_label,
+                    default_model=None,
+                    default_effort=None,
+                    auth_method="login",
+                    auth_browser=resolved_browser,
+                    auth_profile=None,
+                )
+                added.append(info)
+
+        for account in updated:
+            await self._emit_credentials_updated(account)
+        return {"added": added, "updated": updated, "errors": []}
 
     async def add_from_cookies(
         self,
@@ -571,6 +689,9 @@ class AccountsService:
                 label=label,
                 default_model=default_model,
                 default_effort=default_effort,
+                auth_method="manual",
+                auth_browser=None,
+                auth_profile=None,
             )
 
     async def update_credentials(
@@ -607,12 +728,96 @@ class AccountsService:
                 payload=payload,
                 allow_duplicate=allow_duplicate,
             )
-            updated = await self._replace_credentials(current, payload)
+            updated = await self._replace_credentials(
+                current,
+                payload,
+                auth_method="manual" if cookies is not None else "cookies",
+                auth_browser=browser if cookies is None else None,
+                auth_profile=current.auth_profile if cookies is None else None,
+            )
         await self._emit_credentials_updated(updated)
         return updated
 
+    async def rename(self, account_key: str, new_label: str) -> AccountInfo:
+        """Update the display label for an account without changing its stable key."""
+        cleaned = new_label.strip()
+        if not cleaned:
+            raise ValidationError("Account label cannot be empty")
+        async with self._lock:
+            current = await self.get(account_key)
+            now = time.time()
+            updated = replace(current, label=cleaned, updated_at=now)
+            self._account_cache[account_key] = updated
+            await self._db.execute(
+                "UPDATE accounts SET label = ?, updated_at = ? WHERE key = ?",
+                (cleaned, now, account_key),
+            )
+        await self._events.emit(
+            EventNames.ACCOUNT_UPDATED,
+            account_key=account_key,
+            data={"label": cleaned},
+        )
+        return updated
+
+    async def verify(self, account_key: str, *, timeout: float = 300.0) -> dict[str, Any]:
+        """Verify live session freshness; if stale, re-import using the stored auth provenance."""
+        await self.get(account_key)
+        provider = await self.provider_for(account_key)
+        status = await provider.session_status()
+        checked = await self._apply_session_status(account_key, status)
+        if checked.authenticated:
+            return {"account": checked, "refreshed": False, "method": None}
+
+        method = checked.auth_method
+        if method == "manual":
+            return {"account": checked, "refreshed": False, "method": "manual"}
+
+        if method == "login":
+            imported = await asyncio.to_thread(
+                WebAIAccount.from_login,
+                checked.provider,
+                browser=checked.auth_browser,
+                timeout=timeout,
+                id=checked.key,
+                name=checked.label,
+            )
+            used_method = "login"
+        else:
+            fb_kwargs: dict[str, Any] = {
+                "browser": checked.auth_browser,
+                "id": checked.key,
+                "name": checked.label,
+            }
+            if checked.auth_profile is not None:
+                fb_kwargs["profile"] = checked.auth_profile
+            imported = await asyncio.to_thread(
+                WebAIAccount.from_browser,
+                checked.provider,
+                **fb_kwargs,
+            )
+            used_method = "cookies"
+
+        payload = await asyncio.to_thread(imported.store().load)
+        async with self._lock:
+            latest = await self.get(account_key)
+            refreshed = await self._replace_credentials(
+                latest,
+                payload,
+                auth_method=used_method,
+                auth_browser=latest.auth_browser,
+                auth_profile=latest.auth_profile if used_method == "cookies" else None,
+            )
+        await self._emit_credentials_updated(refreshed)
+        return {"account": refreshed, "refreshed": True, "method": used_method}
+
     async def _replace_credentials(
-        self, current: AccountInfo, payload: dict[str, Any]
+        self,
+        current: AccountInfo,
+        payload: dict[str, Any],
+        *,
+        auth_method: str | None = None,
+        auth_browser: str | None = None,
+        auth_profile: str | None = None,
     ) -> AccountInfo:
         async with self._account_locks.setdefault(current.key, asyncio.Lock()):
             session_file = self._session_file(current.key)
@@ -620,7 +825,10 @@ class AccountsService:
             existing_provider = self._providers.pop(current.key, None)
             if existing_provider is not None:
                 await existing_provider.close()
-            return await self._build_and_store_provider(
+            resolved_method = auth_method if auth_method is not None else current.auth_method
+            resolved_browser = auth_browser if auth_method is not None else current.auth_browser
+            resolved_profile = auth_profile if auth_method is not None else current.auth_profile
+            updated = await self._build_and_store_provider(
                 account_key=current.key,
                 provider_name=current.provider,
                 label=current.label,
@@ -628,8 +836,26 @@ class AccountsService:
                 active_chat_id=current.active_chat_id,
                 default_model=current.default_model,
                 default_effort=current.default_effort,
+                auth_method=resolved_method,
+                auth_browser=resolved_browser,
+                auth_profile=resolved_profile,
                 open_provider=current.enabled,
             )
+            await self._db.execute(
+                """
+                UPDATE accounts
+                SET auth_method = ?, auth_browser = ?, auth_profile = ?, updated_at = ?
+                WHERE key = ?
+                """,
+                (
+                    resolved_method,
+                    resolved_browser,
+                    resolved_profile,
+                    updated.updated_at,
+                    current.key,
+                ),
+            )
+            return updated
 
     async def _emit_credentials_updated(self, account: AccountInfo) -> None:
         await self._events.emit(
@@ -646,6 +872,9 @@ class AccountsService:
         label: str,
         default_model: str | None,
         default_effort: str | None,
+        auth_method: str | None = None,
+        auth_browser: str | None = None,
+        auth_profile: str | None = None,
     ) -> AccountInfo:
         existing_provider = self._providers.pop(account_key, None)
         if existing_provider is not None:
@@ -658,18 +887,27 @@ class AccountsService:
             enabled=True,
             default_model=default_model,
             default_effort=default_effort,
+            auth_method=auth_method,
+            auth_browser=auth_browser,
+            auth_profile=auth_profile,
             open_provider=True,
         )
         await self._db.execute(
             """
-            INSERT INTO accounts(key, provider, label, enabled, active_chat_id, default_model, default_effort, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO accounts(
+                key, provider, label, enabled, active_chat_id, default_model, default_effort,
+                auth_method, auth_browser, auth_profile, updated_at
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(key) DO UPDATE SET
                 provider=excluded.provider,
                 label=excluded.label,
                 enabled=excluded.enabled,
                 default_model=COALESCE(excluded.default_model, accounts.default_model),
                 default_effort=COALESCE(excluded.default_effort, accounts.default_effort),
+                auth_method=COALESCE(excluded.auth_method, accounts.auth_method),
+                auth_browser=COALESCE(excluded.auth_browser, accounts.auth_browser),
+                auth_profile=COALESCE(excluded.auth_profile, accounts.auth_profile),
                 updated_at=excluded.updated_at
             """,
             (
@@ -680,6 +918,9 @@ class AccountsService:
                 info.active_chat_id,
                 info.default_model,
                 info.default_effort,
+                info.auth_method,
+                info.auth_browser,
+                info.auth_profile,
                 info.updated_at,
             ),
         )
@@ -698,21 +939,7 @@ class AccountsService:
                 prov = self._providers.pop(account_key, None)
                 if prov is not None:
                     await prov.close()
-                updated = AccountInfo(
-                    key=current.key,
-                    provider=current.provider,
-                    label=current.label,
-                    enabled=False,
-                    authenticated=current.authenticated,
-                    requires_verification=current.requires_verification,
-                    session_state=current.session_state,
-                    reason=current.reason,
-                    capabilities=current.capabilities,
-                    active_chat_id=current.active_chat_id,
-                    default_model=current.default_model,
-                    default_effort=current.default_effort,
-                    updated_at=time.time(),
-                )
+                updated = replace(current, enabled=False, updated_at=time.time())
             else:
                 updated = await self._build_and_store_provider(
                     account_key=current.key,
@@ -722,6 +949,9 @@ class AccountsService:
                     active_chat_id=current.active_chat_id,
                     default_model=current.default_model,
                     default_effort=current.default_effort,
+                    auth_method=current.auth_method,
+                    auth_browser=current.auth_browser,
+                    auth_profile=current.auth_profile,
                     open_provider=True,
                 )
             self._account_cache[account_key] = updated
@@ -747,16 +977,8 @@ class AccountsService:
         """Persist per-account UI/session hints (active chat, default model/effort)."""
         current = await self.get(account_key)
         now = time.time()
-        updated = AccountInfo(
-            key=current.key,
-            provider=current.provider,
-            label=current.label,
-            enabled=current.enabled,
-            authenticated=current.authenticated,
-            requires_verification=current.requires_verification,
-            session_state=current.session_state,
-            reason=current.reason,
-            capabilities=current.capabilities,
+        updated = replace(
+            current,
             active_chat_id=active_chat_id if active_chat_id is not None else current.active_chat_id,
             default_model=default_model if default_model is not None else current.default_model,
             default_effort=default_effort if default_effort is not None else current.default_effort,
@@ -806,19 +1028,12 @@ class AccountsService:
         state_val = status.state.value if hasattr(status.state, "value") else str(status.state)
         authenticated = state_val == SessionState.AUTHENTICATED.value
         requires_verification = state_val == SessionState.LOGIN_REQUIRED.value
-        updated = AccountInfo(
-            key=current.key,
-            provider=current.provider,
-            label=current.label,
-            enabled=current.enabled,
+        updated = replace(
+            current,
             authenticated=authenticated,
             requires_verification=requires_verification,
             session_state=state_val,
             reason=getattr(status, "reason", None),
-            capabilities=current.capabilities,
-            active_chat_id=current.active_chat_id,
-            default_model=current.default_model,
-            default_effort=current.default_effort,
             updated_at=time.time(),
         )
         self._account_cache[account_key] = updated
@@ -868,6 +1083,9 @@ class AccountsService:
                 active_chat_id=info.active_chat_id,
                 default_model=info.default_model,
                 default_effort=info.default_effort,
+                auth_method=info.auth_method,
+                auth_browser=info.auth_browser,
+                auth_profile=info.auth_profile,
                 open_provider=True,
             )
             return self._providers[account_key]

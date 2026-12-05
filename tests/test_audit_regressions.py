@@ -482,6 +482,117 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
                         )
                     self.assertEqual(dup_ctx.exception.existing_account_key, "chatgpt:chatgpt")
 
+    async def test_auth_with_login_rename_verify_and_provenance(self) -> None:
+        from types import SimpleNamespace
+
+        from webaiprovider.accounts import SessionState, SessionStatus
+
+        registry = FakeProviderRegistry()
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=registry) as backend:
+                with self.assertRaises(ValidationError):
+                    await backend.accounts.auth_with_login("all")
+
+                # Add via temporary-profile CDP login
+                login_payload = {"sessionKey": "sk-login-1"}
+                with patch(
+                    "siopechat_backend.services.accounts.WebAIAccount.from_login",
+                    return_value=SimpleNamespace(
+                        store=lambda: SimpleNamespace(load=lambda: login_payload)
+                    ),
+                ):
+                    res1 = await backend.accounts.auth_with_login("claude", browser="edge")
+                self.assertEqual(len(res1["added"]), 1)
+                acc = res1["added"][0]
+                self.assertEqual(acc.key, "claude:claude")
+                self.assertEqual(acc.auth_method, "login")
+                self.assertEqual(acc.auth_browser, "edge")
+                self.assertIsNone(acc.auth_profile)
+
+                # Repeat login with identical session updates without adding duplicate
+                with patch(
+                    "siopechat_backend.services.accounts.WebAIAccount.from_login",
+                    return_value=SimpleNamespace(
+                        store=lambda: SimpleNamespace(load=lambda: {"sessionKey": "sk-login-1"})
+                    ),
+                ):
+                    res2 = await backend.accounts.auth_with_login("claude", browser="edge")
+                self.assertEqual(res2["added"], [])
+                self.assertEqual(len(res2["updated"]), 1)
+
+                # Rename keeps key stable and updates label
+                chat = await backend.chats.create(acc.key, title="Keep Me")
+                renamed = await backend.accounts.rename(acc.key, "My Claude")
+                self.assertEqual(renamed.key, acc.key)
+                self.assertEqual(renamed.label, "My Claude")
+                fetched = await backend.accounts.get(acc.key)
+                self.assertEqual(fetched.label, "My Claude")
+                self.assertEqual((await backend.chats.get_summary(chat.id)).account_key, acc.key)
+
+                # verify(): fresh returns refreshed=False without invoking browser
+                fresh = await backend.accounts.verify(acc.key)
+                self.assertFalse(fresh["refreshed"])
+                self.assertIsNone(fresh["method"])
+
+                # verify(): stale login account invokes from_login with stored browser
+                prov = await backend.accounts.provider_for(acc.key)
+                prov.session_status = lambda: __import__("asyncio").sleep(  # type: ignore[method-assign]
+                    0, result=SessionStatus(SessionState.LOGIN_REQUIRED, reason="expired")
+                )
+                with patch(
+                    "siopechat_backend.services.accounts.WebAIAccount.from_login",
+                    return_value=SimpleNamespace(
+                        store=lambda: SimpleNamespace(load=lambda: {"sessionKey": "sk-login-2"})
+                    ),
+                ) as mock_from_login:
+                    refreshed = await backend.accounts.verify(acc.key)
+                self.assertTrue(refreshed["refreshed"])
+                self.assertEqual(refreshed["method"], "login")
+                mock_from_login.assert_called_once()
+                self.assertEqual(mock_from_login.call_args.kwargs["browser"], "edge")
+
+                # manual JSON account stays manual when stale
+                manual_acc = await backend.accounts.add_from_cookies(
+                    "grok", {"sso": "sso-manual"}, label="manual"
+                )
+                self.assertEqual(manual_acc.auth_method, "manual")
+                mprov = await backend.accounts.provider_for(manual_acc.key)
+                mprov.session_status = lambda: __import__("asyncio").sleep(  # type: ignore[method-assign]
+                    0, result=SessionStatus(SessionState.LOGIN_REQUIRED, reason="expired")
+                )
+                manual_res = await backend.accounts.verify(manual_acc.key)
+                self.assertFalse(manual_res["refreshed"])
+                self.assertEqual(manual_res["method"], "manual")
+
+                # cookies-imported account uses stored browser/profile when stale
+                with patch(
+                    "siopechat_backend.services.accounts.WebAIAccount.from_browser",
+                    return_value=SimpleNamespace(
+                        store=lambda: SimpleNamespace(load=lambda: {"__Secure-1PSID": "gem-1"})
+                    ),
+                ):
+                    cookie_acc = await backend.accounts.add_from_browser(
+                        "gemini", label="work", browser="brave", profile="Profile 1"
+                    )
+                self.assertEqual(cookie_acc.auth_method, "cookies")
+                self.assertEqual(cookie_acc.auth_browser, "brave")
+                self.assertEqual(cookie_acc.auth_profile, "Profile 1")
+                gprov = await backend.accounts.provider_for(cookie_acc.key)
+                gprov.session_status = lambda: __import__("asyncio").sleep(  # type: ignore[method-assign]
+                    0, result=SessionStatus(SessionState.LOGIN_REQUIRED, reason="expired")
+                )
+                with patch(
+                    "siopechat_backend.services.accounts.WebAIAccount.from_browser",
+                    return_value=SimpleNamespace(
+                        store=lambda: SimpleNamespace(load=lambda: {"__Secure-1PSID": "gem-2"})
+                    ),
+                ) as mock_from_browser:
+                    cookie_res = await backend.accounts.verify(cookie_acc.key)
+                self.assertTrue(cookie_res["refreshed"])
+                self.assertEqual(cookie_res["method"], "cookies")
+                self.assertEqual(mock_from_browser.call_args.kwargs["browser"], "brave")
+                self.assertEqual(mock_from_browser.call_args.kwargs["profile"], "Profile 1")
+
 
 if __name__ == "__main__":
     unittest.main()

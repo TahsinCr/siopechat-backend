@@ -9,6 +9,12 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- Add `AccountsService.auth_with_login()` for single-provider interactive temporary-profile Chromium login (via `WebAIAccount.from_login()`), with session-fingerprint deduplication.
+- Add `AccountsService.rename()` to update account display labels while keeping stable account keys and local history intact.
+- Add `AccountsService.verify()` and SQLite schema v5 auth provenance columns (`auth_method`, `auth_browser`, `auth_profile` on `accounts` / `AccountInfo`) so stale accounts automatically retry refresh using the exact method, browser, and profile they were authenticated with.
+
 ### Changed
 
 - Scan only the OS default browser (via `webaiprovider.accounts.default_browser()`) in `AccountsService.auth_from_browser()` when `browser` is omitted, falling back to all profiles if no default browser is detected.

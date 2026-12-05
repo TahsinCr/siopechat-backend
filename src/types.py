@@ -119,6 +119,9 @@ class AccountInfo:
     active_chat_id: str | None = None
     default_model: str | None = None
     default_effort: str | None = None
+    auth_method: str | None = None
+    auth_browser: str | None = None
+    auth_profile: str | None = None
     updated_at: float = 0.0
 
 
