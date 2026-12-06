@@ -9,6 +9,8 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-06
+
 ### Added
 
 - Add `ChatsService.get_messages()` for SQLite-level windowed message retrieval (`tail`, `head`, `from_ordinal`, `to_ordinal`, `roles`, and matching `total` count) without loading full chat histories into RAM.
