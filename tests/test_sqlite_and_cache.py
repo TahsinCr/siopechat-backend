@@ -77,6 +77,54 @@ class StorageAndCacheTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(paths.sessions_dir, Path(f"{tmp}/ses").resolve())
                 self.assertTrue(paths.downloads_dir.is_dir())
 
+    async def test_default_app_paths_use_dot_siopechat_and_legacy_migration(self) -> None:
+        from unittest.mock import patch
+
+        from siopechat_backend.legacy_migration import migrate_legacy_xdg_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            legacy_cfg = Path(tmp) / "xdg_cfg" / "siopechat"
+            legacy_data = Path(tmp) / "xdg_data" / "siopechat"
+            legacy_cfg.mkdir(parents=True)
+            legacy_data.mkdir(parents=True)
+            (legacy_cfg / "config.json").write_text('{"max_open_chats": 3}', encoding="utf-8")
+            (legacy_data / "siopechat.sqlite3").write_bytes(b"sqlite-dummy")
+            (legacy_data / "sessions").mkdir()
+            (legacy_data / "sessions" / "acc1.json").write_text("{}", encoding="utf-8")
+
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch("pathlib.Path.home", return_value=fake_home),
+                patch("siopechat_backend.paths.user_cache_dir", return_value=f"{tmp}/xdg_cache"),
+                patch(
+                    "siopechat_backend.paths.user_downloads_dir", return_value=f"{tmp}/Downloads"
+                ),
+                patch(
+                    "siopechat_backend.legacy_migration.user_config_dir",
+                    return_value=str(legacy_cfg),
+                ),
+                patch(
+                    "siopechat_backend.legacy_migration.user_data_dir",
+                    return_value=str(legacy_data),
+                ),
+            ):
+                paths = AppPaths.resolve()
+                self.assertEqual(paths.config_dir, (fake_home / ".siopechat" / "config").resolve())
+                self.assertEqual(paths.data_dir, (fake_home / ".siopechat" / "data").resolve())
+                self.assertEqual(paths.cache_dir, Path(f"{tmp}/xdg_cache").resolve())
+                self.assertEqual(paths.downloads_dir, Path(f"{tmp}/Downloads/SiopeChat").resolve())
+
+                migrate_legacy_xdg_paths(paths)
+                self.assertTrue((paths.config_dir / "config.json").is_file())
+                self.assertTrue((paths.data_dir / "siopechat.sqlite3").is_file())
+                self.assertTrue((paths.data_dir / "sessions" / "acc1.json").is_file())
+                self.assertFalse(legacy_cfg.exists())
+                self.assertFalse(legacy_data.exists())
+
+                # No-op when legacy directories no longer exist.
+                migrate_legacy_xdg_paths(paths)
+
     async def test_safe_join_and_atomic_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "downloads"

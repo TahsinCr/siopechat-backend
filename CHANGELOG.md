@@ -14,10 +14,12 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Add `ChatsService.get_messages()` for SQLite-level windowed message retrieval (`tail`, `head`, `from_ordinal`, `to_ordinal`, `roles`, and matching `total` count) without loading full chat histories into RAM.
 - Add `AccountsService.resolve()` to resolve accounts by key, case-insensitive label, or first enabled account for an optional provider.
 - Add `scope="projects"` to `SearchService.query()` (`SearchScope` / `SearchResultKind`) matching project names and instructions in SQLite.
+- Add isolated one-time XDG migration helper `migrate_legacy_xdg_paths()` (`src/legacy_migration.py`) hooked into `SiopeBackend.open()` startup.
 
 ### Changed
 
 - Support `limit: int | None` in `ChatsService.list()` and `SearchService.query()` while preserving existing defaults (`50` and `30`).
+- Change default `AppPaths.resolve()` `config_dir` and `data_dir` to `~/.siopechat/config` and `~/.siopechat/data` while keeping OS `cache_dir` and `downloads_dir` (`test_sqlite_and_cache.py`).
 
 ## [1.3.0] - 2026-12-05
 

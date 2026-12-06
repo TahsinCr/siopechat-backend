@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from platformdirs import user_cache_dir, user_config_dir, user_data_dir, user_downloads_dir
+from platformdirs import user_cache_dir, user_downloads_dir
 
 APP_NAME = "siopechat"
 APP_AUTHOR = "TahsinCr"
@@ -60,19 +60,12 @@ class AppPaths:
             data_dir = base_root / "data"
             cache_dir = base_root / "cache"
         else:
+            default_home = Path.home() / ".siopechat"
             config_env = os.environ.get("SIOPECHAT_CONFIG_DIR")
             data_env = os.environ.get("SIOPECHAT_DATA_DIR")
             cache_env = os.environ.get("SIOPECHAT_CACHE_DIR")
-            config_dir = (
-                Path(config_env).expanduser()
-                if config_env
-                else Path(user_config_dir(APP_NAME, APP_AUTHOR))
-            )
-            data_dir = (
-                Path(data_env).expanduser()
-                if data_env
-                else Path(user_data_dir(APP_NAME, APP_AUTHOR))
-            )
+            config_dir = Path(config_env).expanduser() if config_env else default_home / "config"
+            data_dir = Path(data_env).expanduser() if data_env else default_home / "data"
             cache_dir = (
                 Path(cache_env).expanduser()
                 if cache_env

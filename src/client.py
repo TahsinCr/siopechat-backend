@@ -12,6 +12,7 @@ from flowcoord import AsyncTaskScope
 from webaiprovider import AsyncProject
 
 from .events import BackendEventDispatcher
+from .legacy_migration import migrate_legacy_xdg_paths
 from .paths import AppPaths
 from .services.accounts import AccountsService, ProviderFactory
 from .services.chats import ChatsService
@@ -105,7 +106,9 @@ class SiopeBackend:
         """Open SQLite storage, load settings, initialize services, and manage lifecycle."""
 
         async def _create() -> SiopeBackend:
-            paths = AppPaths.resolve(root, downloads_dir=downloads_dir).ensure()
+            paths = AppPaths.resolve(root, downloads_dir=downloads_dir)
+            migrate_legacy_xdg_paths(paths)
+            paths.ensure()
             events = BackendEventDispatcher()
             task_scope = AsyncTaskScope(max_pending=128)
             db = AsyncSQLite(paths.db_path)
