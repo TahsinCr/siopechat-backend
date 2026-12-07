@@ -7,6 +7,13 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
+## [1.3.3] - 2026-12-07
+
+### Fixed
+
+- Measure affected rows via `conn.total_changes` instead of `Cursor.rowcount` in `write_message_rows()`, `AsyncSQLite.execute()`, and `AsyncSQLite.execute_many()` so Python 3.10 `sqlite3` (where `ON CONFLICT` / `executemany()` `rowcount` returns `-1`) reports exact write counts for message ownership and atomic tag creation.
+- Reuse cached live `AsyncChat` handles in `ChatsService.ensure_handle()` when only `updated_at`/`synced_at`/`title` changed, avoiding redundant `provider.chats.get()` calls and preserving in-memory response caches.
+
 ## [1.3.2] - 2026-12-07
 
 ### Added
