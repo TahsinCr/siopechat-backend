@@ -129,6 +129,9 @@ class ChatsService:
             self._on_lru_evict(chat_id, removed_temp)
             return True
         removed = self._open_chats.evict(chat_id)
+        prep_task = self._prepare_tasks.pop(chat_id, None)
+        if prep_task is not None and not prep_task.done():
+            prep_task.cancel()
         return removed is not None
 
     def _row_to_summary(self, row: sqlite3.Row) -> ChatSummary:
@@ -565,8 +568,10 @@ class ChatsService:
         self._prepare_tasks[chat_id] = task
         task.add_done_callback(lambda _t, cid=chat_id: self._prepare_tasks.pop(cid, None))
 
-    async def prepare(self, chat_id: str) -> None:
+    async def prepare(self, chat_id: str, *, only_if_open: bool = False) -> None:
         """Warm up provider session state via AsyncChat.prepare() when supported."""
+        if only_if_open and self._peek_state(chat_id) is None:
+            return
         try:
             _summary, handle = await self.ensure_handle(chat_id)
             prep = getattr(handle, "prepare", None)

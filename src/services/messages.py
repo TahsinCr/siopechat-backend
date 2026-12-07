@@ -126,7 +126,7 @@ class MessagesService:
                     await prev
                 except Exception:
                     pass
-            await self._chats.prepare(chat_id)
+            await self._chats.prepare(chat_id, only_if_open=True)
 
         task = loop.create_task(_tail(), name=f"msg-tail-{chat_id}")
         self._tail_tasks[chat_id] = task
