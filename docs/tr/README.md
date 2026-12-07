@@ -16,3 +16,9 @@
 3. **Tek-Thread `AsyncSQLite`:** Tüm SQLite işlemleri tek adanmış worker thread üzerinde, `WAL`, `synchronous=NORMAL`, `cache_size=-8000` ve `orjson` ile olay döngüsünü bloklamadan yürütülür.
 4. **Tekrardan Kaçınma:** Oturum/katalog `AsyncSingleFlight` birleştirmesi, rate-limit yönetimi ve SSRF korumalı `AsyncChat.download()` doğrudan `webaiprovider` üzerinden kullanılır.
 5. **Disk Offload ve Güvenli Önizleme:** Inline büyük artifact içerikleri `data/artifacts/` altına atomik yazılır; `downloads.read_preview()` kod, JSON, Markdown ve metin dosyalarını 512 KiB sınırıyla önizler.
+
+## Ortak veri dizini kullanımı
+
+Aynı makinedeki backend süreçleri, yerel dosya sistemindeki aynı veri dizinini açabilir. Tüm süreçlerde aynı backend sürümünü çalıştırın. Dizin kullanımdayken veritabanının ve ayar dosyasının yanındaki kilit dosyalarını yerinde bırakın. Bir süreç kapanırsa SQLite tamamlanmamış işlemleri geri alır ve işletim sistemi sürecin kilitlerini serbest bırakır.
+
+Arşiv ortaktır. Olaylar, geçici sohbetler ve açık sağlayıcı oturumları her backend örneğine özeldir. Başka bir sürecin değiştirdiği ayarları okumak için `await backend.settings.load()` çağrısını kullanın. Bir süreçte oturum bilgilerini değiştirdikten sonra diğer backend örneklerini yeniden açarak sağlayıcı oturumlarını yenileyin.

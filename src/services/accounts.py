@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import sqlite3
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -209,36 +210,39 @@ class AccountsService:
             ORDER BY provider, label, key
             """
         )
-        results: list[AccountInfo] = []
-        for row in rows:
-            key = str(row["key"])
-            cached = self._account_cache.get(key)
-            if cached is not None:
-                results.append(cached)
-                continue
-            info = self._row_to_info(row)
-            self._account_cache[key] = info
-            results.append(info)
-        return tuple(results)
+        return tuple(self._refresh_account(row) for row in rows)
+
+    def _refresh_account(self, row: Any) -> AccountInfo:
+        key = str(row["key"])
+        cached = self._account_cache.get(key)
+        columns = (
+            "provider",
+            "label",
+            "enabled",
+            "active_chat_id",
+            "default_model",
+            "default_effort",
+            "auth_method",
+            "auth_browser",
+            "auth_profile",
+        )
+        if (
+            cached is not None
+            and cached.updated_at >= float(row["updated_at"])
+            and all(getattr(cached, name) == row[name] for name in columns)
+        ):
+            return cached
+        info = self._row_to_info(row)
+        self._account_cache[key] = info
+        return info
 
     async def get(self, account_key: str) -> AccountInfo:
-        """Fetch a single AccountInfo or raise NotFoundError."""
-        if account_key in self._account_cache:
-            return self._account_cache[account_key]
-        row = await self._db.fetch_one(
-            """
-            SELECT key, provider, label, enabled, active_chat_id, default_model, default_effort,
-                   auth_method, auth_browser, auth_profile, updated_at
-            FROM accounts
-            WHERE key = ?
-            """,
-            (account_key,),
-        )
+        """Read persisted account metadata and reuse matching local session status."""
+        row = await self._db.fetch_one("SELECT * FROM accounts WHERE key = ?", (account_key,))
         if row is None:
+            self._account_cache.pop(account_key, None)
             raise NotFoundError(f"Unknown account: {account_key}", code="account_not_found")
-        info = self._row_to_info(row)
-        self._account_cache[account_key] = info
-        return info
+        return self._refresh_account(row)
 
     async def resolve(
         self,
@@ -437,7 +441,7 @@ class AccountsService:
         account_key = f"{provider_name}:{slug}"
         session_file = self._session_file(account_key)
 
-        async with self._lock:
+        async with self._lock, self._db.resource_lock("accounts"):
             fb_kwargs: dict[str, Any] = {
                 "browser": browser,
                 "id": account_key,
@@ -513,7 +517,7 @@ class AccountsService:
         updated: list[AccountInfo] = []
         errors: list[str] = []
 
-        async with self._lock:
+        async with self._lock, self._db.resource_lock("accounts"):
             existing = await self.list()
             accounts = {acc.key: acc for acc in existing}
             fp_to_key: dict[tuple[str, str], str] = {}
@@ -631,7 +635,7 @@ class AccountsService:
         added: list[AccountInfo] = []
         updated: list[AccountInfo] = []
 
-        async with self._lock:
+        async with self._lock, self._db.resource_lock("accounts"):
             existing = await self.list()
             accounts = {acc.key: acc for acc in existing}
             matched_key: str | None = None
@@ -705,7 +709,7 @@ class AccountsService:
         account_key = f"{provider_name}:{slug}"
         session_file = self._session_file(account_key)
 
-        async with self._lock:
+        async with self._lock, self._db.resource_lock("accounts"):
             imported = await asyncio.to_thread(
                 WebAIAccount.from_cookies,
                 provider_name,
@@ -743,7 +747,7 @@ class AccountsService:
         allow_duplicate: bool = False,
     ) -> AccountInfo:
         """Refresh cookies for an existing account from explicit cookies or local browser."""
-        async with self._lock:
+        async with self._lock, self._db.resource_lock("accounts"):
             current = await self.get(account_key)
             if cookies is not None:
                 imported = await asyncio.to_thread(
@@ -783,7 +787,7 @@ class AccountsService:
         cleaned = new_label.strip()
         if not cleaned:
             raise ValidationError("Account label cannot be empty")
-        async with self._lock:
+        async with self._lock, self._db.resource_lock("accounts"):
             current = await self.get(account_key)
             now = time.time()
             updated = replace(current, label=cleaned, updated_at=now)
@@ -849,7 +853,7 @@ class AccountsService:
             used_method = "cookies"
 
         payload = await asyncio.to_thread(imported.store().load)
-        async with self._lock:
+        async with self._lock, self._db.resource_lock("accounts"):
             latest = await self.get(account_key)
             refreshed = await self._replace_credentials(
                 latest,
@@ -984,8 +988,8 @@ class AccountsService:
 
     async def set_enabled(self, account_key: str, enabled: bool) -> AccountInfo:
         """Enable or disable an account, opening or closing its AsyncWebAIProvider."""
-        current = await self.get(account_key)
-        async with self._lock:
+        async with self._lock, self._db.resource_lock("accounts"):
+            current = await self.get(account_key)
             if not enabled:
                 prov = self._providers.pop(account_key, None)
                 if prov is not None:
@@ -1026,30 +1030,35 @@ class AccountsService:
         active_chat_id: str | None = None,
     ) -> AccountInfo:
         """Persist per-account UI/session hints (active chat, default model/effort)."""
-        current = await self.get(account_key)
-        now = time.time()
+
+        def update(conn: sqlite3.Connection) -> tuple[sqlite3.Row, float]:
+            row = conn.execute("SELECT * FROM accounts WHERE key = ?", (account_key,)).fetchone()
+            if row is None:
+                raise NotFoundError(f"Unknown account: {account_key}", code="account_not_found")
+            now = time.time()
+            conn.execute(
+                """
+                UPDATE accounts
+                SET active_chat_id = COALESCE(?, active_chat_id),
+                    default_model = COALESCE(?, default_model),
+                    default_effort = COALESCE(?, default_effort),
+                    updated_at = ?
+                WHERE key = ?
+                """,
+                (active_chat_id, default_model, default_effort, now, account_key),
+            )
+            return row, now
+
+        row, now = await self._db.transaction(update)
+        current = self._refresh_account(row)
         updated = replace(
             current,
-            active_chat_id=active_chat_id if active_chat_id is not None else current.active_chat_id,
-            default_model=default_model if default_model is not None else current.default_model,
-            default_effort=default_effort if default_effort is not None else current.default_effort,
+            active_chat_id=current.active_chat_id if active_chat_id is None else active_chat_id,
+            default_model=current.default_model if default_model is None else default_model,
+            default_effort=current.default_effort if default_effort is None else default_effort,
             updated_at=now,
         )
         self._account_cache[account_key] = updated
-        await self._db.execute(
-            """
-            UPDATE accounts
-            SET active_chat_id = ?, default_model = ?, default_effort = ?, updated_at = ?
-            WHERE key = ?
-            """,
-            (
-                updated.active_chat_id,
-                updated.default_model,
-                updated.default_effort,
-                now,
-                account_key,
-            ),
-        )
         await self._events.emit(EventNames.ACCOUNT_UPDATED, account_key=account_key)
         return updated
 
@@ -1067,12 +1076,13 @@ class AccountsService:
 
     async def forget_session(self, account_key: str) -> AccountInfo:
         """Clear saved session snapshot both via provider and on disk."""
-        provider = await self.provider_for(account_key)
-        status = await provider.forget_session()
-        session_file = self._session_file(account_key)
-        if session_file.exists():
-            await asyncio.to_thread(session_file.unlink, True)
-        return await self._apply_session_status(account_key, status)
+        async with self._lock, self._db.resource_lock("accounts"):
+            provider = await self.provider_for(account_key)
+            status = await provider.forget_session()
+            session_file = self._session_file(account_key)
+            if session_file.exists():
+                await asyncio.to_thread(session_file.unlink, True)
+            return await self._apply_session_status(account_key, status)
 
     async def _apply_session_status(self, account_key: str, status: Any) -> AccountInfo:
         current = await self.get(account_key)
@@ -1104,8 +1114,8 @@ class AccountsService:
 
     async def remove(self, account_key: str) -> None:
         """Delete an account, close its provider, remove session file and cascaded DB records."""
-        await self.get(account_key)
-        async with self._lock:
+        async with self._lock, self._db.resource_lock("accounts"):
+            await self.get(account_key)
             prov = self._providers.pop(account_key, None)
             if prov is not None:
                 await prov.close()

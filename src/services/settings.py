@@ -12,6 +12,7 @@ import orjson
 from ..events import BackendEventDispatcher, EventNames
 from ..paths import AppPaths
 from ..storage.files import atomic_write_bytes
+from ..storage.locks import file_lock
 from ..types import AppSettings, ValidationError
 
 
@@ -27,32 +28,34 @@ class SettingsService:
     async def load(self) -> AppSettings:
         """Load persisted settings from disk or return defaults if absent."""
         async with self._lock:
-            path = self._paths.settings_path
-            try:
-                raw = await asyncio.to_thread(path.read_bytes)
-            except FileNotFoundError:
-                raw = b""
-            if not raw.strip():
-                self._current = AppSettings()
-                return self._current
-            try:
-                data = orjson.loads(raw)
-            except orjson.JSONDecodeError as exc:
-                raise ValidationError("Invalid settings payload: malformed JSON") from exc
-            if not isinstance(data, dict):
-                raise ValidationError("Invalid settings payload: expected JSON object")
-            self._current = AppSettings(
-                language=str(data.get("language", "en")),
-                default_account_key=data.get("default_account_key"),
-                auto_sync_chats=bool(data.get("auto_sync_chats", True)),
-                max_open_chats=max(1, int(data.get("max_open_chats", 4))),
-                history_window_size=max(1, int(data.get("history_window_size", 40))),
-                model_cache_ttl_seconds=max(0.0, float(data.get("model_cache_ttl_seconds", 300.0))),
-                check_updates_on_start=bool(data.get("check_updates_on_start", True)),
-                tool_timeout_seconds=max(1.0, float(data.get("tool_timeout_seconds", 180.0))),
-                extra=dict(data.get("extra") or {}),
-            )
+            self._current = await asyncio.to_thread(self._read_settings)
             return self._current
+
+    def _read_settings(self) -> AppSettings:
+        path = self._paths.settings_path
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            raw = b""
+        if not raw.strip():
+            return AppSettings()
+        try:
+            data = orjson.loads(raw)
+        except orjson.JSONDecodeError as exc:
+            raise ValidationError("Invalid settings payload: malformed JSON") from exc
+        if not isinstance(data, dict):
+            raise ValidationError("Invalid settings payload: expected JSON object")
+        return AppSettings(
+            language=str(data.get("language", "en")),
+            default_account_key=data.get("default_account_key"),
+            auto_sync_chats=bool(data.get("auto_sync_chats", True)),
+            max_open_chats=max(1, int(data.get("max_open_chats", 4))),
+            history_window_size=max(1, int(data.get("history_window_size", 40))),
+            model_cache_ttl_seconds=max(0.0, float(data.get("model_cache_ttl_seconds", 300.0))),
+            check_updates_on_start=bool(data.get("check_updates_on_start", True)),
+            tool_timeout_seconds=max(1.0, float(data.get("tool_timeout_seconds", 180.0))),
+            extra=dict(data.get("extra") or {}),
+        )
 
     def get(self) -> AppSettings:
         """Return the active in-memory AppSettings snapshot."""
@@ -125,17 +128,27 @@ class SettingsService:
             if "extra" in changes and not isinstance(changes["extra"], dict):
                 raise ValidationError("extra must be a dictionary")
 
-            updated = replace(self._current, **changes)
-            payload = orjson.dumps(
-                asdict(updated), option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS
-            )
-            await asyncio.to_thread(
-                atomic_write_bytes, self._paths.settings_path, payload, mode=0o600
-            )
+            write = asyncio.create_task(self._commit_settings(changes))
+            try:
+                updated = await asyncio.shield(write)
+            except asyncio.CancelledError:
+                await asyncio.gather(asyncio.shield(write), return_exceptions=True)
+                raise
             self._current = updated
 
         await self._events.emit(
             EventNames.SETTINGS_CHANGED,
             data={"changed_keys": sorted(changes.keys())},
         )
+        return updated
+
+    async def _commit_settings(self, changes: dict[str, Any]) -> AppSettings:
+        path = self._paths.settings_path
+        async with file_lock(path.with_suffix(path.suffix + ".lock")):
+            return await asyncio.to_thread(self._write_settings, changes)
+
+    def _write_settings(self, changes: dict[str, Any]) -> AppSettings:
+        updated = replace(self._read_settings(), **changes)
+        payload = orjson.dumps(asdict(updated), option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS)
+        atomic_write_bytes(self._paths.settings_path, payload, mode=0o600)
         return updated

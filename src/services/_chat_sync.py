@@ -16,20 +16,37 @@ from webaiprovider.errors import RemoteNotFound
 from ..events import BackendEventDispatcher, EventNames
 from ..paths import AppPaths
 from ..storage.sqlite import AsyncSQLite
-from ..types import ChatSummary, MessageRecord, NotFoundError
+from ..types import ChatSummary, MessageRecord, NotFoundError, ValidationError
 from ._normalize import message_record_to_row, response_pair_to_records, row_to_message_record
 from .accounts import AccountsService
 from .projects import _list_remote_projects
 
 _WEBAI_PROVIDERS = frozenset(p.value for p in WebAIProviderType)
+CHAT_CATALOG_SNAPSHOT = (
+    "SELECT id, remote_id, title, project_id FROM chats WHERE account_key = ? ORDER BY id"
+)
 
 _SAVE_MESSAGES_SQL = """
-    INSERT OR REPLACE INTO messages(
+    INSERT INTO messages(
         id, chat_id, ordinal, role, text, parts_json, sources_json,
         artifacts_json, research_json, model, effort, actions_json,
         created_at, metrics_json, user_attachments_json
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+        ordinal=excluded.ordinal, role=excluded.role, text=excluded.text,
+        parts_json=excluded.parts_json, sources_json=excluded.sources_json,
+        artifacts_json=excluded.artifacts_json, research_json=excluded.research_json,
+        model=excluded.model, effort=excluded.effort, actions_json=excluded.actions_json,
+        created_at=excluded.created_at, metrics_json=excluded.metrics_json,
+        user_attachments_json=excluded.user_attachments_json
+    WHERE messages.chat_id = excluded.chat_id
 """
+
+
+def write_message_rows(conn: sqlite3.Connection, messages: list[MessageRecord]) -> None:
+    written = conn.executemany(_SAVE_MESSAGES_SQL, map(message_record_to_row, messages)).rowcount
+    if written != len(messages):
+        raise ValidationError("Message ID belongs to another chat", code="message_id_conflict")
 
 
 def make_chat_id(account_key: str, remote_id: str | None) -> str:
@@ -104,6 +121,7 @@ async def persist_synced_chats_diff(
     project_id: str | None = None,
     prune: bool = False,
     prune_archived: bool = False,
+    snapshot: list[sqlite3.Row] | None = None,
     on_evict: Callable[[str], Any] | None = None,
     protected_ids_fn: Callable[[], Iterable[str]] | None = None,
     confirm_prune_fn: Callable[[list[tuple[str, str | None]]], Awaitable[set[str]]] | None = None,
@@ -150,6 +168,10 @@ async def persist_synced_chats_diff(
                 "SELECT * FROM chats WHERE account_key = ?",
                 (account_key,),
             ).fetchall()
+        if snapshot is not None:
+            current = conn.execute(CHAT_CATALOG_SNAPSHOT, (account_key,)).fetchall()
+            if current != snapshot:
+                return tuple(map(row_to_summary, existing_rows)), False, (), []
         existing_map: dict[str, tuple[str, str | None]] = {
             str(r["id"]): (str(r["title"]), r["project_id"]) for r in existing_rows
         }
@@ -256,25 +278,23 @@ async def persist_synced_chats_diff(
         if protected_ids_fn is not None:
             confirmed_set -= set(protected_ids_fn())
         confirmed_rows = [row for row in pending_candidates if row["id"] in confirmed_set]
-        if confirmed_rows:
-
-            def _delete_confirmed(conn: sqlite3.Connection) -> tuple[str, ...]:
-                actually_deleted: list[str] = []
-                for row in confirmed_rows:
-                    cur = conn.execute(
-                        """
-                        DELETE FROM chats WHERE id = ? AND remote_id IS ? AND project_id IS ?
-                        AND updated_at = ? AND synced_at = ?
-                        """,
-                        tuple(row),
-                    )
-                    if cur.rowcount:
-                        actually_deleted.append(str(row["id"]))
-                return tuple(actually_deleted)
-
-            pruned_ids = await db.transaction(_delete_confirmed)
-            if pruned_ids:
-                changed = True
+        removed: list[str] = []
+        for row in confirmed_rows:
+            cid = str(row["id"])
+            async with db.resource_lock("chat", cid):
+                if protected_ids_fn is not None and cid in protected_ids_fn():
+                    continue
+                deleted = await db.execute(
+                    """
+                    DELETE FROM chats WHERE id = ? AND remote_id IS ? AND project_id IS ?
+                    AND updated_at = ? AND synced_at = ?
+                    """,
+                    tuple(row),
+                )
+                if deleted:
+                    removed.append(cid)
+        pruned_ids = tuple(removed)
+        changed |= bool(pruned_ids)
     if not changed:
         return summaries, False
     for cid in pruned_ids:
@@ -310,6 +330,7 @@ async def sync_account_diff(
     """Diff-sync top-level and project chats for `account_key`."""
     info = await accounts.get(account_key)
     prune_archived = str(info.provider) in _WEBAI_PROVIDERS
+    snapshot = await db.fetch_all(CHAT_CATALOG_SNAPSHOT, (account_key,))
     remote_items = await fetch_remote_chats(accounts, account_key, limit=limit)
     confirm_fn = partial(_confirm_missing_remote_chats, accounts, account_key)
     summaries, any_changed = await persist_synced_chats_diff(
@@ -320,6 +341,7 @@ async def sync_account_diff(
         remote_items,
         prune=(limit is None),
         prune_archived=prune_archived,
+        snapshot=snapshot,
         on_evict=on_evict,
         protected_ids_fn=protected_ids_fn,
         confirm_prune_fn=confirm_fn,
@@ -340,6 +362,7 @@ async def sync_account_diff(
             if not remote_id or not hasattr(project, "chats"):
                 continue
             try:
+                snapshot = await db.fetch_all(CHAT_CATALOG_SNAPSHOT, (account_key,))
                 remote_chats = await project.chats.list(limit=limit)
                 project_summaries, changed = await persist_synced_chats_diff(
                     db,
@@ -350,6 +373,7 @@ async def sync_account_diff(
                     project_id=make_chat_id(account_key, str(remote_id)),
                     prune=(limit is None),
                     prune_archived=prune_archived,
+                    snapshot=snapshot,
                     on_evict=on_evict,
                     protected_ids_fn=protected_ids_fn,
                     confirm_prune_fn=confirm_fn,
@@ -479,10 +503,7 @@ async def refresh_chat_history(
                     "DELETE FROM messages WHERE chat_id = ? AND ordinal >= ?",
                     (summary.id, offset),
                 )
-                conn.executemany(
-                    _SAVE_MESSAGES_SQL,
-                    (message_record_to_row(msg) for msg in aligned),
-                )
+                write_message_rows(conn, aligned)
         if changed or new_title:
             conn.execute(
                 "UPDATE chats SET title = COALESCE(?, title), synced_at = ? WHERE id = ?",

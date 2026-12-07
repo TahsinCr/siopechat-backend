@@ -29,12 +29,13 @@ from ..types import (
     ValidationError,
 )
 from ._chat_sync import (
-    _SAVE_MESSAGES_SQL,
+    CHAT_CATALOG_SNAPSHOT,
     fetch_remote_chats,
     make_chat_id,
     persist_synced_chats_diff,
     refresh_chat_history,
     sync_account_diff,
+    write_message_rows,
 )
 from ._normalize import message_record_to_row, row_to_message_record
 from .accounts import AccountsService
@@ -147,12 +148,19 @@ class ChatsService:
             return make_chat_id(account_key, remote_id)
         return f"{account_key}::local_{uuid.uuid4().hex[:12]}"
 
+    def mutation_lock(self, chat_id: str):
+        """Serialize provider mutations for a persistent chat across backend instances."""
+        return self._db.resource_lock("chat", chat_id)
+
     async def get_summary(self, chat_id: str) -> ChatSummary:
         """Return ChatSummary from L1 or L2 SQLite without hydrating all messages."""
         open_state = self._peek_state(chat_id)
-        if open_state is not None:
+        if open_state is not None and open_state.summary.temporary:
             return open_state.summary
-        return await self._db.read(lambda conn: self._load_summary(conn, chat_id))
+        row = await self._db.fetch_one("SELECT * FROM chats WHERE id = ?", (chat_id,))
+        if row is None:
+            raise NotFoundError(f"Unknown chat: {chat_id}", code="chat_not_found")
+        return self._row_to_summary(row)
 
     def _load_summary(self, conn: sqlite3.Connection, chat_id: str) -> ChatSummary:
         row = conn.execute("SELECT * FROM chats WHERE id = ?", (chat_id,)).fetchone()
@@ -218,10 +226,17 @@ class ChatsService:
         )
 
     def _schedule_account_sync(self, account_key: str, *, limit: int = 50) -> None:
+        async def fetch() -> tuple[list[sqlite3.Row], list[AsyncChat]]:
+            snapshot = await self._db.fetch_all(CHAT_CATALOG_SNAPSHOT, (account_key,))
+            remote = await fetch_remote_chats(self._accounts, account_key, limit=limit)
+            return snapshot, remote
+
         self._sync_coordinator.submit(
             f"chats-sync:{account_key}",
-            lambda: self._fetch_remote_chats(account_key, limit=limit),
-            lambda remote_items: self._persist_synced_chats(account_key, remote_items),
+            fetch,
+            lambda result: self._persist_synced_chats_diff(
+                account_key, result[1], snapshot=result[0]
+            ),
             cancel_previous=True,
             name=f"sync-{account_key}",
         )
@@ -264,17 +279,6 @@ class ChatsService:
             protected_ids_fn=self._open_chats.keys,
         )
 
-    async def _fetch_remote_chats(self, account_key: str, *, limit: int | None) -> list[AsyncChat]:
-        return await fetch_remote_chats(self._accounts, account_key, limit=limit)
-
-    async def _persist_synced_chats(
-        self,
-        account_key: str,
-        remote_chats: list[AsyncChat],
-    ) -> tuple[ChatSummary, ...]:
-        summaries, _ = await self._persist_synced_chats_diff(account_key, remote_chats)
-        return summaries
-
     async def _persist_synced_chats_diff(
         self,
         account_key: str,
@@ -283,6 +287,7 @@ class ChatsService:
         project_id: str | None = None,
         prune: bool = False,
         prune_archived: bool = False,
+        snapshot: list[sqlite3.Row] | None = None,
     ) -> tuple[tuple[ChatSummary, ...], bool]:
         return await persist_synced_chats_diff(
             self._db,
@@ -293,6 +298,7 @@ class ChatsService:
             project_id=project_id,
             prune=prune,
             prune_archived=prune_archived,
+            snapshot=snapshot,
             on_evict=self._open_chats.evict,
             protected_ids_fn=self._open_chats.keys,
         )
@@ -302,11 +308,18 @@ class ChatsService:
     ) -> tuple[ChatSummary, AsyncChat]:
         """Return cached or freshly bound (ChatSummary, AsyncChat), pinning it in L1 LRU."""
         existing = self._get_state(chat_id)
-        if existing is not None:
+        if existing is not None and existing.summary.temporary:
+            await self._accounts.provider_for(existing.summary.account_key)
             return existing.summary, existing.handle
 
         summary = await self.get_summary(chat_id)
         provider = await self._accounts.provider_for(summary.account_key)
+        if (
+            existing is not None
+            and existing.summary == summary
+            and getattr(existing.handle, "provider", provider) is provider
+        ):
+            return summary, existing.handle
         handle: AsyncChat | None = None
         if fetch_remote and summary.remote_id and hasattr(provider.chats, "get"):
             try:
@@ -498,12 +511,10 @@ class ChatsService:
                 from_cache=True,
             )
 
-        cached_summary = open_state.summary if open_state is not None else None
-
         def load_window(
             conn: sqlite3.Connection,
         ) -> tuple[ChatSummary, tuple[MessageRecord, ...], bool]:
-            summary = cached_summary or self._load_summary(conn, chat_id)
+            summary = self._load_summary(conn, chat_id)
             sql = "SELECT * FROM messages WHERE chat_id = ?"
             params: tuple[Any, ...] = (chat_id,)
             if before_ordinal is not None:
@@ -569,21 +580,22 @@ class ChatsService:
     async def _refresh_history(
         self, summary: ChatSummary, limit: int, *, update_title: bool
     ) -> tuple[bool, str | None]:
-        changed, new_title, remote_chat, accepted = await refresh_chat_history(
-            self._db,
-            self._accounts,
-            self._paths,
-            summary,
-            limit,
-            update_title=update_title,
-        )
-        if accepted and remote_chat is not None:
-            open_state = self._open_chats.peek(summary.id)
-            if open_state is None:
-                self._open_chats.put(summary.id, _OpenChatState(summary, remote_chat))
-            elif open_state.summary.remote_id == summary.remote_id:
-                open_state.handle = remote_chat
-        return changed, new_title
+        async with self.mutation_lock(summary.id):
+            changed, new_title, remote_chat, accepted = await refresh_chat_history(
+                self._db,
+                self._accounts,
+                self._paths,
+                summary,
+                limit,
+                update_title=update_title,
+            )
+            if accepted and remote_chat is not None:
+                open_state = self._open_chats.peek(summary.id)
+                if open_state is None:
+                    self._open_chats.put(summary.id, _OpenChatState(summary, remote_chat))
+                elif open_state.summary.remote_id == summary.remote_id:
+                    open_state.handle = remote_chat
+            return changed, new_title
 
     async def sync_chat(self, chat_id: str, *, limit: int | None = None) -> bool:
         """Diff-sync one chat's remote history and title into L2 SQLite; no-op if unchanged."""
@@ -739,6 +751,8 @@ class ChatsService:
         """Save messages either to temporary L1 buffer or persistently in L2 SQLite."""
         if not messages:
             return
+        if any(message.chat_id != chat_id for message in messages):
+            raise ValidationError("All messages must belong to the specified chat")
         open_state = self._peek_state(chat_id)
         if open_state is not None and open_state.summary.temporary:
             existing_ids = {m.id: idx for idx, m in enumerate(open_state.ephemeral_messages)}
@@ -754,22 +768,14 @@ class ChatsService:
         now = time.time()
 
         def _tx(conn: sqlite3.Connection) -> None:
-            if open_state is not None:
-                s = open_state.summary
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO chats(id, account_key, remote_id, title, project_id, updated_at, synced_at)
-                    VALUES(?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (s.id, s.account_key, s.remote_id, s.title, s.project_id, now, s.synced_at),
-                )
-            conn.executemany(
-                _SAVE_MESSAGES_SQL,
-                [message_record_to_row(m) for m in messages],
-            )
+            if not conn.execute("SELECT 1 FROM chats WHERE id = ?", (chat_id,)).fetchone():
+                raise NotFoundError(f"Unknown chat: {chat_id}", code="chat_not_found")
+            write_message_rows(conn, messages)
             conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
 
         await self._db.transaction(_tx)
+        if open_state is not None:
+            open_state.summary = replace(open_state.summary, updated_at=now)
         for msg in messages:
             await self._events.emit(
                 EventNames.MESSAGE_SAVED,
@@ -871,38 +877,39 @@ class ChatsService:
 
     async def rename(self, chat_id: str, title: str) -> ChatSummary:
         """Rename a chat remotely (when supported) and update SQLite/L1 summary."""
-        clean_title = title.strip()
-        if not clean_title:
-            raise ValidationError("Chat title cannot be empty")
-        summary, handle = await self.ensure_handle(chat_id)
-        info = await self._accounts.get(summary.account_key)
-        if not summary.temporary and summary.remote_id:
-            if Capability.RENAME.value not in info.capabilities:
-                raise UnsupportedFeatureError(
-                    f"Account {summary.account_key} does not support renaming chats",
-                    code="rename_unsupported",
-                )
-            await handle.rename(clean_title)
+        async with self.mutation_lock(chat_id):
+            clean_title = title.strip()
+            if not clean_title:
+                raise ValidationError("Chat title cannot be empty")
+            summary, handle = await self.ensure_handle(chat_id)
+            info = await self._accounts.get(summary.account_key)
+            if not summary.temporary and summary.remote_id:
+                if Capability.RENAME.value not in info.capabilities:
+                    raise UnsupportedFeatureError(
+                        f"Account {summary.account_key} does not support renaming chats",
+                        code="rename_unsupported",
+                    )
+                await handle.rename(clean_title)
 
-        now = time.time()
-        updated = ChatSummary(
-            id=summary.id,
-            account_key=summary.account_key,
-            remote_id=summary.remote_id,
-            title=clean_title,
-            project_id=summary.project_id,
-            temporary=summary.temporary,
-            updated_at=now,
-            synced_at=summary.synced_at,
-        )
-        open_state = self._get_state(chat_id)
-        if open_state is not None:
-            open_state.summary = updated
-        if not summary.temporary:
-            await self._db.execute(
-                "UPDATE chats SET title = ?, updated_at = ? WHERE id = ?",
-                (clean_title, now, chat_id),
+            now = time.time()
+            updated = ChatSummary(
+                id=summary.id,
+                account_key=summary.account_key,
+                remote_id=summary.remote_id,
+                title=clean_title,
+                project_id=summary.project_id,
+                temporary=summary.temporary,
+                updated_at=now,
+                synced_at=summary.synced_at,
             )
+            open_state = self._get_state(chat_id)
+            if open_state is not None:
+                open_state.summary = updated
+            if not summary.temporary:
+                await self._db.execute(
+                    "UPDATE chats SET title = ?, updated_at = ? WHERE id = ?",
+                    (clean_title, now, chat_id),
+                )
         await self._events.emit(
             EventNames.CHAT_UPDATED,
             account_key=summary.account_key,
@@ -913,22 +920,23 @@ class ChatsService:
 
     async def delete(self, chat_id: str) -> None:
         """Delete a chat remotely (if persistent) and cascade-remove from L1 and SQLite."""
-        summary, handle = await self.ensure_handle(chat_id)
-        info = await self._accounts.get(summary.account_key)
-        if not summary.temporary and summary.remote_id:
-            if Capability.DELETE.value not in info.capabilities:
-                raise UnsupportedFeatureError(
-                    f"Account {summary.account_key} does not support deleting chats",
-                    code="delete_unsupported",
-                )
-            await handle.delete()
+        async with self.mutation_lock(chat_id):
+            summary, handle = await self.ensure_handle(chat_id)
+            info = await self._accounts.get(summary.account_key)
+            if not summary.temporary and summary.remote_id:
+                if Capability.DELETE.value not in info.capabilities:
+                    raise UnsupportedFeatureError(
+                        f"Account {summary.account_key} does not support deleting chats",
+                        code="delete_unsupported",
+                    )
+                await handle.delete()
 
-        removed_temp = self._temp_chats.pop(chat_id, None)
-        if removed_temp is not None:
-            removed_temp.ephemeral_messages.clear()
-        self._open_chats.evict(chat_id)
-        if not summary.temporary:
-            await self._db.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
+            removed_temp = self._temp_chats.pop(chat_id, None)
+            if removed_temp is not None:
+                removed_temp.ephemeral_messages.clear()
+            self._open_chats.evict(chat_id)
+            if not summary.temporary:
+                await self._db.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
         await self._events.emit(
             EventNames.CHAT_DELETED,
             account_key=summary.account_key,
@@ -943,103 +951,104 @@ class ChatsService:
         title: str | None = None,
     ) -> ChatSummary:
         """Branch a conversation at a specific response when the provider supports branching."""
-        summary, handle = await self.ensure_handle(chat_id)
-        info = await self._accounts.get(summary.account_key)
-        if Capability.CHAT_BRANCH.value not in info.capabilities:
-            raise UnsupportedFeatureError(
-                f"Account {summary.account_key} does not support branching",
-                code="branch_unsupported",
-            )
-        resp = await handle.get(message_id)
-        branched = await resp.branch(title=title)
-        raw_remote = getattr(branched, "remote_id", None) or getattr(branched, "id", None)
-        branched_meta = getattr(branched, "metadata", None)
-        is_pending = (
-            isinstance(branched_meta, dict) and bool(branched_meta.get("pending_branch"))
-        ) or str(raw_remote or "").startswith("branch_")
-        effective_remote = None if is_pending else (str(raw_remote) if raw_remote else None)
-        new_id = self._make_chat_id(summary.account_key, effective_remote)
-        now = time.time()
-        new_summary = ChatSummary(
-            id=new_id,
-            account_key=summary.account_key,
-            remote_id=effective_remote,
-            title=str(getattr(branched, "title", None) or title or f"{summary.title} (Branch)"),
-            project_id=summary.project_id,
-            temporary=False,
-            updated_at=now,
-            synced_at=now,
-        )
-        src_rows = await self._db.fetch_all(
-            """
-            SELECT id, ordinal, role, text, parts_json, sources_json, artifacts_json,
-                   research_json, metrics_json, model, effort, actions_json,
-                   user_attachments_json, created_at
-            FROM messages
-            WHERE chat_id = ?
-            ORDER BY ordinal ASC
-            """,
-            (chat_id,),
-        )
-        copied_rows: list[tuple[Any, ...]] = []
-        cut_idx = len(src_rows)
-        for pos, row in enumerate(src_rows):
-            rid = str(row["id"])
-            if rid == message_id or rid.endswith(f":{message_id}"):
-                cut_idx = pos + 1
-                break
-        for idx, row in enumerate(src_rows[:cut_idx]):
-            copied_rows.append(
-                (
-                    f"{new_id}:{idx}",
-                    new_id,
-                    idx,
-                    row["role"],
-                    row["text"],
-                    row["parts_json"],
-                    row["sources_json"],
-                    row["artifacts_json"],
-                    row["research_json"],
-                    row["metrics_json"],
-                    row["model"],
-                    row["effort"],
-                    row["actions_json"],
-                    row["user_attachments_json"],
-                    row["created_at"],
+        async with self.mutation_lock(chat_id):
+            summary, handle = await self.ensure_handle(chat_id)
+            info = await self._accounts.get(summary.account_key)
+            if Capability.CHAT_BRANCH.value not in info.capabilities:
+                raise UnsupportedFeatureError(
+                    f"Account {summary.account_key} does not support branching",
+                    code="branch_unsupported",
                 )
+            resp = await handle.get(message_id)
+            branched = await resp.branch(title=title)
+            raw_remote = getattr(branched, "remote_id", None) or getattr(branched, "id", None)
+            branched_meta = getattr(branched, "metadata", None)
+            is_pending = (
+                isinstance(branched_meta, dict) and bool(branched_meta.get("pending_branch"))
+            ) or str(raw_remote or "").startswith("branch_")
+            effective_remote = None if is_pending else (str(raw_remote) if raw_remote else None)
+            new_id = self._make_chat_id(summary.account_key, effective_remote)
+            now = time.time()
+            new_summary = ChatSummary(
+                id=new_id,
+                account_key=summary.account_key,
+                remote_id=effective_remote,
+                title=str(getattr(branched, "title", None) or title or f"{summary.title} (Branch)"),
+                project_id=summary.project_id,
+                temporary=False,
+                updated_at=now,
+                synced_at=now,
             )
-
-        def _persist_branch(conn: Any) -> None:
-            conn.execute(
+            src_rows = await self._db.fetch_all(
                 """
-                INSERT INTO chats(id, account_key, remote_id, title, project_id, updated_at, synced_at)
-                VALUES(?, ?, ?, ?, ?, ?, ?)
+                SELECT id, ordinal, role, text, parts_json, sources_json, artifacts_json,
+                       research_json, metrics_json, model, effort, actions_json,
+                       user_attachments_json, created_at
+                FROM messages
+                WHERE chat_id = ?
+                ORDER BY ordinal ASC
                 """,
-                (
-                    new_summary.id,
-                    new_summary.account_key,
-                    new_summary.remote_id,
-                    new_summary.title,
-                    new_summary.project_id,
-                    new_summary.updated_at,
-                    new_summary.synced_at,
-                ),
+                (chat_id,),
             )
-            if copied_rows:
-                conn.executemany(
-                    """
-                    INSERT INTO messages(
-                        id, chat_id, ordinal, role, text, parts_json, sources_json,
-                        artifacts_json, research_json, metrics_json, model, effort,
-                        actions_json, user_attachments_json, created_at
+            copied_rows: list[tuple[Any, ...]] = []
+            cut_idx = len(src_rows)
+            for pos, row in enumerate(src_rows):
+                rid = str(row["id"])
+                if rid == message_id or rid.endswith(f":{message_id}"):
+                    cut_idx = pos + 1
+                    break
+            for idx, row in enumerate(src_rows[:cut_idx]):
+                copied_rows.append(
+                    (
+                        f"{new_id}:{idx}",
+                        new_id,
+                        idx,
+                        row["role"],
+                        row["text"],
+                        row["parts_json"],
+                        row["sources_json"],
+                        row["artifacts_json"],
+                        row["research_json"],
+                        row["metrics_json"],
+                        row["model"],
+                        row["effort"],
+                        row["actions_json"],
+                        row["user_attachments_json"],
+                        row["created_at"],
                     )
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    copied_rows,
                 )
 
-        await self._db.transaction(_persist_branch)
-        self._put_state(new_id, _OpenChatState(summary=new_summary, handle=branched))
+            def _persist_branch(conn: Any) -> None:
+                conn.execute(
+                    """
+                    INSERT INTO chats(id, account_key, remote_id, title, project_id, updated_at, synced_at)
+                    VALUES(?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_summary.id,
+                        new_summary.account_key,
+                        new_summary.remote_id,
+                        new_summary.title,
+                        new_summary.project_id,
+                        new_summary.updated_at,
+                        new_summary.synced_at,
+                    ),
+                )
+                if copied_rows:
+                    conn.executemany(
+                        """
+                        INSERT INTO messages(
+                            id, chat_id, ordinal, role, text, parts_json, sources_json,
+                            artifacts_json, research_json, metrics_json, model, effort,
+                            actions_json, user_attachments_json, created_at
+                        )
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        copied_rows,
+                    )
+
+            await self._db.transaction(_persist_branch)
+            self._put_state(new_id, _OpenChatState(summary=new_summary, handle=branched))
         await self._events.emit(
             EventNames.CHAT_CREATED,
             account_key=summary.account_key,
@@ -1050,74 +1059,77 @@ class ChatsService:
 
     async def move_to_project(self, chat_id: str, project_id: str) -> ChatSummary:
         """Move a chat into a project when provider supports project membership."""
-        summary, handle = await self.ensure_handle(chat_id)
-        if summary.temporary:
-            raise ValidationError("Temporary chats cannot be moved into projects")
-        info = await self._accounts.get(summary.account_key)
-        if Capability.PROJECT_MEMBERSHIP.value not in info.capabilities and not hasattr(
-            handle, "move_to"
-        ):
-            raise UnsupportedFeatureError(
-                f"Account {summary.account_key} does not support moving chats to projects",
-                code="project_membership_unsupported",
-            )
-        if "::" in project_id and project_id.split("::", 1)[0] != summary.account_key:
-            raise ValidationError(
-                f"Project {project_id!r} belongs to another account",
-                code="project_account_mismatch",
-            )
-        proj_row = await self._db.fetch_one(
-            "SELECT id, remote_id FROM projects WHERE account_key = ? AND (id = ? OR remote_id = ?)",
-            (summary.account_key, project_id, project_id),
-        )
-        canonical_project_id: str
-        remote_proj: str
-        if proj_row is not None:
-            canonical_project_id = str(proj_row["id"])
-            remote_proj = str(proj_row["remote_id"] or canonical_project_id.split("::", 1)[-1])
-        else:
-            foreign_row = await self._db.fetch_one(
-                "SELECT account_key FROM projects WHERE id = ? OR remote_id = ?",
-                (project_id, project_id),
-            )
-            if foreign_row is not None:
+        async with self.mutation_lock(chat_id):
+            summary, handle = await self.ensure_handle(chat_id)
+            if summary.temporary:
+                raise ValidationError("Temporary chats cannot be moved into projects")
+            info = await self._accounts.get(summary.account_key)
+            if Capability.PROJECT_MEMBERSHIP.value not in info.capabilities and not hasattr(
+                handle, "move_to"
+            ):
+                raise UnsupportedFeatureError(
+                    f"Account {summary.account_key} does not support moving chats to projects",
+                    code="project_membership_unsupported",
+                )
+            if "::" in project_id and project_id.split("::", 1)[0] != summary.account_key:
                 raise ValidationError(
-                    f"Project {project_id!r} belongs to account {foreign_row['account_key']}",
+                    f"Project {project_id!r} belongs to another account",
                     code="project_account_mismatch",
                 )
-            remote_target = project_id.split("::", 1)[-1]
-            matched_remote: str | None = None
-            with contextlib.suppress(Exception):
-                remote_projects = await _list_remote_projects(self._accounts, summary.account_key)
-                for remote_project in remote_projects or ():
-                    candidate = str(remote_project.remote_id or remote_project.id or "")
-                    if candidate and candidate == remote_target:
-                        matched_remote = candidate
-                        break
-            if matched_remote is None:
-                raise NotFoundError(
-                    f"Unknown project {project_id!r} for account {summary.account_key}",
-                    code="project_not_found",
+            proj_row = await self._db.fetch_one(
+                "SELECT id, remote_id FROM projects WHERE account_key = ? AND (id = ? OR remote_id = ?)",
+                (summary.account_key, project_id, project_id),
+            )
+            canonical_project_id: str
+            remote_proj: str
+            if proj_row is not None:
+                canonical_project_id = str(proj_row["id"])
+                remote_proj = str(proj_row["remote_id"] or canonical_project_id.split("::", 1)[-1])
+            else:
+                foreign_row = await self._db.fetch_one(
+                    "SELECT account_key FROM projects WHERE id = ? OR remote_id = ?",
+                    (project_id, project_id),
                 )
-            remote_proj = matched_remote
-            canonical_project_id = make_chat_id(summary.account_key, matched_remote)
-        moved_handle = await handle.move_to(remote_proj)  # type: ignore[attr-defined]
-        now = time.time()
-        updated = ChatSummary(
-            id=summary.id,
-            account_key=summary.account_key,
-            remote_id=summary.remote_id,
-            title=summary.title,
-            project_id=canonical_project_id,
-            temporary=False,
-            updated_at=now,
-            synced_at=summary.synced_at,
-        )
-        self._put_state(chat_id, _OpenChatState(summary=updated, handle=moved_handle or handle))
-        await self._db.execute(
-            "UPDATE chats SET project_id = ?, updated_at = ? WHERE id = ?",
-            (canonical_project_id, now, chat_id),
-        )
+                if foreign_row is not None:
+                    raise ValidationError(
+                        f"Project {project_id!r} belongs to account {foreign_row['account_key']}",
+                        code="project_account_mismatch",
+                    )
+                remote_target = project_id.split("::", 1)[-1]
+                matched_remote: str | None = None
+                with contextlib.suppress(Exception):
+                    remote_projects = await _list_remote_projects(
+                        self._accounts, summary.account_key
+                    )
+                    for remote_project in remote_projects or ():
+                        candidate = str(remote_project.remote_id or remote_project.id or "")
+                        if candidate and candidate == remote_target:
+                            matched_remote = candidate
+                            break
+                if matched_remote is None:
+                    raise NotFoundError(
+                        f"Unknown project {project_id!r} for account {summary.account_key}",
+                        code="project_not_found",
+                    )
+                remote_proj = matched_remote
+                canonical_project_id = make_chat_id(summary.account_key, matched_remote)
+            moved_handle = await handle.move_to(remote_proj)  # type: ignore[attr-defined]
+            now = time.time()
+            updated = ChatSummary(
+                id=summary.id,
+                account_key=summary.account_key,
+                remote_id=summary.remote_id,
+                title=summary.title,
+                project_id=canonical_project_id,
+                temporary=False,
+                updated_at=now,
+                synced_at=summary.synced_at,
+            )
+            self._put_state(chat_id, _OpenChatState(summary=updated, handle=moved_handle or handle))
+            await self._db.execute(
+                "UPDATE chats SET project_id = ?, updated_at = ? WHERE id = ?",
+                (canonical_project_id, now, chat_id),
+            )
         await self._events.emit(
             EventNames.CHAT_UPDATED,
             account_key=summary.account_key,

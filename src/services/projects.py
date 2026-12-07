@@ -83,13 +83,13 @@ class ProjectsService:
     async def _sync_with_handles(
         self, account_key: str
     ) -> tuple[tuple[ProjectRecord, ...], bool, list[AsyncProject]]:
+        select = (
+            "SELECT * FROM projects WHERE account_key = ? ORDER BY updated_at DESC, name ASC, id"
+        )
+        existing_rows = await self._db.fetch_all(select, (account_key,))
         remote_projects = await _list_remote_projects(self._accounts, account_key)
         if remote_projects is None:
             return (), False, []
-        existing_rows = await self._db.fetch_all(
-            "SELECT * FROM projects WHERE account_key = ? ORDER BY updated_at DESC, name ASC",
-            (account_key,),
-        )
         existing_map: dict[str, tuple[str, str]] = {
             str(r["id"]): (str(r["name"]), str(r["instructions"])) for r in existing_rows
         }
@@ -111,13 +111,14 @@ class ProjectsService:
             incoming_map[pid] = (remote_id, title, instructions)
 
         normalized_incoming = {pid: (title, inst) for pid, (_, title, inst) in incoming_map.items()}
-        if normalized_incoming == existing_map:
-            return tuple(map(self._row_to_project, existing_rows)), False, remote_projects
-
         now = time.time()
 
-        def _tx(conn: sqlite3.Connection) -> None:
+        def _tx(conn: sqlite3.Connection) -> bool:
+            if conn.execute(select, (account_key,)).fetchall() != existing_rows:
+                return False
             for pid, (remote_id, title, instructions) in incoming_map.items():
+                if existing_map.get(pid) == (title, instructions):
+                    continue
                 conn.execute(
                     """
                     INSERT INTO projects(id, account_key, remote_id, name, instructions, updated_at)
@@ -132,15 +133,20 @@ class ProjectsService:
             removed_ids = set(existing_map) - set(incoming_map)
             for rid in removed_ids:
                 conn.execute("DELETE FROM projects WHERE id = ?", (rid,))
+            return True
 
-        await self._db.transaction(_tx)
+        if normalized_incoming == existing_map:
+            # A second read is unnecessary when this snapshot has nothing to write.
+            return tuple(map(self._row_to_project, existing_rows)), False, remote_projects
+        changed = await self._db.transaction(_tx)
         records = await self.list(account_key, sync=False)
-        await self._events.emit(
-            EventNames.PROJECT_UPDATED,
-            account_key=account_key,
-            data={"action": "synced", "count": len(records)},
-        )
-        return records, True, remote_projects
+        if changed:
+            await self._events.emit(
+                EventNames.PROJECT_UPDATED,
+                account_key=account_key,
+                data={"action": "synced", "count": len(records)},
+            )
+        return records, changed, remote_projects
 
     async def list(self, account_key: str, *, sync: bool = False) -> tuple[ProjectRecord, ...]:
         """List projects from L2 SQLite and optionally diff-sync from the remote provider."""
@@ -219,24 +225,25 @@ class ProjectsService:
         clean_name = name.strip()
         if not clean_name:
             raise ValidationError("Project name cannot be empty")
-        record, handle = await self._require_project(project_id)
-        info = await self._accounts.get(record.account_key)
-        if Capability.PROJECT_UPDATE.value not in info.capabilities:
-            raise UnsupportedFeatureError("Account does not support updating projects")
-        await handle.rename(clean_name)
-        now = time.time()
-        updated = ProjectRecord(
-            id=record.id,
-            account_key=record.account_key,
-            remote_id=record.remote_id,
-            name=clean_name,
-            instructions=record.instructions,
-            updated_at=now,
-        )
-        await self._db.execute(
-            "UPDATE projects SET name = ?, updated_at = ? WHERE id = ?",
-            (clean_name, now, project_id),
-        )
+        async with self._db.resource_lock("project", project_id):
+            record, handle = await self._require_project(project_id)
+            info = await self._accounts.get(record.account_key)
+            if Capability.PROJECT_UPDATE.value not in info.capabilities:
+                raise UnsupportedFeatureError("Account does not support updating projects")
+            await handle.rename(clean_name)
+            now = time.time()
+            updated = ProjectRecord(
+                id=record.id,
+                account_key=record.account_key,
+                remote_id=record.remote_id,
+                name=clean_name,
+                instructions=record.instructions,
+                updated_at=now,
+            )
+            await self._db.execute(
+                "UPDATE projects SET name = ?, updated_at = ? WHERE id = ?",
+                (clean_name, now, project_id),
+            )
         await self._events.emit(
             EventNames.PROJECT_UPDATED,
             account_key=record.account_key,
@@ -247,12 +254,13 @@ class ProjectsService:
 
     async def delete(self, project_id: str) -> None:
         """Delete a project remotely and remove it from SQLite."""
-        record, handle = await self._require_project(project_id)
-        info = await self._accounts.get(record.account_key)
-        if Capability.PROJECT_DELETE.value not in info.capabilities:
-            raise UnsupportedFeatureError("Account does not support deleting projects")
-        await handle.delete()
-        await self._db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        async with self._db.resource_lock("project", project_id):
+            record, handle = await self._require_project(project_id)
+            info = await self._accounts.get(record.account_key)
+            if Capability.PROJECT_DELETE.value not in info.capabilities:
+                raise UnsupportedFeatureError("Account does not support deleting projects")
+            await handle.delete()
+            await self._db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
         await self._events.emit(
             EventNames.PROJECT_UPDATED,
             account_key=record.account_key,
@@ -267,36 +275,40 @@ class ProjectsService:
         if instr is not None:
             text = await instr.get()
             await self._db.execute(
-                "UPDATE projects SET instructions = ?, updated_at = ? WHERE id = ?",
-                (text, time.time(), project_id),
+                """
+                UPDATE projects SET instructions = ?, updated_at = ?
+                WHERE id = ? AND updated_at = ? AND instructions <> ?
+                """,
+                (text, time.time(), project_id, record.updated_at, text),
             )
             return text
         return record.instructions
 
     async def set_instructions(self, project_id: str, instructions: str) -> ProjectRecord:
         """Update or clear project instructions remotely and in SQLite."""
-        record, handle = await self._require_project(project_id)
-        instr = getattr(handle, "instruction", None)
-        if instr is None:
-            raise UnsupportedFeatureError("Provider project does not support instructions")
-        if instructions.strip():
-            result = await instr.edit(instructions)
-        else:
-            await instr.clear()
-            result = ""
-        now = time.time()
-        updated = ProjectRecord(
-            id=record.id,
-            account_key=record.account_key,
-            remote_id=record.remote_id,
-            name=record.name,
-            instructions=result,
-            updated_at=now,
-        )
-        await self._db.execute(
-            "UPDATE projects SET instructions = ?, updated_at = ? WHERE id = ?",
-            (result, now, project_id),
-        )
+        async with self._db.resource_lock("project", project_id):
+            record, handle = await self._require_project(project_id)
+            instr = getattr(handle, "instruction", None)
+            if instr is None:
+                raise UnsupportedFeatureError("Provider project does not support instructions")
+            if instructions.strip():
+                result = await instr.edit(instructions)
+            else:
+                await instr.clear()
+                result = ""
+            now = time.time()
+            updated = ProjectRecord(
+                id=record.id,
+                account_key=record.account_key,
+                remote_id=record.remote_id,
+                name=record.name,
+                instructions=result,
+                updated_at=now,
+            )
+            await self._db.execute(
+                "UPDATE projects SET instructions = ?, updated_at = ? WHERE id = ?",
+                (result, now, project_id),
+            )
         await self._events.emit(
             EventNames.PROJECT_UPDATED,
             account_key=record.account_key,

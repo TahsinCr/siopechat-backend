@@ -254,7 +254,10 @@ class MessagesService:
         tool_timeout: float | None = None,
     ) -> AsyncIterator[StreamUpdate]:
         """Send a prompt and stream typed StreamUpdates using per-chat serialization."""
-        async with self._chat_limiter.acquire(chat_id):
+        async with (
+            self._chat_limiter.acquire(chat_id),
+            self._chats.mutation_lock(chat_id),
+        ):
             await self._await_tail(chat_id)
             ctx = _SendContext(
                 chat_id=chat_id,
@@ -300,7 +303,10 @@ class MessagesService:
         """Edit an existing prompt/response turn when supported by the provider."""
         if not new_content.strip():
             raise ValidationError("Edited message content cannot be empty")
-        async with self._chat_limiter.acquire(chat_id):
+        async with (
+            self._chat_limiter.acquire(chat_id),
+            self._chats.mutation_lock(chat_id),
+        ):
             await self._await_tail(chat_id)
             summary, handle = await self._chats.ensure_handle(chat_id)
             info = await self._accounts.get(summary.account_key)
@@ -329,7 +335,10 @@ class MessagesService:
         effort: str | None = None,
     ) -> AsyncIterator[StreamUpdate]:
         """Regenerate a response when supported by the provider."""
-        async with self._chat_limiter.acquire(chat_id):
+        async with (
+            self._chat_limiter.acquire(chat_id),
+            self._chats.mutation_lock(chat_id),
+        ):
             await self._await_tail(chat_id)
             summary, handle = await self._chats.ensure_handle(chat_id)
             info = await self._accounts.get(summary.account_key)

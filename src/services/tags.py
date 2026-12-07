@@ -85,22 +85,18 @@ class TagsService:
     async def set(self, name: str, value: str, *, overwrite: bool = False) -> TagRecord:
         """Create (or update if overwrite=True) a user tag macro."""
         clean = self.validate_name(name)
-        if not overwrite:
-            existing = await self._db.fetch_one("SELECT name FROM tags WHERE name = ?", (clean,))
-            if existing is not None:
-                raise ValidationError(
-                    f"Tag '{clean}' already exists",
-                    code="tag_already_exists",
-                )
         now = time.time()
-        await self._db.execute(
-            """
-            INSERT INTO tags(name, value, updated_at)
-            VALUES(?, ?, ?)
-            ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-            """,
+        conflict = (
+            "DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+            if overwrite
+            else "DO NOTHING"
+        )
+        written = await self._db.execute(
+            f"INSERT INTO tags(name, value, updated_at) VALUES(?, ?, ?) ON CONFLICT(name) {conflict}",
             (clean, value, now),
         )
+        if not written:
+            raise ValidationError(f"Tag '{clean}' already exists", code="tag_already_exists")
         await self._events.emit(
             EventNames.SETTINGS_CHANGED,
             data={"tag_updated": clean},

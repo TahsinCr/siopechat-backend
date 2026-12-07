@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import zlib
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -13,6 +15,7 @@ import orjson
 
 from ..types import StorageError
 from .files import ensure_private_file
+from .locks import file_lock
 from .schema import apply_migrations
 
 _T = TypeVar("_T")
@@ -45,7 +48,7 @@ class AsyncSQLite:
     """All SQLite I/O serialized on one dedicated worker thread so the event loop never blocks."""
 
     def __init__(self, db_path: Path, *, cache_kib: int = 8000) -> None:
-        self._db_path = db_path
+        self._db_path = db_path.resolve()
         self._cache_kib = cache_kib
         self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
             max_workers=1,
@@ -76,8 +79,22 @@ class AsyncSQLite:
             return self
         if self._close_task is not None or self._executor is None:
             raise StorageError("AsyncSQLite cannot be reopened after close()", code="sqlite_closed")
-        await self.run(self._open_sync)
+        async with self.resource_lock("startup"):
+            opening = asyncio.create_task(self.run(self._open_sync))
+            try:
+                await asyncio.shield(opening)
+            except asyncio.CancelledError:
+                await asyncio.gather(asyncio.shield(opening), return_exceptions=True)
+                raise
         return self
+
+    def resource_lock(
+        self, namespace: str, key: str | None = None
+    ) -> AbstractAsyncContextManager[None]:
+        """Coordinate shared state with a bounded number of lock files per namespace."""
+        name = namespace if key is None else f"{namespace}-{zlib.crc32(key.encode()) % 256:02x}"
+        root = self._db_path.with_suffix(self._db_path.suffix + ".locks")
+        return file_lock(root / name)
 
     def _open_sync(self) -> None:
         if self._conn is not None:
@@ -143,8 +160,14 @@ class AsyncSQLite:
         return conn.execute(sql, params).fetchall()
 
     async def read(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
-        """Read and decode related rows in one turn on the SQLite worker."""
-        return await self.run(lambda: fn(self._require_conn()))
+        """Read related rows from one SQLite snapshot on the dedicated worker."""
+
+        def _read() -> _T:
+            with self._require_conn() as conn:
+                conn.execute("BEGIN")
+                return fn(conn)
+
+        return await self.run(_read)
 
     async def transaction(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
         """Run an atomic multi-statement unit of work inside one SQLite transaction."""
@@ -174,7 +197,7 @@ class AsyncSQLite:
     def _close_sync(self) -> None:
         if self._conn is not None:
             try:
-                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             except sqlite3.Error:
                 pass
             self._conn.close()

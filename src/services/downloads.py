@@ -332,17 +332,18 @@ class DownloadsService:
 
     async def remove_download(self, download_id: str, *, delete_file: bool = False) -> None:
         """Delete a download entry and optionally remove its file if inside managed storage."""
-        row = await self._db.fetch_one(
-            "SELECT path, state FROM downloads WHERE id = ?", (download_id,)
-        )
-        if row is None:
-            raise NotFoundError(f"Unknown download: {download_id}", code="download_not_found")
-        if delete_file and row["state"] == "completed" and row["path"]:
-            candidate = Path(str(row["path"]))
-            if candidate.exists():
-                resolved = self._assert_managed_path(candidate)
-                await asyncio.to_thread(resolved.unlink, True)
-        await self._db.execute("DELETE FROM downloads WHERE id = ?", (download_id,))
+        async with self._db.resource_lock("download", download_id):
+            row = await self._db.fetch_one(
+                "SELECT path, state FROM downloads WHERE id = ?", (download_id,)
+            )
+            if row is None:
+                raise NotFoundError(f"Unknown download: {download_id}", code="download_not_found")
+            if delete_file and row["state"] == "completed" and row["path"]:
+                candidate = Path(str(row["path"]))
+                if candidate.exists():
+                    resolved = self._assert_managed_path(candidate)
+                    await asyncio.to_thread(resolved.unlink, True)
+            await self._db.execute("DELETE FROM downloads WHERE id = ?", (download_id,))
 
     async def read_preview(
         self,

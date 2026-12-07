@@ -15,6 +15,8 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Coordinate startup and writes when backend processes share a local data directory. Serialize changes to the same chat, keep message ownership intact, and read chat pages from one SQLite snapshot.
+- Keep newer chat and project records when a remote catalog fetch overlaps a local change. Merge concurrent settings and account preference edits, reject duplicate tag creation atomically, and serialize removal of the same download.
 - Require a confirmed missing remote chat before pruning its archive, and preserve chats changed locally while confirmation was pending.
 - Match artifact and source fields after decoding their JSON, then apply the requested result limit.
 - Filter download history by account or chat and preserve valid UTF-8 text at preview byte boundaries.
