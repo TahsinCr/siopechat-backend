@@ -44,8 +44,9 @@ _SAVE_MESSAGES_SQL = """
 
 
 def write_message_rows(conn: sqlite3.Connection, messages: list[MessageRecord]) -> None:
-    written = conn.executemany(_SAVE_MESSAGES_SQL, map(message_record_to_row, messages)).rowcount
-    if written != len(messages):
+    before = conn.total_changes
+    conn.executemany(_SAVE_MESSAGES_SQL, map(message_record_to_row, messages))
+    if conn.total_changes - before != len(messages):
         raise ValidationError("Message ID belongs to another chat", code="message_id_conflict")
 
 

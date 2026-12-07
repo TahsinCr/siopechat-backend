@@ -319,9 +319,12 @@ class ChatsService:
         provider = await self._accounts.provider_for(summary.account_key)
         if (
             existing is not None
-            and existing.summary == summary
+            and existing.summary.account_key == summary.account_key
+            and existing.summary.remote_id == summary.remote_id
+            and existing.summary.project_id == summary.project_id
             and getattr(existing.handle, "provider", provider) is provider
         ):
+            existing.summary = summary
             return summary, existing.handle
         handle: AsyncChat | None = None
         if fetch_remote and summary.remote_id and hasattr(provider.chats, "get"):
@@ -573,7 +576,7 @@ class ChatsService:
         if only_if_open and self._peek_state(chat_id) is None:
             return
         try:
-            _summary, handle = await self.ensure_handle(chat_id, fetch_remote=False)
+            _summary, handle = await self.ensure_handle(chat_id)
             prep = getattr(handle, "prepare", None)
             if callable(prep):
                 res = prep()

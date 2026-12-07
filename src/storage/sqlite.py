@@ -136,12 +136,19 @@ class AsyncSQLite:
     def _execute_sync(self, sql: str, params: Sequence[Any]) -> int:
         conn = self._require_conn()
         with conn:
-            cursor = conn.execute(sql, params)
-            return cursor.rowcount
+            before = conn.total_changes
+            conn.execute(sql, params)
+            return conn.total_changes - before
 
     async def execute_many(self, sql: str, seq_of_params: Sequence[Sequence[Any]]) -> int:
         """Run a parameterized batch write inside one transaction."""
-        return await self.transaction(lambda conn: conn.executemany(sql, seq_of_params).rowcount)
+
+        def _batch(conn: sqlite3.Connection) -> int:
+            before = conn.total_changes
+            conn.executemany(sql, seq_of_params)
+            return conn.total_changes - before
+
+        return await self.transaction(_batch)
 
     async def fetch_one(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Row | None:
         """Fetch zero or one row cleanly."""
