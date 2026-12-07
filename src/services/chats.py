@@ -313,11 +313,6 @@ class ChatsService:
                 handle = await provider.chats.get(
                     summary.remote_id, include_projects=True, metadata_only=True
                 )
-            except TypeError:
-                try:
-                    handle = await provider.chats.get(summary.remote_id, metadata_only=True)
-                except TypeError:
-                    handle = await provider.chats.get(summary.remote_id)
             except Exception:
                 handle = None
         if handle is None:
@@ -853,30 +848,24 @@ class ChatsService:
             params.extend(role_filter)
         where_sql = " AND ".join(clauses)
 
+        window_size = tail if tail is not None else head
+        order = "DESC" if tail is not None else "ASC"
+        select = f"SELECT * FROM messages WHERE {where_sql} ORDER BY ordinal {order}"
+
         def _query(conn: sqlite3.Connection) -> tuple[tuple[MessageRecord, ...], int]:
-            count_row = conn.execute(
-                f"SELECT COUNT(*) FROM messages WHERE {where_sql}", params
-            ).fetchone()
-            total_count = int(count_row[0]) if count_row is not None else 0
-            if tail is not None:
-                rows = conn.execute(
-                    f"SELECT * FROM messages WHERE {where_sql} ORDER BY ordinal DESC LIMIT ?",
-                    [*params, tail],
-                ).fetchall()
-                records = tuple(row_to_message_record(row) for row in reversed(rows))
-            elif head is not None:
-                rows = conn.execute(
-                    f"SELECT * FROM messages WHERE {where_sql} ORDER BY ordinal ASC LIMIT ?",
-                    [*params, head],
-                ).fetchall()
+            if window_size is None:
+                rows = conn.execute(select, params)
                 records = tuple(row_to_message_record(row) for row in rows)
-            else:
-                rows = conn.execute(
-                    f"SELECT * FROM messages WHERE {where_sql} ORDER BY ordinal ASC",
-                    params,
-                ).fetchall()
-                records = tuple(row_to_message_record(row) for row in rows)
-            return records, total_count
+                return records, len(records)
+
+            rows = conn.execute(f"{select} LIMIT ?", (*params, window_size)).fetchall()
+            total_count = len(rows)
+            if total_count == window_size:
+                total_count = conn.execute(
+                    f"SELECT COUNT(*) FROM messages WHERE {where_sql}", params
+                ).fetchone()[0]
+            ordered = reversed(rows) if tail is not None else rows
+            return tuple(row_to_message_record(row) for row in ordered), total_count
 
         return await self._db.read(_query)
 
@@ -1099,9 +1088,8 @@ class ChatsService:
             remote_target = project_id.split("::", 1)[-1]
             matched_remote: str | None = None
             with contextlib.suppress(Exception):
-                for remote_project in await _list_remote_projects(
-                    self._accounts, summary.account_key
-                ):
+                remote_projects = await _list_remote_projects(self._accounts, summary.account_key)
+                for remote_project in remote_projects or ():
                     candidate = str(remote_project.remote_id or remote_project.id or "")
                     if candidate and candidate == remote_target:
                         matched_remote = candidate

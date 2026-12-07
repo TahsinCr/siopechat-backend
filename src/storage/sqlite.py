@@ -35,10 +35,10 @@ def fold_search_text(text: str) -> str:
     return text.replace("İ", "i").casefold().replace("\u0307", "")
 
 
-def _unicode_contains(haystack: Any, needle: Any) -> int:
+def _contains_folded(haystack: Any, needle: Any) -> int:
     if haystack is None or needle is None:
         return 0
-    return 1 if fold_search_text(str(needle)) in fold_search_text(str(haystack)) else 0
+    return 1 if str(needle) in fold_search_text(str(haystack)) else 0
 
 
 class AsyncSQLite:
@@ -91,7 +91,7 @@ class AsyncSQLite:
         )
         try:
             conn.row_factory = sqlite3.Row
-            conn.create_function("unicode_contains", 2, _unicode_contains, deterministic=True)
+            conn.create_function("contains_folded", 2, _contains_folded, deterministic=True)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=5000")

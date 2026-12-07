@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from webaiprovider.errors import RemoteNotFound
+
 from siopechat_backend import (
     AppPaths,
     ArtifactRecord,
@@ -60,6 +62,18 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
                 # Even with limit=None, still-accessible c2 via chats.get must NOT prune
                 await backend.chats.sync_account(acc.key, limit=None)
                 self.assertEqual(len(await backend.chats.get_all_messages(c2.id)), 2)
+
+                async def _missing_while_writing(*_args, **_kwargs):
+                    await backend.chats.save_messages(
+                        c2.id, [MessageRecord("concurrent", c2.id, 3, "user", "keep new write")]
+                    )
+                    raise RemoteNotFound("Missing on provider")
+
+                with patch.object(prov.chats, "get", side_effect=_missing_while_writing):
+                    await backend.chats.sync_account(acc.key, limit=None)
+                self.assertEqual(
+                    (await backend.chats.get_all_messages(c2.id))[-1].text, "keep new write"
+                )
 
                 # Once actually gone from remote provider, limit=None sync prunes c2
                 await asyncio.sleep(0.02)

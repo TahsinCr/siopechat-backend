@@ -11,6 +11,7 @@ from functools import partial
 from typing import Any
 
 from webaiprovider import AsyncChat, AsyncProject, Capability, WebAIProviderType
+from webaiprovider.errors import RemoteNotFound
 
 from ..events import BackendEventDispatcher, EventNames
 from ..paths import AppPaths
@@ -53,21 +54,15 @@ async def fetch_remote_chats(
     if Capability.HISTORY.value not in info.capabilities:
         return []
     provider = await accounts.provider_for(account_key)
-    try:
-        return await provider.chats.list(limit=limit)
-    except TypeError:
-        return await provider.chats.list()
+    return await provider.chats.list(limit=limit)
 
 
 def _is_confirmed_missing_remote(exc: Exception) -> bool:
     """Return True only when `chats.get` definitively reports a missing remote chat."""
-    if isinstance(exc, (LookupError, NotFoundError)):
+    if isinstance(exc, (RemoteNotFound, NotFoundError)):
         return True
     status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
-    if status in (404, 410):
-        return True
-    msg = str(exc).lower()
-    return "not found" in msg or "does not exist" in msg or "404" in msg
+    return status in (404, 410)
 
 
 async def _confirm_missing_remote_chats(
@@ -80,22 +75,16 @@ async def _confirm_missing_remote_chats(
         return set()
     try:
         provider = await accounts.provider_for(account_key)
+        get_chat = provider.chats.get
     except Exception:
         return set()
-    get_fn = getattr(getattr(provider, "chats", None), "get", None)
-    if not callable(get_fn):
-        return {cid for cid, _ in candidates}
 
     confirmed: set[str] = set()
     for cid, remote_id in candidates:
         if not remote_id or remote_id.startswith("branch_"):
-            confirmed.add(cid)
             continue
         try:
-            try:
-                remote_chat = await get_fn(remote_id, metadata_only=True)
-            except TypeError:
-                remote_chat = await get_fn(remote_id)
+            remote_chat = await get_chat(remote_id, metadata_only=True)
         except Exception as exc:
             if _is_confirmed_missing_remote(exc):
                 confirmed.add(cid)
@@ -123,14 +112,14 @@ async def persist_synced_chats_diff(
 
     def _collect_prune_candidates(
         conn: sqlite3.Connection, removed_ids: set[str]
-    ) -> list[tuple[str, str | None]]:
+    ) -> list[sqlite3.Row]:
         if not removed_ids:
             return []
         placeholders = ",".join("?" for _ in removed_ids)
         params = tuple(sorted(removed_ids))
         if prune_archived:
             rows = conn.execute(
-                f"""SELECT id, remote_id FROM chats WHERE id IN ({placeholders})
+                f"""SELECT id, remote_id, project_id, updated_at, synced_at FROM chats WHERE id IN ({placeholders})
                 AND (
                     remote_id IS NOT NULL
                     OR (
@@ -142,18 +131,15 @@ async def persist_synced_chats_diff(
             ).fetchall()
         else:
             rows = conn.execute(
-                f"""SELECT id, remote_id FROM chats WHERE remote_id IS NOT NULL AND id IN ({placeholders})
+                f"""SELECT id, remote_id, project_id, updated_at, synced_at FROM chats WHERE remote_id IS NOT NULL AND id IN ({placeholders})
                 AND NOT EXISTS (SELECT 1 FROM messages WHERE chat_id = chats.id)""",
                 params,
             ).fetchall()
-        return [
-            (str(r["id"]), str(r["remote_id"]) if r["remote_id"] is not None else None)
-            for r in rows
-        ]
+        return rows
 
     def _tx(
         conn: sqlite3.Connection,
-    ) -> tuple[tuple[ChatSummary, ...], bool, tuple[str, ...], list[tuple[str, str | None]]]:
+    ) -> tuple[tuple[ChatSummary, ...], bool, tuple[str, ...], list[sqlite3.Row]]:
         if project_id is not None:
             existing_rows = conn.execute(
                 "SELECT * FROM chats WHERE account_key = ? AND project_id = ?",
@@ -209,10 +195,10 @@ async def persist_synced_chats_diff(
 
         candidates = _collect_prune_candidates(conn, removed_ids)
         pruned_ids: tuple[str, ...] = ()
-        pending_candidates: list[tuple[str, str | None]] = []
+        pending_candidates: list[sqlite3.Row] = []
         if candidates:
             if confirm_prune_fn is None:
-                pruned_ids = tuple(cid for cid, _ in candidates)
+                pruned_ids = tuple(str(row["id"]) for row in candidates)
                 conn.executemany(
                     "DELETE FROM chats WHERE id = ?",
                     ((chat_id,) for chat_id in pruned_ids),
@@ -264,18 +250,26 @@ async def persist_synced_chats_diff(
 
     summaries, changed, pruned_ids, pending_candidates = await db.transaction(_tx)
     if pending_candidates and confirm_prune_fn is not None:
-        confirmed_set = await confirm_prune_fn(pending_candidates)
+        confirmed_set = await confirm_prune_fn(
+            [(str(row["id"]), row["remote_id"]) for row in pending_candidates]
+        )
         if protected_ids_fn is not None:
             confirmed_set -= set(protected_ids_fn())
-        candidate_ids = [cid for cid, _ in pending_candidates if cid in confirmed_set]
-        if candidate_ids:
+        confirmed_rows = [row for row in pending_candidates if row["id"] in confirmed_set]
+        if confirmed_rows:
 
             def _delete_confirmed(conn: sqlite3.Connection) -> tuple[str, ...]:
                 actually_deleted: list[str] = []
-                for cid in candidate_ids:
-                    cur = conn.execute("DELETE FROM chats WHERE id = ?", (cid,))
+                for row in confirmed_rows:
+                    cur = conn.execute(
+                        """
+                        DELETE FROM chats WHERE id = ? AND remote_id IS ? AND project_id IS ?
+                        AND updated_at = ? AND synced_at = ?
+                        """,
+                        tuple(row),
+                    )
                     if cur.rowcount:
-                        actually_deleted.append(cid)
+                        actually_deleted.append(str(row["id"]))
                 return tuple(actually_deleted)
 
             pruned_ids = await db.transaction(_delete_confirmed)
@@ -346,10 +340,7 @@ async def sync_account_diff(
             if not remote_id or not hasattr(project, "chats"):
                 continue
             try:
-                try:
-                    remote_chats = await project.chats.list(limit=limit)
-                except TypeError:
-                    remote_chats = await project.chats.list()
+                remote_chats = await project.chats.list(limit=limit)
                 project_summaries, changed = await persist_synced_chats_diff(
                     db,
                     events,

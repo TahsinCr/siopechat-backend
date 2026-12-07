@@ -34,6 +34,7 @@ from webaiprovider import (
     ThinkingEnd,
 )
 from webaiprovider.accounts import SessionState, SessionStatus
+from webaiprovider.errors import RemoteNotFound
 
 
 @dataclass
@@ -399,7 +400,10 @@ class FakeChatsCollection:
         metadata_only: bool = False,
     ) -> FakeChat:
         del include_projects, metadata_only
-        return self.items[item_id]
+        chat = self.items.get(item_id)
+        if chat is None:
+            raise RemoteNotFound(f"Unknown chat: {item_id}")
+        return chat
 
     async def get_with_responses(
         self,

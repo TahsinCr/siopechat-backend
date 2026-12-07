@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+import sqlite3
+from functools import partial
+from typing import Any, Literal
 
 from ..storage.sqlite import AsyncSQLite, fold_search_text, loads_json
 from ..types import SearchResult, SearchScope
@@ -46,8 +48,8 @@ class SearchService:
         limit_sql = " LIMIT ?" if limit is not None else ""
 
         if scope in ("all", "chats") and chat_id is None:
-            params: list[Any] = [q]
-            where = "unicode_contains(title, ?)"
+            params: list[Any] = [q_folded]
+            where = "contains_folded(title, ?)"
             if account_key is not None:
                 where += " AND account_key = ?"
                 params.append(account_key)
@@ -68,9 +70,12 @@ class SearchService:
                     )
                 )
 
+        if limit is not None and len(results) >= limit:
+            return tuple(results)
+
         if scope in ("all", "projects") and chat_id is None:
-            params = [q, q]
-            where = "(unicode_contains(name, ?) OR unicode_contains(instructions, ?))"
+            params = [q_folded, q_folded]
+            where = "(contains_folded(name, ?) OR contains_folded(instructions, ?))"
             if account_key is not None:
                 where += " AND account_key = ?"
                 params.append(account_key)
@@ -91,9 +96,12 @@ class SearchService:
                     )
                 )
 
+        if limit is not None and len(results) >= limit:
+            return tuple(results[:limit])
+
         if scope in ("all", "messages"):
-            params = [q]
-            where = "unicode_contains(m.text, ?)"
+            params = [q_folded]
+            where = "contains_folded(m.text, ?)"
             if chat_id is not None:
                 where += " AND m.chat_id = ?"
                 params.append(chat_id)
@@ -125,85 +133,89 @@ class SearchService:
                     )
                 )
 
-        if scope in ("all", "artifacts"):
-            params = [q]
-            where = "unicode_contains(m.artifacts_json, ?)"
-            if chat_id is not None:
-                where += " AND m.chat_id = ?"
-                params.append(chat_id)
-            if account_key is not None:
-                where += " AND c.account_key = ?"
-                params.append(account_key)
-            if limit is not None:
-                params.append(limit)
-            rows = await self._db.fetch_all(
-                f"""
-                SELECT m.id, m.chat_id, m.ordinal, m.artifacts_json
-                FROM messages m
-                JOIN chats c ON c.id = m.chat_id
-                WHERE {where}
-                ORDER BY m.created_at DESC{limit_sql}
-                """,
-                params,
+        kinds: tuple[Literal["artifact", "source"], ...] = ("artifact", "source")
+        for kind in kinds:
+            if scope != "all" and scope != f"{kind}s":
+                continue
+            remaining = limit - len(results) if limit is not None else None
+            if remaining is not None and remaining <= 0:
+                break
+            results.extend(
+                await self._db.read(
+                    partial(
+                        _search_references,
+                        kind=kind,
+                        query=q_folded,
+                        chat_id=chat_id,
+                        account_key=account_key,
+                        limit=remaining,
+                    )
+                )
             )
-            for r in rows:
-                for art in loads_json(r["artifacts_json"], default=[]) or []:
-                    name = str(art.get("name") or "")
-                    title = str(art.get("title") or name)
-                    if q_folded in fold_search_text(name) or q_folded in fold_search_text(title):
-                        results.append(
-                            SearchResult(
-                                kind="artifact",
-                                id=str(art.get("id") or name),
-                                title=title or name,
-                                snippet=str(art.get("mime_type") or ""),
-                                chat_id=str(r["chat_id"]),
-                                message_id=str(r["id"]),
-                                ordinal=int(r["ordinal"]),
-                                url=art.get("download_url"),
-                                local_path=art.get("local_path"),
-                            )
-                        )
 
-        if scope in ("all", "sources"):
-            params = [q]
-            where = "unicode_contains(m.sources_json, ?)"
-            if chat_id is not None:
-                where += " AND m.chat_id = ?"
-                params.append(chat_id)
-            if account_key is not None:
-                where += " AND c.account_key = ?"
-                params.append(account_key)
-            if limit is not None:
-                params.append(limit)
-            rows = await self._db.fetch_all(
-                f"""
-                SELECT m.id, m.chat_id, m.ordinal, m.sources_json
-                FROM messages m
-                JOIN chats c ON c.id = m.chat_id
-                WHERE {where}
-                ORDER BY m.created_at DESC{limit_sql}
-                """,
-                params,
+        return tuple(results[:limit])
+
+
+def _search_references(
+    conn: sqlite3.Connection,
+    kind: Literal["artifact", "source"],
+    query: str,
+    *,
+    chat_id: str | None,
+    account_key: str | None,
+    limit: int | None,
+) -> list[SearchResult]:
+    column = "artifacts_json" if kind == "artifact" else "sources_json"
+    where = [f"m.{column} <> '[]'"]
+    params = []
+    if chat_id is not None:
+        where.append("m.chat_id = ?")
+        params.append(chat_id)
+    if account_key is not None:
+        where.append("c.account_key = ?")
+        params.append(account_key)
+    rows = conn.execute(
+        f"""
+        SELECT m.id, m.chat_id, m.ordinal, m.{column}
+        FROM messages m JOIN chats c ON c.id = m.chat_id
+        WHERE {" AND ".join(where)}
+        ORDER BY m.created_at DESC
+        """,
+        params,
+    )
+    results: list[SearchResult] = []
+    for row in rows:
+        for item in loads_json(row[column], default=[]) or []:
+            if kind == "artifact":
+                name = str(item.get("name") or "")
+                title = str(item.get("title") or name)
+                if query not in fold_search_text(name) and query not in fold_search_text(title):
+                    continue
+                url = item.get("download_url")
+                snippet = str(item.get("mime_type") or "")
+                fallback_id = name
+            else:
+                title = str(item.get("title") or "")
+                url = str(item.get("url") or "")
+                text = str(item.get("snippet") or "")
+                if query not in fold_search_text(f"{title} {url} {text}"):
+                    continue
+                title = title or url
+                snippet = _excerpt(text or url, query)
+                fallback_id = url
+            results.append(
+                SearchResult(
+                    kind=kind,
+                    id=str(item.get("id") or fallback_id),
+                    title=title,
+                    snippet=snippet,
+                    chat_id=str(row["chat_id"]),
+                    message_id=str(row["id"]),
+                    ordinal=int(row["ordinal"]),
+                    url=url,
+                    local_path=item.get("local_path") if kind == "artifact" else None,
+                )
             )
-            for r in rows:
-                for src in loads_json(r["sources_json"], default=[]) or []:
-                    title = str(src.get("title") or "")
-                    url = str(src.get("url") or "")
-                    snippet = str(src.get("snippet") or "")
-                    hay = f"{title} {url} {snippet}"
-                    if q_folded in fold_search_text(hay):
-                        results.append(
-                            SearchResult(
-                                kind="source",
-                                id=str(src.get("id") or url),
-                                title=title or url,
-                                snippet=_excerpt(snippet or url, q_folded),
-                                chat_id=str(r["chat_id"]),
-                                message_id=str(r["id"]),
-                                ordinal=int(r["ordinal"]),
-                                url=url,
-                            )
-                        )
-
-        return tuple(results[:limit]) if limit is not None else tuple(results)
+            if limit is not None and len(results) == limit:
+                return results
+    return results

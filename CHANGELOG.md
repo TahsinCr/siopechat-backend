@@ -9,13 +9,20 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Skip redundant count queries for complete chat reads and short windows. Fold Unicode search terms once per query.
+
 ### Fixed
 
+- Require a confirmed missing remote chat before pruning its archive, and preserve chats changed locally while confirmation was pending.
+- Match artifact and source fields after decoding their JSON, then apply the requested result limit.
 - Roll back failed SQLite schema upgrades, release resources when startup fails, and share shutdown across concurrent callers. Cancelling a shutdown waiter leaves cleanup running.
 - Reject malformed settings JSON and non-finite timeout or cache TTL values.
 
 ### Removed
 
+- Remove compatibility retries that called older provider collection signatures after a `TypeError`.
 - Remove automatic relocation of settings, archives, and sessions from legacy XDG directories. The backend opens the configured data directory directly.
 
 ## [1.3.1] - 2026-12-06

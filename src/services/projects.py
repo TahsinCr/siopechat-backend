@@ -29,10 +29,7 @@ async def _list_remote_projects(
     if Capability.PROJECTS.value not in info.capabilities:
         return None
     provider = await accounts.provider_for(account_key)
-    try:
-        return await provider.projects.list(limit=None)
-    except TypeError:
-        return await provider.projects.list()
+    return await provider.projects.list(limit=None)
 
 
 class ProjectsService:
