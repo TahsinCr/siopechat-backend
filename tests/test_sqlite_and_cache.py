@@ -14,12 +14,35 @@ from pathlib import Path
 from siopechat_backend.paths import AppPaths
 from siopechat_backend.storage.cache import BoundedLRUCache, TTLCache
 from siopechat_backend.storage.files import atomic_write_bytes, safe_join, sanitize_filename
-from siopechat_backend.storage.schema import SCHEMA_VERSION
+from siopechat_backend.storage.schema import SCHEMA_VERSION, apply_migrations
 from siopechat_backend.storage.sqlite import AsyncSQLite, dumps_json, loads_json
 from siopechat_backend.types import StorageError
 
 
 class StorageAndCacheTests(unittest.IsolatedAsyncioTestCase):
+    def test_schema_upgrade_rolls_back_on_failure(self) -> None:
+        db = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(db.close)
+
+        def authorizer(action, table, *_):
+            if action == sqlite3.SQLITE_CREATE_TABLE and table == "tags":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        db.set_authorizer(authorizer)
+        with self.assertRaises(sqlite3.DatabaseError):
+            apply_migrations(db)
+        self.assertIsNone(
+            db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        )
+        self.assertIsNone(
+            db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='accounts'"
+            ).fetchone()
+        )
+        db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+        self.assertEqual(apply_migrations(db), SCHEMA_VERSION)
+
     async def test_failed_batch_and_transaction_leave_no_partial_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = await AsyncSQLite(Path(tmp) / "test.sqlite3").open()

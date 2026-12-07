@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import asdict, replace
 from typing import Any
 
@@ -27,14 +28,17 @@ class SettingsService:
         """Load persisted settings from disk or return defaults if absent."""
         async with self._lock:
             path = self._paths.settings_path
-            if not path.exists():
-                self._current = AppSettings()
-                return self._current
-            raw = await asyncio.to_thread(path.read_bytes)
+            try:
+                raw = await asyncio.to_thread(path.read_bytes)
+            except FileNotFoundError:
+                raw = b""
             if not raw.strip():
                 self._current = AppSettings()
                 return self._current
-            data = orjson.loads(raw)
+            try:
+                data = orjson.loads(raw)
+            except orjson.JSONDecodeError as exc:
+                raise ValidationError("Invalid settings payload: malformed JSON") from exc
             if not isinstance(data, dict):
                 raise ValidationError("Invalid settings payload: expected JSON object")
             self._current = AppSettings(
@@ -79,7 +83,7 @@ class SettingsService:
                         raise ValidationError(f"{int_field} must be an integer >= 1")
                     try:
                         coerced_int = int(raw)
-                    except (TypeError, ValueError) as exc:
+                    except (TypeError, ValueError, OverflowError) as exc:
                         raise ValidationError(f"{int_field} must be an integer >= 1") from exc
                     if coerced_int < 1:
                         raise ValidationError(f"{int_field} must be >= 1")
@@ -91,9 +95,9 @@ class SettingsService:
                     raise ValidationError("model_cache_ttl_seconds must be >= 0")
                 try:
                     coerced_ttl = float(raw_ttl)
-                except (TypeError, ValueError) as exc:
+                except (TypeError, ValueError, OverflowError) as exc:
                     raise ValidationError("model_cache_ttl_seconds must be numeric") from exc
-                if coerced_ttl < 0:
+                if not math.isfinite(coerced_ttl) or coerced_ttl < 0:
                     raise ValidationError("model_cache_ttl_seconds must be >= 0")
                 changes["model_cache_ttl_seconds"] = coerced_ttl
 
@@ -103,15 +107,23 @@ class SettingsService:
                     raise ValidationError("tool_timeout_seconds must be >= 1.0")
                 try:
                     coerced_timeout = float(raw_timeout)
-                except (TypeError, ValueError) as exc:
+                except (TypeError, ValueError, OverflowError) as exc:
                     raise ValidationError("tool_timeout_seconds must be numeric") from exc
-                if coerced_timeout < 1.0:
+                if not math.isfinite(coerced_timeout) or coerced_timeout < 1.0:
                     raise ValidationError("tool_timeout_seconds must be >= 1.0")
                 changes["tool_timeout_seconds"] = coerced_timeout
 
             for bool_field in ("auto_sync_chats", "check_updates_on_start"):
                 if bool_field in changes and not isinstance(changes[bool_field], bool):
                     raise ValidationError(f"{bool_field} must be a boolean")
+
+            account_key = changes.get("default_account_key")
+            if account_key is not None and not isinstance(account_key, str):
+                raise ValidationError("default_account_key must be a string or None")
+            if "language" in changes and not isinstance(changes["language"], str):
+                raise ValidationError("language must be a string")
+            if "extra" in changes and not isinstance(changes["extra"], dict):
+                raise ValidationError("extra must be a dictionary")
 
             updated = replace(self._current, **changes)
             payload = orjson.dumps(

@@ -277,15 +277,10 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
             orig_close_sync = db._close_sync
             entered = threading.Event()
             release = threading.Event()
-            called = 0
 
             def _slow_close_sync() -> None:
-                nonlocal called
-                called += 1
-                if called == 1:
-                    entered.set()
-                    release.wait(timeout=2.0)
-                    return
+                entered.set()
+                release.wait(timeout=2.0)
                 orig_close_sync()
 
             with patch.object(db, "_close_sync", _slow_close_sync):
@@ -295,8 +290,6 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await task
                 release.set()
-                self.assertTrue(db.is_open)
-
                 await db.close()
                 self.assertFalse(db.is_open)
                 self.assertIsNone(db._executor)

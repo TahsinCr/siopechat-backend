@@ -89,21 +89,18 @@ _V1_DDL = (
 def apply_migrations(conn: sqlite3.Connection) -> int:
     """Create or migrate the SQLite schema inside a single transaction on the worker thread."""
     conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-    current_version = int(row[0]) if row is not None else 0
-
-    if current_version >= SCHEMA_VERSION:
+    if (current_version := _schema_version(conn)) >= SCHEMA_VERSION:
         return current_version
 
     with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current_version = _schema_version(conn)
+        if current_version >= SCHEMA_VERSION:
+            return current_version
+
         if current_version < 1:
             for statement in _V1_DDL:
                 conn.execute(statement)
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-                ("1",),
-            )
-            current_version = 1
 
         if current_version < 2:
             existing_cols = {
@@ -124,11 +121,6 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
                 )
                 """
             )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-                ("2",),
-            )
-            current_version = 2
 
         if current_version < 3:
             conn.execute(
@@ -140,11 +132,6 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
                 )
                 """
             )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-                ("3",),
-            )
-            current_version = 3
 
         if current_version < 4:
             conn.execute(
@@ -162,11 +149,6 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
                 )
                 """
             )
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-                ("4",),
-            )
-            current_version = 4
 
         if current_version < 5:
             acc_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
@@ -176,10 +158,14 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
                 conn.execute("ALTER TABLE accounts ADD COLUMN auth_browser TEXT")
             if "auth_profile" not in acc_cols:
                 conn.execute("ALTER TABLE accounts ADD COLUMN auth_profile TEXT")
-            conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-                ("5",),
-            )
-            current_version = 5
 
-    return current_version
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
+    return SCHEMA_VERSION
+
+
+def _schema_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    return int(row[0]) if row is not None else 0

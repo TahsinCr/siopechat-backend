@@ -2,16 +2,53 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
-from siopechat_backend import BackendEvent, EventNames, SiopeBackend
+from siopechat_backend import BackendEvent, EventNames, SiopeBackend, ValidationError
 from tests.fakes import FakeProviderRegistry
 
 
 class SettingsAndUpdaterTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalid_startup_settings_and_concurrent_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config" / "config.json"
+            cfg.parent.mkdir()
+            cfg.write_text("{invalid", encoding="utf-8")
+            with self.assertRaisesRegex(ValidationError, "malformed JSON"):
+                await SiopeBackend.open(tmp)
+            self.assertFalse((Path(tmp) / "data" / "siopechat.sqlite3").exists())
+            cfg.unlink()
+            backend = await SiopeBackend.open(tmp)
+            for field in ("model_cache_ttl_seconds", "tool_timeout_seconds"):
+                with self.subTest(field=field), self.assertRaises(ValidationError):
+                    await backend.settings.update(**{field: float("nan")})
+
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def slow_cleanup() -> None:
+                entered.set()
+                await release.wait()
+
+            with patch.object(backend.messages, "close", side_effect=slow_cleanup) as cleanup:
+                first = asyncio.create_task(backend.close())
+                await asyncio.wait_for(entered.wait(), 2)
+                first.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await first
+                second = asyncio.create_task(backend.close())
+                await asyncio.sleep(0)
+                self.assertFalse(second.done())
+                release.set()
+                await asyncio.wait_for(second, 2)
+                cleanup.assert_awaited_once()
+                self.assertFalse(backend.db.is_open)
+
     async def test_settings_persistence_and_updater_methods(self) -> None:
         registry = FakeProviderRegistry()
 

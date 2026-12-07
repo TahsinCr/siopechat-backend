@@ -52,7 +52,7 @@ class AsyncSQLite:
             thread_name_prefix="siopechat-sqlite",
         )
         self._conn: sqlite3.Connection | None = None
-        self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
         self._schema_version = 0
 
     @property
@@ -68,18 +68,20 @@ class AsyncSQLite:
     @property
     def is_open(self) -> bool:
         """Return whether the database connection is open."""
-        return self._conn is not None and not self._closed
+        return self._conn is not None and self._close_task is None
 
     async def open(self) -> AsyncSQLite:
         """Open the SQLite connection on the dedicated worker thread and apply pragmas/schema."""
         if self.is_open:
             return self
-        if self._closed or self._executor is None:
+        if self._close_task is not None or self._executor is None:
             raise StorageError("AsyncSQLite cannot be reopened after close()", code="sqlite_closed")
-        self._schema_version = await self.run(self._open_sync)
+        await self.run(self._open_sync)
         return self
 
-    def _open_sync(self) -> int:
+    def _open_sync(self) -> None:
+        if self._conn is not None:
+            return
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(
             str(self._db_path),
@@ -87,22 +89,25 @@ class AsyncSQLite:
             isolation_level=None,
             check_same_thread=True,
         )
-        conn.row_factory = sqlite3.Row
-        conn.create_function("unicode_contains", 2, _unicode_contains, deterministic=True)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        conn.execute(f"PRAGMA cache_size=-{abs(self._cache_kib)}")
-        conn.execute("PRAGMA foreign_keys=ON")
-        version = apply_migrations(conn)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.create_function("unicode_contains", 2, _unicode_contains, deterministic=True)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute(f"PRAGMA cache_size=-{abs(self._cache_kib)}")
+            conn.execute("PRAGMA foreign_keys=ON")
+            self._schema_version = apply_migrations(conn)
+            ensure_private_file(self._db_path, mode=0o600)
+        except BaseException:
+            conn.close()
+            raise
         self._conn = conn
-        ensure_private_file(self._db_path, mode=0o600)
-        return version
 
     async def run(self, fn: Callable[..., _T], *args: Any) -> _T:
         """Execute a synchronous callable on the dedicated SQLite worker thread."""
-        if self._closed or self._executor is None:
+        if self._close_task is not None or self._executor is None:
             raise StorageError("AsyncSQLite is closed", code="sqlite_closed")
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, fn, *args)
@@ -152,20 +157,19 @@ class AsyncSQLite:
         return await self.run(_tx)
 
     async def close(self) -> None:
-        """Checkpoint WAL, close the SQLite connection on its owning thread, and join the worker."""
-        if self._closed:
-            return
+        """Drain queued SQLite work, checkpoint WAL, and close the owning worker."""
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close(), name="siopechat-sqlite-close")
+        await asyncio.shield(self._close_task)
+
+    async def _close(self) -> None:
         executor = self._executor
         if executor is not None:
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(executor, self._close_sync)
             try:
-                executor.shutdown(wait=True)
+                await asyncio.get_running_loop().run_in_executor(executor, self._close_sync)
             finally:
                 self._executor = None
-                self._closed = True
-        else:
-            self._closed = True
+                executor.shutdown(wait=False)
 
     def _close_sync(self) -> None:
         if self._conn is not None:

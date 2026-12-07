@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Coroutine, Generator
+from contextlib import AsyncExitStack
 from types import TracebackType
 from typing import Any
 
@@ -88,7 +89,7 @@ class SiopeBackend:
         self.search = search
         self.tags = tags
         self.updater = updater
-        self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
 
     @classmethod
     def open(
@@ -107,74 +108,84 @@ class SiopeBackend:
         async def _create() -> SiopeBackend:
             paths = AppPaths.resolve(root, downloads_dir=downloads_dir)
             paths.ensure()
-            events = BackendEventDispatcher()
-            task_scope = AsyncTaskScope(max_pending=128)
-            db = AsyncSQLite(paths.db_path)
-            await db.open()
+            async with AsyncExitStack() as cleanup:
+                db = AsyncSQLite(paths.db_path)
+                cleanup.push_async_callback(db.close)
+                events = BackendEventDispatcher()
+                cleanup.push_async_callback(events.close)
+                task_scope = AsyncTaskScope(max_pending=128)
+                cleanup.push_async_callback(task_scope.aclose)
 
-            settings_service = SettingsService(paths, events)
-            cfg = await settings_service.load()
+                settings_service = SettingsService(paths, events)
+                cfg = await settings_service.load()
+                await db.open()
 
-            effective_max_open = (
-                max_open_chats if max_open_chats is not None else cfg.max_open_chats
-            )
-            effective_window = (
-                history_window_size if history_window_size is not None else cfg.history_window_size
-            )
+                effective_max_open = (
+                    max_open_chats if max_open_chats is not None else cfg.max_open_chats
+                )
+                effective_window = (
+                    history_window_size
+                    if history_window_size is not None
+                    else cfg.history_window_size
+                )
 
-            accounts_service = AccountsService(
-                db,
-                paths,
-                events,
-                provider_factory=provider_factory,
-            )
-            models_service = ModelsService(
-                accounts_service,
-                events,
-                db=db,
-                ttl_seconds=cfg.model_cache_ttl_seconds,
-            )
-            chats_service = ChatsService(
-                db,
-                paths,
-                accounts_service,
-                events,
-                max_open_chats=effective_max_open,
-                default_window_size=effective_window,
-            )
-            messages_service = MessagesService(
-                paths,
-                accounts_service,
-                models_service,
-                chats_service,
-                events,
-                default_tool_timeout=cfg.tool_timeout_seconds,
-            )
-            projects_service = ProjectsService(db, accounts_service, events)
-            downloads_service = DownloadsService(db, paths, chats_service, events)
-            search_service = SearchService(db)
-            tags_service = TagsService(db, events)
-            updater_service = UpdaterService(fetcher=update_fetcher)
+                accounts_service = AccountsService(
+                    db,
+                    paths,
+                    events,
+                    provider_factory=provider_factory,
+                )
+                cleanup.push_async_callback(accounts_service.close)
+                models_service = ModelsService(
+                    accounts_service,
+                    events,
+                    db=db,
+                    ttl_seconds=cfg.model_cache_ttl_seconds,
+                )
+                chats_service = ChatsService(
+                    db,
+                    paths,
+                    accounts_service,
+                    events,
+                    max_open_chats=effective_max_open,
+                    default_window_size=effective_window,
+                )
+                cleanup.push_async_callback(chats_service.close)
+                messages_service = MessagesService(
+                    paths,
+                    accounts_service,
+                    models_service,
+                    chats_service,
+                    events,
+                    default_tool_timeout=cfg.tool_timeout_seconds,
+                )
+                cleanup.push_async_callback(messages_service.close)
+                projects_service = ProjectsService(db, accounts_service, events)
+                downloads_service = DownloadsService(db, paths, chats_service, events)
+                search_service = SearchService(db)
+                tags_service = TagsService(db, events)
+                updater_service = UpdaterService(fetcher=update_fetcher)
 
-            backend = cls(
-                paths=paths,
-                db=db,
-                events=events,
-                task_scope=task_scope,
-                settings=settings_service,
-                accounts=accounts_service,
-                models=models_service,
-                chats=chats_service,
-                messages=messages_service,
-                projects=projects_service,
-                downloads=downloads_service,
-                search=search_service,
-                tags=tags_service,
-                updater=updater_service,
-            )
-            if prepare_accounts:
-                await accounts_service.prepare_enabled()
-            return backend
+                backend = cls(
+                    paths=paths,
+                    db=db,
+                    events=events,
+                    task_scope=task_scope,
+                    settings=settings_service,
+                    accounts=accounts_service,
+                    models=models_service,
+                    chats=chats_service,
+                    messages=messages_service,
+                    projects=projects_service,
+                    downloads=downloads_service,
+                    search=search_service,
+                    tags=tags_service,
+                    updater=updater_service,
+                )
+                if prepare_accounts:
+                    await accounts_service.prepare_enabled()
+                cleanup.pop_all()
+                return backend
 
         return _OpenBackendHandle(_create())
 
@@ -258,13 +269,16 @@ class SiopeBackend:
         return succeeded
 
     async def close(self) -> None:
-        """Deterministically cancel pending tasks, flush SQLite WAL, and release providers."""
-        if self._closed:
-            return
-        self._closed = True
-        await self.messages.close()
-        await self.chats.close()
-        await self.accounts.close()
-        await self._task_scope.aclose()
-        await self.events.close()
-        await self.db.close()
+        """Cancel pending work and release each resource even if one cleanup fails."""
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close(), name="siopechat-backend-close")
+        await asyncio.shield(self._close_task)
+
+    async def _close(self) -> None:
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(self.db.close)
+            cleanup.push_async_callback(self.events.close)
+            cleanup.push_async_callback(self._task_scope.aclose)
+            cleanup.push_async_callback(self.accounts.close)
+            cleanup.push_async_callback(self.chats.close)
+            await self.messages.close()
