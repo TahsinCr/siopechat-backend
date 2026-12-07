@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +45,13 @@ class DownloadsAndPreviewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(truncated_preview.truncated)
                 self.assertEqual(truncated_preview.language, "json")
 
+                unicode_file = backend.paths.downloads_dir / "unicode.txt"
+                unicode_file.write_text("AğB", encoding="utf-8")
+                preview = await backend.downloads.read_preview(unicode_file, max_bytes=2)
+                self.assertTrue(preview.truncated)
+                self.assertFalse(preview.is_binary)
+                self.assertEqual(preview.text, "A")
+
                 bin_file = backend.paths.downloads_dir / "img.bin"
                 bin_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00")
                 bin_preview = await backend.downloads.read_preview(bin_file)
@@ -55,13 +63,24 @@ class DownloadsAndPreviewTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(StorageError):
                     await backend.downloads.read_preview(outside)
 
-                md_path = await backend.downloads.export_chat(chat.id, "markdown")
+                md_path, second = await asyncio.gather(
+                    backend.downloads.export_chat(chat.id, "markdown"),
+                    backend.downloads.export_chat(chat.id, "markdown"),
+                )
+                self.assertNotEqual(md_path, second)
+                self.assertEqual(md_path.read_bytes(), second.read_bytes())
                 json_path = await backend.downloads.export_chat(chat.id, "json")
                 self.assertIn("# Artifacts Demo", md_path.read_text(encoding="utf-8"))
                 self.assertIn("Echo(generate artifact)", json_path.read_text(encoding="utf-8"))
 
                 downloads = await backend.downloads.list_downloads()
-                self.assertEqual(len(downloads), 1)
+                self.assertEqual(downloads, (dl_record,))
+                self.assertEqual(
+                    await backend.downloads.list_downloads(account_key=acc.key, chat_id=chat.id),
+                    downloads,
+                )
+                self.assertEqual(await backend.downloads.list_downloads(chat_id="missing"), ())
+                self.assertEqual(await backend.downloads.list_downloads(account_key="missing"), ())
                 await backend.downloads.remove_download(dl_record.id, delete_file=True)
                 self.assertFalse(Path(dl_record.path).exists())
 

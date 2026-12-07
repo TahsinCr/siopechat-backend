@@ -181,6 +181,21 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
                     await backend.downloads.download_artifact(chat.id, art1)
                 self.assertEqual(set(backend.paths.downloads_dir.iterdir()), before)
 
+                started = asyncio.Event()
+
+                async def _cancelled_download(_target: object) -> bytes:
+                    started.set()
+                    await asyncio.Future()
+                    raise AssertionError("unreachable")
+
+                handle.download = _cancelled_download  # type: ignore[method-assign]
+                pending = asyncio.create_task(backend.downloads.download_artifact(chat.id, art1))
+                await asyncio.wait_for(started.wait(), 2)
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                self.assertEqual(set(backend.paths.downloads_dir.iterdir()), before)
+
     async def test_edit_updates_user_turn_and_retry_places_reply_in_order(self) -> None:
         registry = FakeProviderRegistry()
         with tempfile.TemporaryDirectory() as tmp:

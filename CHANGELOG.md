@@ -17,6 +17,8 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Require a confirmed missing remote chat before pruning its archive, and preserve chats changed locally while confirmation was pending.
 - Match artifact and source fields after decoding their JSON, then apply the requested result limit.
+- Filter download history by account or chat and preserve valid UTF-8 text at preview byte boundaries.
+- Reserve download and export filenames atomically. Cancelled transfers leave no empty files, and removing a failed download entry leaves completed files intact.
 - Roll back failed SQLite schema upgrades, release resources when startup fails, and share shutdown across concurrent callers. Cancelling a shutdown waiter leaves cleanup running.
 - Reject malformed settings JSON and non-finite timeout or cache TTL values.
 

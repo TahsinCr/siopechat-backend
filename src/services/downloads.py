@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import mimetypes
 import os
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +18,6 @@ from ..events import BackendEventDispatcher, EventNames
 from ..paths import AppPaths
 from ..storage.files import (
     atomic_write_bytes,
-    atomic_write_text,
     reserve_unique_path,
     safe_join,
     sanitize_filename,
@@ -24,9 +25,11 @@ from ..storage.files import (
 from ..storage.sqlite import AsyncSQLite
 from ..types import (
     ArtifactRecord,
+    ChatSummary,
     DownloadRecord,
     ExportFormat,
     FilePreview,
+    MessageRecord,
     NotFoundError,
     StorageError,
     UserAttachmentRecord,
@@ -122,9 +125,6 @@ class DownloadsService:
         )
         art_title = str(getattr(artifact, "title", None) or art_name)
         mime_type = str(getattr(artifact, "mime_type", None) or "application/octet-stream")
-        target = await asyncio.to_thread(
-            reserve_unique_path, self._paths.downloads_dir, art_name, mode=0o600
-        )
         download_id = f"dl_{uuid.uuid4().hex[:12]}"
         now = time.time()
 
@@ -152,37 +152,28 @@ class DownloadsService:
                     target_arg = raw_target if raw_target is not None else artifact
                 payload = await handle.download(target_arg)
 
-            await asyncio.to_thread(atomic_write_bytes, target, payload, mode=0o600)
             record = DownloadRecord(
                 id=download_id,
                 account_key=summary.account_key,
                 chat_id=chat_id,
                 title=art_title,
-                name=target.name,
-                path=str(target),
+                name=art_name,
+                path="",
                 mime_type=mime_type,
                 size_bytes=len(payload),
                 state="completed",
                 error=None,
                 created_at=now,
             )
-            await self._persist_download(record)
-            await self._events.emit(
-                EventNames.DOWNLOAD_COMPLETED,
-                account_key=summary.account_key,
-                chat_id=chat_id,
-                data={"download_id": record.id, "size_bytes": record.size_bytes},
-            )
-            return record
+            return await self._save_download(record, payload)
         except Exception as exc:
-            await asyncio.to_thread(target.unlink, True)
             failed = DownloadRecord(
                 id=download_id,
                 account_key=summary.account_key,
                 chat_id=chat_id,
                 title=art_title,
-                name=target.name,
-                path=str(target),
+                name=sanitize_filename(art_name),
+                path="",
                 mime_type=mime_type,
                 size_bytes=0,
                 state="failed",
@@ -196,6 +187,33 @@ class DownloadsService:
                 chat_id=chat_id,
                 data={"download_id": failed.id, "error": str(exc)},
             )
+            raise
+
+    async def _save_download(self, record: DownloadRecord, payload: bytes) -> DownloadRecord:
+        async def commit() -> DownloadRecord:
+            target = await asyncio.to_thread(
+                _write_unique_file, self._paths.downloads_dir, record.name, payload
+            )
+            completed = replace(record, name=target.name, path=str(target))
+            try:
+                await self._persist_download(completed)
+            except Exception:
+                await asyncio.to_thread(target.unlink, missing_ok=True)
+                raise
+            await self._events.emit(
+                EventNames.DOWNLOAD_COMPLETED,
+                account_key=completed.account_key,
+                chat_id=completed.chat_id,
+                data={"download_id": completed.id, "size_bytes": completed.size_bytes},
+            )
+            return completed
+
+        # Once the payload arrives, keep the file and its registry entry in the same outcome.
+        task = asyncio.create_task(commit(), name="siopechat-download-commit")
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
             raise
 
     async def _persist_download(self, record: DownloadRecord) -> None:
@@ -221,12 +239,24 @@ class DownloadsService:
         )
 
     async def list_downloads(
-        self, *, limit: int = 100, offset: int = 0
+        self,
+        *,
+        account_key: str | None = None,
+        chat_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
     ) -> tuple[DownloadRecord, ...]:
-        """Return download history records ordered newest first."""
+        """Return download history ordered newest first after applying optional filters."""
+        filters: list[str] = []
+        params: list[Any] = []
+        for name, value in (("account_key", account_key), ("chat_id", chat_id)):
+            if value is not None:
+                filters.append(f"{name} = ?")
+                params.append(value)
+        where = " WHERE " + " AND ".join(filters) if filters else ""
         rows = await self._db.fetch_all(
-            "SELECT * FROM downloads ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            (max(1, limit), max(0, offset)),
+            f"SELECT * FROM downloads{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (*params, max(1, limit), max(0, offset)),
         )
         return tuple(
             DownloadRecord(
@@ -285,42 +315,29 @@ class DownloadsService:
                 f"Attachment source is not a regular file: {src}", code="invalid_file"
             )
         payload = await asyncio.to_thread(src.read_bytes)
-        target = await asyncio.to_thread(
-            reserve_unique_path, self._paths.downloads_dir, match.name, mode=0o600
-        )
-        try:
-            await asyncio.to_thread(atomic_write_bytes, target, payload, mode=0o600)
-        except Exception:
-            await asyncio.to_thread(target.unlink, True)
-            raise
         record = DownloadRecord(
             id=f"dl_{uuid.uuid4().hex[:12]}",
             account_key=summary.account_key,
             chat_id=chat_id,
             title=match.name,
-            name=target.name,
-            path=str(target),
+            name=match.name,
+            path="",
             mime_type=match.mime_type,
             size_bytes=len(payload),
             state="completed",
             error=None,
             created_at=time.time(),
         )
-        await self._persist_download(record)
-        await self._events.emit(
-            EventNames.DOWNLOAD_COMPLETED,
-            account_key=summary.account_key,
-            chat_id=chat_id,
-            data={"download_id": record.id, "size_bytes": record.size_bytes},
-        )
-        return record
+        return await self._save_download(record, payload)
 
     async def remove_download(self, download_id: str, *, delete_file: bool = False) -> None:
         """Delete a download entry and optionally remove its file if inside managed storage."""
-        row = await self._db.fetch_one("SELECT path FROM downloads WHERE id = ?", (download_id,))
+        row = await self._db.fetch_one(
+            "SELECT path, state FROM downloads WHERE id = ?", (download_id,)
+        )
         if row is None:
             raise NotFoundError(f"Unknown download: {download_id}", code="download_not_found")
-        if delete_file and row["path"]:
+        if delete_file and row["state"] == "completed" and row["path"]:
             candidate = Path(str(row["path"]))
             if candidate.exists():
                 resolved = self._assert_managed_path(candidate)
@@ -356,13 +373,11 @@ class DownloadsService:
         if not resolved.exists() or not resolved.is_file():
             raise NotFoundError(f"Preview target does not exist: {resolved}", code="file_not_found")
 
-        size_bytes = await asyncio.to_thread(lambda: resolved.stat().st_size)
-
-        def _read_slice() -> bytes:
+        def _read_slice() -> tuple[bytes, int]:
             with resolved.open("rb") as handle:
-                return handle.read(max_bytes + 1)
+                return handle.read(max_bytes + 1), os.fstat(handle.fileno()).st_size
 
-        raw = await asyncio.to_thread(_read_slice)
+        raw, size_bytes = await asyncio.to_thread(_read_slice)
         truncated = len(raw) > max_bytes
         chunk = raw[:max_bytes]
 
@@ -384,7 +399,7 @@ class DownloadsService:
             )
 
         try:
-            text = chunk.decode(encoding)
+            text = codecs.getincrementaldecoder(encoding)().decode(chunk, final=not truncated)
             is_binary = False
         except UnicodeDecodeError:
             text = ""
@@ -414,64 +429,76 @@ class DownloadsService:
         ext = "md" if fmt == "markdown" else "json"
         default_name = f"{sanitize_filename(summary.title, fallback='chat')}.{ext}"
 
-        if destination is None:
-            target = safe_join(self._paths.downloads_dir, default_name, unique=True)
-        else:
-            dest_path = Path(destination)
-            if dest_path.is_dir():
-                target = safe_join(dest_path, default_name, unique=True)
-            else:
-                target = safe_join(dest_path.parent, dest_path.name, unique=False)
+        if fmt not in ("json", "markdown"):
+            raise ValidationError(f"Unsupported export format: {fmt}")
 
-        if fmt == "json":
-            payload = {
-                "chat": {
-                    "id": summary.id,
-                    "account_key": summary.account_key,
-                    "title": summary.title,
-                    "project_id": summary.project_id,
-                    "temporary": summary.temporary,
-                },
-                "messages": [
-                    {
-                        "id": m.id,
-                        "ordinal": m.ordinal,
-                        "role": m.role,
-                        "text": m.text,
-                        "model": m.model,
-                        "effort": m.effort,
-                        "sources": [
-                            {"url": s.url, "title": s.title, "cited": s.cited} for s in m.sources
-                        ],
-                        "artifacts": [
-                            {"id": a.id, "name": a.name, "local_path": a.local_path}
-                            for a in m.artifacts
-                        ],
-                    }
-                    for m in messages
-                ],
-            }
-            raw_bytes = orjson.dumps(payload, option=orjson.OPT_INDENT_2)
-            await asyncio.to_thread(atomic_write_bytes, target, raw_bytes, mode=0o600)
-            return target
+        def _export() -> Path:
+            payload = _format_export(summary, messages, fmt)
+            dest_path = Path(destination) if destination is not None else self._paths.downloads_dir
+            if destination is not None and not dest_path.is_dir():
+                target = safe_join(dest_path.parent, dest_path.name)
+                atomic_write_bytes(target, payload, mode=0o600)
+                return target
+            return _write_unique_file(dest_path, default_name, payload)
 
-        if fmt == "markdown":
-            lines = [f"# {summary.title}", ""]
-            for msg in messages:
-                heading = msg.role.capitalize()
-                if msg.model:
-                    heading += f" ({msg.model})"
-                lines.append(f"## {heading}")
-                lines.append("")
-                lines.append(msg.text)
-                if msg.sources:
-                    lines.append("")
-                    lines.append("### Sources")
-                    for src in msg.sources:
-                        label = src.title or src.url
-                        lines.append(f"- [{label}]({src.url})")
-                lines.append("")
-            await asyncio.to_thread(atomic_write_text, target, "\n".join(lines), mode=0o600)
-            return target
+        return await asyncio.to_thread(_export)
 
-        raise ValidationError(f"Unsupported export format: {fmt}")
+
+def _write_unique_file(directory: Path, name: str, payload: bytes) -> Path:
+    target = reserve_unique_path(directory, name)
+    try:
+        return atomic_write_bytes(target, payload, mode=0o600)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+
+
+def _format_export(
+    summary: ChatSummary, messages: tuple[MessageRecord, ...], fmt: ExportFormat
+) -> bytes:
+    if fmt == "json":
+        payload = {
+            "chat": {
+                "id": summary.id,
+                "account_key": summary.account_key,
+                "title": summary.title,
+                "project_id": summary.project_id,
+                "temporary": summary.temporary,
+            },
+            "messages": [
+                {
+                    "id": m.id,
+                    "ordinal": m.ordinal,
+                    "role": m.role,
+                    "text": m.text,
+                    "model": m.model,
+                    "effort": m.effort,
+                    "sources": [
+                        {"url": s.url, "title": s.title, "cited": s.cited} for s in m.sources
+                    ],
+                    "artifacts": [
+                        {"id": a.id, "name": a.name, "local_path": a.local_path}
+                        for a in m.artifacts
+                    ],
+                }
+                for m in messages
+            ],
+        }
+        return orjson.dumps(payload, option=orjson.OPT_INDENT_2)
+
+    lines = [f"# {summary.title}", ""]
+    for msg in messages:
+        heading = msg.role.capitalize()
+        if msg.model:
+            heading += f" ({msg.model})"
+        lines.append(f"## {heading}")
+        lines.append("")
+        lines.append(msg.text)
+        if msg.sources:
+            lines.append("")
+            lines.append("### Sources")
+            for src in msg.sources:
+                label = src.title or src.url
+                lines.append(f"- [{label}]({src.url})")
+        lines.append("")
+    return "\n".join(lines).encode("utf-8")
