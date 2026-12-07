@@ -12,7 +12,6 @@ from flowcoord import AsyncTaskScope
 from webaiprovider import AsyncProject
 
 from .events import BackendEventDispatcher
-from .legacy_migration import migrate_legacy_xdg_paths
 from .paths import AppPaths
 from .services.accounts import AccountsService, ProviderFactory
 from .services.chats import ChatsService
@@ -107,7 +106,6 @@ class SiopeBackend:
 
         async def _create() -> SiopeBackend:
             paths = AppPaths.resolve(root, downloads_dir=downloads_dir)
-            migrate_legacy_xdg_paths(paths)
             paths.ensure()
             events = BackendEventDispatcher()
             task_scope = AsyncTaskScope(max_pending=128)

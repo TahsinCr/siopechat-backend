@@ -77,9 +77,8 @@ class AccountsService:
     def _session_file(self, account_key: str) -> Path:
         raw_name = account_key.replace(":", "__")
         safe_key = sanitize_filename(raw_name, fallback="account")
-        legacy = self._paths.sessions_dir / f"{safe_key}.json"
         if len(raw_name) <= 180 and safe_key == raw_name:
-            return legacy
+            return self._paths.sessions_dir / f"{safe_key}.json"
         digest = hashlib.sha256(account_key.encode("utf-8")).hexdigest()[:12]
         return self._paths.sessions_dir / f"{safe_key[:180]}__{digest}.json"
 

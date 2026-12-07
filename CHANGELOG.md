@@ -9,6 +9,11 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Removed
+
+- Remove automatic relocation of settings, archives, and sessions from legacy XDG directories. The backend opens the configured data directory directly.
+
+
 ## [1.3.1] - 2026-12-06
 
 ### Added

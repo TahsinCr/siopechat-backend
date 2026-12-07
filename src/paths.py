@@ -32,7 +32,7 @@ class AppPaths:
         *,
         downloads_dir: str | os.PathLike[str] | None = None,
     ) -> AppPaths:
-        """Resolve paths from explicit root, SIOPECHAT_* env vars, or OS XDG directories."""
+        """Resolve paths from explicit root, SIOPECHAT_* env vars, or per-user defaults."""
         env_root = os.environ.get("SIOPECHAT_HOME")
         portable_flag = os.environ.get("SIOPECHAT_PORTABLE", "").strip().lower() in {
             "1",
