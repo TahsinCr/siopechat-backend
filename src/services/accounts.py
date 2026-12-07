@@ -54,6 +54,18 @@ def _slugify_label(label: str) -> str:
     return cleaned or "default"
 
 
+def _provenance_key(
+    provider: str,
+    browser: str | None,
+    profile: str | None,
+) -> tuple[str, str, str]:
+    return (
+        provider,
+        (browser or "").strip().lower(),
+        (profile or "").strip().lower(),
+    )
+
+
 class AccountsService:
     """Manages accounts, credential isolation, capabilities, and AsyncWebAIProvider lifetimes."""
 
@@ -521,8 +533,21 @@ class AccountsService:
             existing = await self.list()
             accounts = {acc.key: acc for acc in existing}
             fp_to_key: dict[tuple[str, str], str] = {}
+            provenance_to_key: dict[tuple[str, str, str], str] = {}
+            legacy_browser_to_key: dict[tuple[str, str], str] = {}
             seen_sessions: set[tuple[str, str]] = set()
             for acc in existing:
+                if acc.auth_method == "cookies":
+                    if acc.auth_profile is not None or acc.auth_browser is None:
+                        provenance_to_key.setdefault(
+                            _provenance_key(acc.provider, acc.auth_browser, acc.auth_profile),
+                            acc.key,
+                        )
+                    else:
+                        legacy_browser_to_key.setdefault(
+                            (acc.provider, acc.auth_browser.strip().lower()),
+                            acc.key,
+                        )
                 sfile = self._session_file(acc.key)
                 if sfile.exists():
                     try:
@@ -560,16 +585,33 @@ class AccountsService:
                         if identity in seen_sessions:
                             continue
                         seen_sessions.add(identity)
+                    prov_key = _provenance_key(prov, prof_browser, prof_id)
                     matched_key = fp_to_key.get((prov, fp)) if fp else None
+                    if matched_key is None:
+                        matched_key = provenance_to_key.get(prov_key)
+                    if matched_key is None and prof_browser:
+                        legacy_key = legacy_browser_to_key.get((prov, prof_browser.strip().lower()))
+                        if legacy_key is not None and (
+                            len(target_profiles) == 1
+                            or (prof_id or "").strip().lower() in ("", "default")
+                        ):
+                            matched_key = legacy_key
                     if matched_key is not None:
-                        refreshed = await self._replace_credentials(
-                            accounts[matched_key],
-                            payload,
-                            auth_method="cookies",
-                            auth_browser=prof_browser,
-                            auth_profile=prof_id,
-                        )
+                        try:
+                            refreshed = await self._replace_credentials(
+                                accounts[matched_key],
+                                payload,
+                                auth_method="cookies",
+                                auth_browser=prof_browser,
+                                auth_profile=prof_id,
+                            )
+                        except Exception as exc:
+                            errors.append(f"{prov} ({prof_name}): {exc}")
+                            continue
                         accounts[matched_key] = refreshed
+                        if fp:
+                            fp_to_key[(prov, fp)] = matched_key
+                        provenance_to_key[prov_key] = matched_key
                         updated.append(refreshed)
                         continue
 
@@ -585,18 +627,26 @@ class AccountsService:
                         suffix += 1
                     account_key = f"{prov}:{_slugify_label(candidate_label)}"
                     sfile = self._session_file(account_key)
-                    await asyncio.to_thread(FileCredentialStore(sfile).save, payload)
-                    info = await self._persist_new_account(
-                        account_key=account_key,
-                        provider_name=prov,
-                        label=candidate_label,
-                        default_model=None,
-                        default_effort=None,
-                        auth_method="cookies",
-                        auth_browser=prof_browser,
-                        auth_profile=prof_id,
-                    )
+                    try:
+                        await asyncio.to_thread(FileCredentialStore(sfile).save, payload)
+                        info = await self._persist_new_account(
+                            account_key=account_key,
+                            provider_name=prov,
+                            label=candidate_label,
+                            default_model=None,
+                            default_effort=None,
+                            auth_method="cookies",
+                            auth_browser=prof_browser,
+                            auth_profile=prof_id,
+                        )
+                    except Exception as exc:
+                        await asyncio.to_thread(sfile.unlink, True)
+                        errors.append(f"{prov} ({prof_name}): {exc}")
+                        continue
                     accounts[account_key] = info
+                    if fp:
+                        fp_to_key[(prov, fp)] = account_key
+                    provenance_to_key[prov_key] = account_key
                     added.append(info)
 
         for account in updated:
@@ -876,6 +926,9 @@ class AccountsService:
     ) -> AccountInfo:
         async with self._account_locks.setdefault(current.key, asyncio.Lock()):
             session_file = self._session_file(current.key)
+            previous_raw = (
+                await asyncio.to_thread(session_file.read_bytes) if session_file.exists() else None
+            )
             await asyncio.to_thread(FileCredentialStore(session_file).save, payload)
             existing_provider = self._providers.pop(current.key, None)
             if existing_provider is not None:
@@ -883,19 +936,26 @@ class AccountsService:
             resolved_method = auth_method if auth_method is not None else current.auth_method
             resolved_browser = auth_browser if auth_method is not None else current.auth_browser
             resolved_profile = auth_profile if auth_method is not None else current.auth_profile
-            updated = await self._build_and_store_provider(
-                account_key=current.key,
-                provider_name=current.provider,
-                label=current.label,
-                enabled=current.enabled,
-                active_chat_id=current.active_chat_id,
-                default_model=current.default_model,
-                default_effort=current.default_effort,
-                auth_method=resolved_method,
-                auth_browser=resolved_browser,
-                auth_profile=resolved_profile,
-                open_provider=current.enabled,
-            )
+            try:
+                updated = await self._build_and_store_provider(
+                    account_key=current.key,
+                    provider_name=current.provider,
+                    label=current.label,
+                    enabled=current.enabled,
+                    active_chat_id=current.active_chat_id,
+                    default_model=current.default_model,
+                    default_effort=current.default_effort,
+                    auth_method=resolved_method,
+                    auth_browser=resolved_browser,
+                    auth_profile=resolved_profile,
+                    open_provider=current.enabled,
+                )
+            except Exception:
+                if previous_raw is not None:
+                    await asyncio.to_thread(session_file.write_bytes, previous_raw)
+                else:
+                    await asyncio.to_thread(session_file.unlink, True)
+                raise
             await self._db.execute(
                 """
                 UPDATE accounts

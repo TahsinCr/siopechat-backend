@@ -675,6 +675,163 @@ class BackendAuditRegressionsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(proj_hits[0].kind, "project")
                 self.assertEqual(proj_hits[0].id, proj.id)
 
+    async def test_auth_from_browser_isolates_provider_open_errors_and_dedupes_rotated_profile(
+        self,
+    ) -> None:
+        from types import SimpleNamespace
+
+        from siopechat_backend import BrowserProfileInfo
+
+        registry = FakeProviderRegistry()
+        fail_open_providers: set[str] = {"claude"}
+
+        def _factory(account: object) -> object:
+            prov = registry(account)
+            if account.provider in fail_open_providers:
+                orig_open = prov.open
+
+                async def _failing_open() -> None:
+                    raise RuntimeError("Provider denied access (HTTP 403)")
+
+                prov.open = _failing_open  # type: ignore[method-assign]
+                del orig_open
+            return prov
+
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(tmp, provider_factory=_factory) as backend:
+                profiles = (
+                    BrowserProfileInfo(
+                        browser="brave-origin",
+                        profile_id="Default",
+                        profile_name="Personal",
+                        family="chromium",
+                        cookie_backend="brave",
+                        is_default=True,
+                    ),
+                )
+                token_seq = 0
+
+                def _fake_list_profiles(
+                    browser: str | None = None,
+                ) -> tuple[BrowserProfileInfo, ...]:
+                    del browser
+                    return profiles
+
+                def _fake_from_browser(
+                    prov: str,
+                    *,
+                    browser: str | None = None,
+                    profile: str | None = None,
+                    id: str = "",
+                    name: str = "",
+                ) -> object:
+                    nonlocal token_seq
+                    del browser, id, name
+                    token_seq += 1
+                    if prov == "chatgpt":
+                        payload = {
+                            "headers": {
+                                "Cookie": (
+                                    f"__Secure-next-auth.session-token.0=rot_{profile}_{token_seq}; "
+                                    f"__Secure-next-auth.session-token.1=rot2_{profile}_{token_seq}"
+                                )
+                            },
+                            "url": "https://chatgpt.com",
+                            "version": 1,
+                        }
+                    elif prov == "claude":
+                        payload = {"sessionKey": f"sk-claude-{token_seq}"}
+                    elif prov == "gemini":
+                        payload = {
+                            "__Secure-1PSID": f"psid_{profile}_{token_seq}",
+                            "__Secure-3PSID": f"psid3_{profile}_{token_seq}",
+                        }
+                    else:
+                        payload = {"sso": f"sso_{profile}_{token_seq}"}
+                    return SimpleNamespace(store=lambda: SimpleNamespace(load=lambda: payload))
+
+                with (
+                    patch(
+                        "siopechat_backend.services.accounts.default_browser",
+                        return_value="brave-origin",
+                    ),
+                    patch.object(
+                        backend.accounts, "list_browser_profiles", side_effect=_fake_list_profiles
+                    ),
+                    patch(
+                        "siopechat_backend.services.accounts.WebAIAccount.from_browser",
+                        side_effect=_fake_from_browser,
+                    ),
+                ):
+                    # 1. Claude HTTP 403 during open() must NOT abort Gemini/Grok in /auth (all)
+                    first = await backend.accounts.auth_from_browser("all")
+                    self.assertEqual(
+                        [a.key for a in first["added"]],
+                        ["chatgpt:chatgpt", "gemini:gemini", "grok:grok"],
+                    )
+                    self.assertEqual(first["updated"], [])
+                    self.assertTrue(
+                        any("claude" in err and "403" in err for err in first["errors"])
+                    )
+                    # No orphaned session file left for failed claude
+                    self.assertFalse(backend.accounts._session_file("claude:claude").exists())
+
+                    # 2. Repeated /auth and /auth chatgpt with ROTATED session tokens from the
+                    #    same (browser, profile) must update in place, never create duplicates
+                    second = await backend.accounts.auth_from_browser("all")
+                    self.assertEqual(second["added"], [])
+                    self.assertEqual(
+                        [a.key for a in second["updated"]],
+                        ["chatgpt:chatgpt", "gemini:gemini", "grok:grok"],
+                    )
+
+                    third = await backend.accounts.auth_from_browser("chatgpt")
+                    self.assertEqual(third["added"], [])
+                    self.assertEqual([a.key for a in third["updated"]], ["chatgpt:chatgpt"])
+                    self.assertEqual(
+                        [a.key for a in await backend.accounts.list()],
+                        ["chatgpt:chatgpt", "gemini:gemini", "grok:grok"],
+                    )
+
+                    # 3. A genuinely different browser profile must still be added as a second account
+                    profiles = (
+                        BrowserProfileInfo(
+                            browser="brave-origin",
+                            profile_id="Default",
+                            profile_name="Personal",
+                            family="chromium",
+                            cookie_backend="brave",
+                            is_default=True,
+                        ),
+                        BrowserProfileInfo(
+                            browser="brave-origin",
+                            profile_id="Profile 1",
+                            profile_name="Work",
+                            family="chromium",
+                            cookie_backend="brave",
+                            is_default=False,
+                        ),
+                    )
+                    fourth = await backend.accounts.auth_from_browser("chatgpt")
+                    self.assertEqual([a.key for a in fourth["added"]], ["chatgpt:chatgpt-Work"])
+                    self.assertEqual([a.key for a in fourth["updated"]], ["chatgpt:chatgpt"])
+
+                    # 4. If refreshing an existing account fails open(), previous session file is restored
+                    before_bytes = backend.accounts._session_file("chatgpt:chatgpt").read_bytes()
+                    fail_open_providers.add("chatgpt")
+                    fifth = await backend.accounts.auth_from_browser(
+                        "chatgpt", browser="brave-origin", profile="Default"
+                    )
+                    self.assertEqual(fifth["added"], [])
+                    self.assertEqual(fifth["updated"], [])
+                    self.assertTrue(
+                        any("chatgpt" in err and "403" in err for err in fifth["errors"])
+                    )
+                    self.assertEqual(
+                        backend.accounts._session_file("chatgpt:chatgpt").read_bytes(),
+                        before_bytes,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
