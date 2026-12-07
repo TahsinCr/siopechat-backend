@@ -573,7 +573,7 @@ class ChatsService:
         if only_if_open and self._peek_state(chat_id) is None:
             return
         try:
-            _summary, handle = await self.ensure_handle(chat_id)
+            _summary, handle = await self.ensure_handle(chat_id, fetch_remote=False)
             prep = getattr(handle, "prepare", None)
             if callable(prep):
                 res = prep()
