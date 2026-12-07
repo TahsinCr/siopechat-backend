@@ -7,6 +7,13 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
+## [1.3.4] - 2026-12-07
+
+### Fixed
+
+- Isolate `provider.open()` and persistence errors per `(provider, profile)` in `AccountsService.auth_from_browser()`, removing orphaned session files on failed new imports and restoring previous credentials in `AccountsService._replace_credentials()` on failed refreshes so a single provider error (e.g., HTTP 403) does not abort remaining providers during `/auth`.
+- Match existing cookie-imported accounts by `(provider, auth_browser, auth_profile)` provenance (with legacy `auth_profile=None` browser fallback) in `AccountsService.auth_from_browser()` when session cookie fingerprints rotate, preventing duplicate profile accounts on repeated `/auth` or `/auth <provider>` runs.
+
 ## [1.3.3] - 2026-12-07
 
 ### Fixed
