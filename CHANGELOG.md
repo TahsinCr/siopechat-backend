@@ -7,14 +7,20 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
-## [Unreleased]
+## [1.3.2] - 2026-12-07
+
+### Added
+
+- Add `.github/FUNDING.yml` and `Sponsor` README badges linking to GitHub Sponsors.
 
 ### Changed
 
+- Restructure `README.md`, `README-TR.md`, and `README-RU.md` to match SiopeChat's product-first layout with the SiopeChat ecosystem overview and layered dependency details.
 - Skip redundant count queries for complete chat reads and short windows. Fold Unicode search terms once per query.
 
 ### Fixed
 
+- Skip post-send tail `prepare()` warmups when the chat has already been evicted from L1 RAM and cancel pending prepare tasks on eviction.
 - Coordinate startup and writes when backend processes share a local data directory. Serialize changes to the same chat, keep message ownership intact, and read chat pages from one SQLite snapshot.
 - Keep newer chat and project records when a remote catalog fetch overlaps a local change. Merge concurrent settings and account preference edits, reject duplicate tag creation atomically, and serialize removal of the same download.
 - Require a confirmed missing remote chat before pruning its archive, and preserve chats changed locally while confirmation was pending.
