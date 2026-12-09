@@ -9,6 +9,10 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Changed
+
+- Clarify in `README.md`, `README-TR.md`, and `README-RU.md` scope notes that available models, features, and usage limits depend on your web AI subscription and account tier.
+
 ## [1.3.5] - 2026-12-09
 
 ### Changed

@@ -14,7 +14,7 @@
 
 [SiopeChat][siopechat]’ten ayrıştırılarak [WebAI Provider][webai-provider] (`>=2.2.3,<3`) üzerine kurulmuş bağımsız ve gömülebilir uygulama çekirdeğidir. Ortak SQLite `WAL` arşivi, sınırlı L1 bellek yönetimi, çoklu hesap kimlik doğrulaması, araçlar ve Deep Research destekli canlı akış ile süreçler arası depolama eşgüdümü üzerinde kendi terminal istemcinizi, MCP sunucunuzu, masaüstü uygulamanızı veya otomasyon akışlarınızı geliştirin.
 
-> **Kapsam notu:** SiopeChat Backend, web sohbet oturumları için bağımsız bir kütüphanedir. [WebAI Provider][webai-provider] aracılığıyla mevcut tarayıcı oturumlarınızı kullanır; **resmî geliştirici API anahtarı gerektirmez**. Sağlayıcı web protokolleri önceden haber verilmeksizin değişebilir; bu proje OpenAI, Anthropic, Google veya xAI ile ilişkili değildir.
+> **Kapsam notu:** SiopeChat Backend, web sohbet oturumları için bağımsız bir kütüphanedir. [WebAI Provider][webai-provider] aracılığıyla mevcut tarayıcı oturumlarınızı kullanır; **resmî geliştirici API anahtarı gerektirmez**. Kullanılabilen modeller, özellikler ve kullanım sınırları ilgili web AI aboneliğinize ve hesap düzeyinize göre değişiklik gösterir. Sağlayıcı web protokolleri önceden haber verilmeksizin değişebilir; bu proje OpenAI, Anthropic, Google veya xAI ile ilişkili değildir.
 
 [Öne Çıkan Özellikler][features] · [SiopeChat Ailesi][ecosystem] · [Kurulum][install] · [Hızlı Başlangıç][quickstart] · [Çekirdek Mimari][architecture] · [Geliştirme][development] · [Bağımlılıklar][dependencies]
 

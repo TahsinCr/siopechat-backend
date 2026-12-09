@@ -14,7 +14,7 @@
 
 Extracted from [SiopeChat][siopechat] into an independent, embeddable library powered by [WebAI Provider][webai-provider] (`>=2.2.3,<3`). Build terminal workspaces, MCP servers, desktop clients, or automation workflows on top of a shared SQLite `WAL` archive, strict L1 memory bounds, multi-account authentication, streaming with tools and Deep Research, and cross-process storage coordination.
 
-> **Scope note:** SiopeChat Backend is an independent library for web chat sessions. It uses your existing browser sessions via [WebAI Provider][webai-provider] and requires **no official developer API keys**. Provider web protocols can change without notice; this project is not affiliated with OpenAI, Anthropic, Google, or xAI.
+> **Scope note:** SiopeChat Backend is an independent library for web chat sessions. It uses your existing browser sessions via [WebAI Provider][webai-provider] and requires **no official developer API keys**. Available models, features, and usage limits depend on your web AI subscription and account tier. Provider web protocols can change without notice; this project is not affiliated with OpenAI, Anthropic, Google, or xAI.
 
 [Highlights][features] · [SiopeChat Ecosystem][ecosystem] · [Installation][install] · [Quick Start][quickstart] · [Core Architecture][architecture] · [Development][development] · [Dependencies][dependencies]
 
