@@ -11,9 +11,8 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Measure `tokens_per_second` and `spark` exclusively across active `text` generation intervals using a pause/resume stopwatch in `StreamAccumulator` (`src/services/_stream_agg.py`) and `MessagesService` (`src/services/messages.py`), ignoring `thinking` and `tool` phases even when a stream jumps back and forth between thinking blocks and output text, and removing legacy `bucket_chars`/`gen_start`/`record_delta_rate` accumulators.
 - Add O(1) incremental CJK/Kana/Hangul token estimation (`_count_cjk_chars`) with ASCII fast path in `src/services/_normalize.py` and `StreamPartBuffer` (`src/services/_stream_agg.py`), keeping incremental stream metrics and `estimate_tokens()` in sync across ASCII, code, and CJK text.
-- Stabilize live and final `tokens_per_second` across both bursty batch providers and smooth streams by computing inter-arrival rates after the first non-empty token chunk, using a bounded rolling window for live throughput, and freezing `gen_end_t` before `await op.wait()`.
-- Align sparkline sampling (`record_delta_rate`) with the unified token estimator, apply light EMA smoothing across up to 32 buckets, and skip tiny trailing end-of-stream fragments so charts do not end with artificial near-zero drops.
 
 ## [1.3.4] - 2026-12-07
 

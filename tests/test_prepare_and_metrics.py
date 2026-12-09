@@ -162,28 +162,28 @@ class PrepareAndMetricsTests(unittest.IsolatedAsyncioTestCase):
         clock = iter(
             [
                 10.0,  # __init__
-                12.0,  # mark_gen_start
-                12.0,  # record_delta_rate #1
-                13.0,  # record_delta_rate #2
-                14.0,  # record_delta_rate #3
-                14.02,  # tiny tail record_delta_rate (force=True)
+                12.0,  # record_text_progress #1
+                13.0,  # record_text_progress #2
+                14.0,  # record_text_progress #3
+                14.02,  # tiny tail record_text_progress (force=True)
                 14.02,  # mark_gen_end
                 14.02,  # current_metrics(final=True)
-                14.02,  # _compute_avg_tok_s -> current_metrics
-                16.0,  # simulate slow post-stream op.wait()
-                16.0,  # compute_final_metrics
+                16.0,  # simulate slow post-stream op.wait() (ignored due to frozen gen_end_t)
             ]
         )
-        acc = None
         with patch(
             "siopechat_backend.services._stream_agg.time.monotonic", side_effect=lambda: next(clock)
         ):
             acc = StreamAccumulator("chat_burst", 0, None, None)
             chunk = ("word " * 80).strip()
-            acc.record_delta_rate(acc.upsert_part("a", "text", delta=chunk))
-            acc.record_delta_rate(acc.upsert_part("a", "text", delta=" " + chunk))
-            acc.record_delta_rate(acc.upsert_part("a", "text", delta=" " + chunk))
-            acc.record_delta_rate(acc.upsert_part("a", "text", delta=" ok"), force=True)
+            acc.upsert_part("a", "text", delta=chunk)
+            acc.record_text_progress()
+            acc.upsert_part("a", "text", delta=" " + chunk)
+            acc.record_text_progress()
+            acc.upsert_part("a", "text", delta=" " + chunk)
+            acc.record_text_progress()
+            acc.upsert_part("a", "text", delta=" ok")
+            acc.record_text_progress(force=True)
             acc.mark_gen_end()
             end_m = acc.current_metrics(final=True)
             final_m = acc.compute_final_metrics(end_m.token_count)
@@ -195,6 +195,65 @@ class PrepareAndMetricsTests(unittest.IsolatedAsyncioTestCase):
         # Tiny 2-token trailing end must not emit an artificial ~0 tok/s drop in sparkline
         self.assertTrue(len(final_m.spark) >= 2)
         self.assertGreater(final_m.spark[-1], 40.0)
+
+    def test_interleaved_thinking_and_tool_pauses_do_not_skew_text_tok_s_or_sparkline(
+        self,
+    ) -> None:
+        from unittest.mock import patch
+
+        from siopechat_backend.services._stream_agg import StreamAccumulator
+
+        clock = iter(
+            [
+                0.0,  # __init__
+                0.5,  # begin_thinking #1
+                2.5,  # current_metrics during thinking
+                3.5,  # end_thinking #1 (3.0s thinking)
+                4.0,  # record_text_progress #1 (phase 1 open)
+                5.0,  # record_text_progress #2 (+1.0s active)
+                5.5,  # begin_thinking #2 (pause_text + jump back to think_1)
+                12.5,  # record_text_progress #3 (phase 2 resume; ends thinking #2 -> +7.0s = 10.0s total)
+                13.5,  # record_text_progress #4 (+1.0s active; total active = 2.0s)
+                13.5,  # mark_gen_end
+            ]
+        )
+        with patch(
+            "siopechat_backend.services._stream_agg.time.monotonic", side_effect=lambda: next(clock)
+        ):
+            acc = StreamAccumulator("chat_interleaved", 0, None, None)
+            chunk = ("word " * 80).strip()
+
+            acc.begin_thinking()
+            acc.upsert_part("think_1", "thinking", delta="analyzing step one")
+            during_think = acc.current_metrics()
+            self.assertEqual(during_think.tokens_per_second, 0.0)
+            self.assertEqual(during_think.spark, ())
+            acc.end_thinking()
+
+            acc.upsert_part("answer", "text", delta=chunk)
+            acc.record_text_progress()
+            acc.upsert_part("answer", "text", delta=" " + chunk)
+            acc.record_text_progress()
+
+            # Re-enter thinking (even updating earlier part id) then pause on tool
+            acc.begin_thinking()
+            acc.upsert_part("think_1", "thinking", delta=" revisiting earlier thought")
+            acc.pause_text()
+            acc.upsert_part("tool_1", "tool", text="search result")
+
+            acc.upsert_part("answer", "text", delta=" " + chunk)
+            acc.record_text_progress()
+            acc.upsert_part("answer", "text", delta=" " + chunk)
+            acc.record_text_progress()
+            acc.mark_gen_end()
+            final_m = acc.compute_final_metrics(acc.current_token_count())
+
+        # Only chunks 2 and 4's measured active intervals (2.0s total) count against chunks 2 & 4
+        self.assertGreater(final_m.tokens_per_second, 70.0)
+        self.assertLess(final_m.tokens_per_second, 110.0)
+        self.assertEqual(final_m.thinking_seconds, 10.0)
+        self.assertTrue(len(final_m.spark) >= 2)
+        self.assertGreater(min(final_m.spark), 60.0)
 
 
 if __name__ == "__main__":

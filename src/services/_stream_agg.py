@@ -57,7 +57,7 @@ class StreamPartBuffer:
 
 
 class StreamAccumulator:
-    """Tracks streamed parts, thinking/generation timings, sparkline samples, and media."""
+    """Tracks streamed parts, multi-phase thinking/text timings, sparkline samples, and media."""
 
     def __init__(
         self,
@@ -75,32 +75,59 @@ class StreamAccumulator:
         self.artifacts: list[ArtifactRecord] = []
         self.latest_research: ResearchRecord | None = None
         self.stream_start = time.monotonic()
-        self.gen_start: float | None = None
         self.gen_end_t: float | None = None
-        self.first_token_t: float | None = None
-        self.first_chunk_tokens: int = 0
-        self.last_token_t: float | None = None
-        self.thinking_start: float | None = None
-        self.thinking_elapsed: float | None = None
-        self.last_bucket_t = self.stream_start
-        self.bucket_chars = 0
-        self.bucket_tokens = 0
-        self.prev_total_tokens = 0
+        self.thinking_seconds_total: float = 0.0
+        self._thinking_active_since: float | None = None
+        self.text_active_elapsed: float = 0.0
+        self._text_phase_last_t: float | None = None
+        self._text_resume_tokens: int = 0
+        self._text_tokens_prev: int = 0
         self._rate_window: deque[tuple[float, int]] = deque()
+        self._bucket_active_start: float = 0.0
+        self._bucket_tokens: int = 0
         self._spark_ema: float | None = None
         self._live_tok_ema: float | None = None
         self.spark_samples: list[float] = []
         self.emitted_generation_end = False
 
-    def mark_gen_start(self, now_t: float | None = None) -> None:
-        if self.gen_start is None:
+    def begin_thinking(self, now_t: float | None = None) -> None:
+        ts = time.monotonic() if now_t is None else now_t
+        self.pause_text(ts)
+        if self._thinking_active_since is None:
+            self._thinking_active_since = ts
+
+    def end_thinking(self, now_t: float | None = None) -> None:
+        if self._thinking_active_since is not None:
             ts = time.monotonic() if now_t is None else now_t
-            self.gen_start = ts
-            self.last_bucket_t = ts
+            self.thinking_seconds_total += max(0.0, ts - self._thinking_active_since)
+            self._thinking_active_since = None
+
+    def pause_text(self, now_t: float | None = None) -> None:
+        del now_t
+        if self._text_phase_last_t is not None:
+            self._text_phase_last_t = None
+            self._bucket_active_start = self.text_active_elapsed
+            self._bucket_tokens = 0
+
+    def current_thinking_seconds(self, now_t: float | None = None) -> float | None:
+        if self._thinking_active_since is None and self.thinking_seconds_total <= 0.0:
+            return None
+        total = self.thinking_seconds_total
+        if self._thinking_active_since is not None:
+            ts = time.monotonic() if now_t is None else now_t
+            total += max(0.0, ts - self._thinking_active_since)
+        return total
 
     def mark_gen_end(self, now_t: float | None = None) -> None:
+        ts = time.monotonic() if now_t is None else now_t
         if self.gen_end_t is None:
-            self.gen_end_t = time.monotonic() if now_t is None else now_t
+            self.gen_end_t = ts
+        self.end_thinking(ts)
+        if self._text_phase_last_t is not None:
+            self.text_active_elapsed += max(0.0, ts - self._text_phase_last_t)
+            self._text_phase_last_t = None
+        if self._bucket_tokens > 0:
+            self.record_text_progress(force=True, now_t=ts)
 
     def upsert_part(
         self,
@@ -115,10 +142,7 @@ class StreamAccumulator:
         if part is None:
             part = self.parts[resolved_id] = StreamPartBuffer(kind)
         part.kind = kind
-        added = part.replace(text) if text is not None else part.append(delta or "")
-        if part.chars > 0:
-            self.mark_gen_start()
-        return added
+        return part.replace(text) if text is not None else part.append(delta or "")
 
     def current_token_count(self) -> int:
         chars = words = cjk_chars = 0
@@ -131,28 +155,41 @@ class StreamAccumulator:
                 ends_word = part.ends_word
         return _estimate_tokens_from_counts(chars, words, cjk_chars)
 
-    def _compute_avg_tok_s(self, total_tokens: int, now_t: float, *, final: bool = False) -> float:
-        if total_tokens <= 0:
-            return 0.0
-        end_t = self.gen_end_t if (final and self.gen_end_t is not None) else now_t
-        if self.first_token_t is not None:
-            post_first = total_tokens - self.first_chunk_tokens
-            span = end_t - self.first_token_t
-            if post_first > 0 and span >= 0.25:
-                return post_first / span
-        elapsed = max(0.35, end_t - self.stream_start)
-        if self.thinking_elapsed is not None and elapsed - self.thinking_elapsed >= 0.35:
-            elapsed -= self.thinking_elapsed
-        return total_tokens / max(0.35, elapsed)
+    def current_text_token_count(self) -> int:
+        chars = words = cjk_chars = 0
+        ends_word = False
+        for part in self.parts.values():
+            if part.kind == "text" and part.chars:
+                chars += part.chars
+                words += part.words - int(ends_word and part.starts_word)
+                cjk_chars += part.cjk_chars
+                ends_word = part.ends_word
+        return _estimate_tokens_from_counts(chars, words, cjk_chars)
 
-    def _compute_live_tok_s(self, total_tokens: int, now_t: float) -> float:
-        avg_rate = self._compute_avg_tok_s(total_tokens, now_t, final=False)
-        cutoff = now_t - 2.5
+    def _compute_avg_tok_s(self, text_tokens: int, now_t: float, *, final: bool = False) -> float:
+        if text_tokens <= 0:
+            return 0.0
+        active = self.text_active_elapsed
+        if not final and self._text_phase_last_t is not None:
+            active += max(0.0, now_t - self._text_phase_last_t)
+        measured_tokens = max(0, text_tokens - self._text_resume_tokens)
+        if measured_tokens > 0 and active >= 0.25:
+            return measured_tokens / active
+        end_t = self.gen_end_t if (final and self.gen_end_t is not None) else now_t
+        think_s = self.current_thinking_seconds(end_t) or 0.0
+        elapsed = max(0.35, (end_t - self.stream_start) - think_s)
+        return text_tokens / elapsed
+
+    def _compute_live_tok_s(self, text_tokens: int, now_t: float) -> float:
+        if text_tokens <= 0:
+            return 0.0
+        avg_rate = self._compute_avg_tok_s(text_tokens, now_t, final=False)
+        cutoff = self.text_active_elapsed - 2.5
         while len(self._rate_window) > 2 and self._rate_window[0][0] < cutoff:
             self._rate_window.popleft()
         live_rate = avg_rate
         if len(self._rate_window) >= 2:
-            oldest_t, _oldest_tok = self._rate_window[0]
+            oldest_t, _ = self._rate_window[0]
             w_span = self._rate_window[-1][0] - oldest_t
             if w_span >= 0.4:
                 w_tokens = sum(tok for _, tok in list(self._rate_window)[1:])
@@ -172,71 +209,75 @@ class StreamAccumulator:
         now_t = time.monotonic()
         end_t = self.gen_end_t if (final and self.gen_end_t is not None) else now_t
         duration = max(0.05, end_t - self.stream_start)
-        tok_count = self.current_token_count()
+        total_tok = self.current_token_count()
+        text_tok = self.current_text_token_count()
         tok_s = (
-            self._compute_avg_tok_s(tok_count, now_t, final=True)
+            self._compute_avg_tok_s(text_tok, now_t, final=True)
             if final
-            else self._compute_live_tok_s(tok_count, now_t)
+            else self._compute_live_tok_s(text_tok, now_t)
         )
+        think_s = self.current_thinking_seconds(end_t)
         return MessageMetrics(
             duration_seconds=round(duration, 2),
-            thinking_seconds=round(self.thinking_elapsed, 2)
-            if self.thinking_elapsed is not None
-            else None,
-            token_count=tok_count,
+            thinking_seconds=round(think_s, 2) if think_s is not None else None,
+            token_count=total_tok,
             tokens_per_second=round(tok_s, 1),
             is_token_estimated=True,
             spark=tuple(self.spark_samples),
         )
 
-    def compute_final_metrics(self, final_tokens: int) -> MessageMetrics:
-        """Finalize metrics using frozen generation bounds without post-stream wait skew."""
+    def compute_final_metrics(
+        self, final_total_tokens: int, *, text_tokens: int | None = None
+    ) -> MessageMetrics:
+        """Finalize metrics using active text generation bounds without wait/thinking skew."""
         end_t = self.gen_end_t if self.gen_end_t is not None else time.monotonic()
         duration = max(0.05, end_t - self.stream_start)
-        tok_s = self._compute_avg_tok_s(final_tokens, end_t, final=True)
+        resolved_text_tok = self.current_text_token_count() if text_tokens is None else text_tokens
+        tok_s = self._compute_avg_tok_s(resolved_text_tok, end_t, final=True)
+        think_s = self.current_thinking_seconds(end_t)
         return MessageMetrics(
             duration_seconds=round(duration, 2),
-            thinking_seconds=round(self.thinking_elapsed, 2)
-            if self.thinking_elapsed is not None
-            else None,
-            token_count=final_tokens,
+            thinking_seconds=round(think_s, 2) if think_s is not None else None,
+            token_count=final_total_tokens,
             tokens_per_second=round(tok_s, 1),
             is_token_estimated=True,
             spark=tuple(self.spark_samples),
         )
 
-    def record_delta_rate(self, delta_chars: int = 0, *, force: bool = False) -> None:
-        now_t = time.monotonic()
-        total_tokens = self.current_token_count()
-        delta_tokens = max(0, total_tokens - self.prev_total_tokens)
-        self.prev_total_tokens = total_tokens
+    def record_text_progress(self, *, force: bool = False, now_t: float | None = None) -> None:
+        ts = time.monotonic() if now_t is None else now_t
+        self.end_thinking(ts)
+        text_tokens = self.current_text_token_count()
+        delta_tokens = max(0, text_tokens - self._text_tokens_prev)
+        self._text_tokens_prev = text_tokens
 
         if delta_tokens > 0:
-            self.mark_gen_start(now_t)
-            if self.first_token_t is None:
-                self.first_token_t = now_t
-                self.first_chunk_tokens = delta_tokens
-            self.last_token_t = now_t
-            self._rate_window.append((now_t, delta_tokens))
+            if self._text_phase_last_t is None:
+                # Anchor resume boundary without counting prior thinking/tool gap
+                self._text_phase_last_t = ts
+                self._text_resume_tokens += delta_tokens
+                self._bucket_active_start = self.text_active_elapsed
+            else:
+                self.text_active_elapsed += max(0.0, ts - self._text_phase_last_t)
+                self._text_phase_last_t = ts
+                self._bucket_tokens += delta_tokens
+            self._rate_window.append((self.text_active_elapsed, delta_tokens))
             if len(self._rate_window) > 64:
                 self._rate_window.popleft()
 
-        self.bucket_chars += delta_chars
-        self.bucket_tokens += delta_tokens
-        dt = now_t - self.last_bucket_t
-        should_emit = (dt >= 0.35 and self.bucket_tokens > 0) or (
-            force and self.bucket_tokens >= 4 and dt >= 0.15
+        dt = self.text_active_elapsed - self._bucket_active_start
+        should_emit = (dt >= 0.35 and self._bucket_tokens > 0) or (
+            force and self._bucket_tokens >= 4 and dt >= 0.15
         )
         if should_emit:
-            rate = max(0.0, self.bucket_tokens / max(dt, 0.1))
+            rate = max(0.0, self._bucket_tokens / max(dt, 0.1))
             smoothed = rate if self._spark_ema is None else (0.65 * rate + 0.35 * self._spark_ema)
             self._spark_ema = smoothed
             self.spark_samples.append(round(smoothed, 1))
             if len(self.spark_samples) > 32:
                 del self.spark_samples[:-32]
-            self.last_bucket_t = now_t
-            self.bucket_chars = 0
-            self.bucket_tokens = 0
+            self._bucket_active_start = self.text_active_elapsed
+            self._bucket_tokens = 0
 
     def ordered_parts(self) -> tuple[PartRecord, ...]:
         return tuple(part.snapshot(pid) for pid, part in self.parts.items())

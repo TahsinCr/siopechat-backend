@@ -381,18 +381,14 @@ class MessagesService:
         try:
             async for event in op.stream():
                 if isinstance(event, ThinkingBegin):
-                    if acc.thinking_start is None:
-                        acc.thinking_start = time.monotonic()
+                    acc.begin_thinking()
                     acc.upsert_part(event.part_id, "thinking", text="")
                     yield StreamUpdate(
                         kind="thinking_begin", chat_id=chat_id, part_id=event.part_id
                     )
                 elif isinstance(event, ThinkingDelta):
-                    if acc.thinking_start is None:
-                        acc.thinking_start = time.monotonic()
-                    acc.record_delta_rate(
-                        acc.upsert_part(event.part_id, "thinking", delta=event.delta)
-                    )
+                    acc.begin_thinking()
+                    acc.upsert_part(event.part_id, "thinking", delta=event.delta)
                     m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="thinking_delta",
@@ -405,8 +401,8 @@ class MessagesService:
                         is_token_estimated=m.is_token_estimated,
                     )
                 elif isinstance(event, ThinkingReplace):
-                    added = acc.upsert_part(event.part_id, "thinking", text=event.text)
-                    acc.record_delta_rate(added)
+                    acc.begin_thinking()
+                    acc.upsert_part(event.part_id, "thinking", text=event.text)
                     m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="thinking_replace",
@@ -420,19 +416,15 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, ThinkingEnd):
-                    if acc.thinking_start is not None:
-                        acc.thinking_elapsed = time.monotonic() - acc.thinking_start
-                    added = acc.upsert_part(event.part_id, "thinking", text=event.text)
-                    acc.record_delta_rate(added, force=True)
+                    acc.upsert_part(event.part_id, "thinking", text=event.text)
+                    acc.end_thinking()
                     m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="thinking_end",
                         chat_id=chat_id,
                         part_id=event.part_id,
                         text=event.text,
-                        thinking_seconds=round(acc.thinking_elapsed, 2)
-                        if acc.thinking_elapsed is not None
-                        else None,
+                        thinking_seconds=m.thinking_seconds,
                         duration_seconds=m.duration_seconds,
                         token_count=m.token_count,
                         tokens_per_second=m.tokens_per_second,
@@ -443,8 +435,8 @@ class MessagesService:
                     acc.upsert_part(event.part_id, "text", text="")
                     yield StreamUpdate(kind="text_begin", chat_id=chat_id, part_id=event.part_id)
                 elif isinstance(event, OutputDelta):
-                    added = acc.upsert_part(event.part_id, "text", delta=event.delta)
-                    acc.record_delta_rate(added)
+                    acc.upsert_part(event.part_id, "text", delta=event.delta)
+                    acc.record_text_progress()
                     m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="text_delta",
@@ -458,8 +450,8 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, OutputReplace):
-                    added = acc.upsert_part(event.part_id, "text", text=event.text)
-                    acc.record_delta_rate(added)
+                    acc.upsert_part(event.part_id, "text", text=event.text)
+                    acc.record_text_progress()
                     m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="text_replace",
@@ -473,8 +465,8 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, OutputEnd):
-                    added = acc.upsert_part(event.part_id, "text", text=event.text)
-                    acc.record_delta_rate(added, force=True)
+                    acc.upsert_part(event.part_id, "text", text=event.text)
+                    acc.record_text_progress(force=True)
                     m = acc.current_metrics()
                     yield StreamUpdate(
                         kind="text_end",
@@ -488,6 +480,7 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, ToolEvent):
+                    acc.pause_text()
                     pid = event.part_id or f"tool_{len(acc.parts)}"
                     existing_part = acc.parts.get(pid)
                     compact_text = event.text[:512] if event.text else ""
@@ -549,8 +542,6 @@ class MessagesService:
                     yield StreamUpdate(kind="verification_begin", chat_id=chat_id)
                 elif isinstance(event, GenerationEnd):
                     acc.mark_gen_end()
-                    if acc.bucket_tokens > 0 or acc.bucket_chars > 0:
-                        acc.record_delta_rate(0, force=True)
                     metrics_now = acc.current_metrics(final=True)
                     provisional = acc.build_provisional_record(metrics_now)
                     acc.emitted_generation_end = True
@@ -568,8 +559,6 @@ class MessagesService:
                     )
 
             acc.mark_gen_end()
-            if acc.bucket_tokens > 0 or acc.bucket_chars > 0:
-                acc.record_delta_rate(0, force=True)
             metrics_end = acc.current_metrics(final=True)
             if not acc.emitted_generation_end:
                 provisional = acc.build_provisional_record(metrics_end)
@@ -600,11 +589,12 @@ class MessagesService:
             ordered_parts = acc.ordered_parts()
             if not final_text:
                 final_text = "".join(part.text for part in ordered_parts if part.kind == "text")
-            final_tok = max(
+            final_text_tok = max(
                 estimate_tokens(final_text) if final_text else 0,
-                metrics_end.token_count,
+                acc.current_text_token_count(),
             )
-            final_metrics = acc.compute_final_metrics(final_tok)
+            final_tok = max(final_text_tok, metrics_end.token_count)
+            final_metrics = acc.compute_final_metrics(final_tok, text_tokens=final_text_tok)
             await self._chats._bind_confirmed_chat(chat_id, getattr(final_response, "chat", None))
             if not ordered_parts and final_response is not None:
                 converted = response_pair_to_records(
