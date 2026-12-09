@@ -137,6 +137,65 @@ class PrepareAndMetricsTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.06)
                 self.assertGreaterEqual(fake_chat.prepare_calls, 3)
 
+    def test_cjk_token_estimation_and_incremental_parity(self) -> None:
+        from siopechat_backend.services._stream_agg import StreamAccumulator
+
+        cjk_text = "這是一段用於測試繁體中文標記估算準確度與增量同步一致性的範例文字內容"
+        est = estimate_tokens(cjk_text)
+        self.assertGreaterEqual(est, 20)
+
+        acc = StreamAccumulator("chat_1", 0, None, None)
+        acc.upsert_part("answer", "text", delta=cjk_text[:10])
+        acc.upsert_part("answer", "text", delta=cjk_text[10:])
+        self.assertEqual(acc.current_token_count(), est)
+
+    def test_bursty_and_smooth_streams_report_accurate_average_tok_s_without_tail_drop(
+        self,
+    ) -> None:
+        from unittest.mock import patch
+
+        from siopechat_backend.services._stream_agg import StreamAccumulator
+
+        # Simulated monotonic clock:
+        # t=10.0 init, t=12.0 chunk1 (80 tokens), t=13.0 chunk2 (80 tokens),
+        # t=14.0 chunk3 (80 tokens), t=14.02 tiny 2-token tail + force flush
+        clock = iter(
+            [
+                10.0,  # __init__
+                12.0,  # mark_gen_start
+                12.0,  # record_delta_rate #1
+                13.0,  # record_delta_rate #2
+                14.0,  # record_delta_rate #3
+                14.02,  # tiny tail record_delta_rate (force=True)
+                14.02,  # mark_gen_end
+                14.02,  # current_metrics(final=True)
+                14.02,  # _compute_avg_tok_s -> current_metrics
+                16.0,  # simulate slow post-stream op.wait()
+                16.0,  # compute_final_metrics
+            ]
+        )
+        acc = None
+        with patch(
+            "siopechat_backend.services._stream_agg.time.monotonic", side_effect=lambda: next(clock)
+        ):
+            acc = StreamAccumulator("chat_burst", 0, None, None)
+            chunk = ("word " * 80).strip()
+            acc.record_delta_rate(acc.upsert_part("a", "text", delta=chunk))
+            acc.record_delta_rate(acc.upsert_part("a", "text", delta=" " + chunk))
+            acc.record_delta_rate(acc.upsert_part("a", "text", delta=" " + chunk))
+            acc.record_delta_rate(acc.upsert_part("a", "text", delta=" ok"), force=True)
+            acc.mark_gen_end()
+            end_m = acc.current_metrics(final=True)
+            final_m = acc.compute_final_metrics(end_m.token_count)
+
+        # Inter-arrival rate across 12.0..14.02 (~2s) is ~80-100 tok/s, not inflated or dragged down by op.wait()
+        self.assertGreater(final_m.tokens_per_second, 55.0)
+        self.assertLess(final_m.tokens_per_second, 120.0)
+        self.assertEqual(final_m.tokens_per_second, end_m.tokens_per_second)
+        # Tiny 2-token trailing end must not emit an artificial ~0 tok/s drop in sparkline
+        self.assertTrue(len(final_m.spark) >= 2)
+        self.assertGreater(final_m.spark[-1], 40.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,14 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
+## [Unreleased]
+
+### Fixed
+
+- Add O(1) incremental CJK/Kana/Hangul token estimation (`_count_cjk_chars`) with ASCII fast path in `src/services/_normalize.py` and `StreamPartBuffer` (`src/services/_stream_agg.py`), keeping incremental stream metrics and `estimate_tokens()` in sync across ASCII, code, and CJK text.
+- Stabilize live and final `tokens_per_second` across both bursty batch providers and smooth streams by computing inter-arrival rates after the first non-empty token chunk, using a bounded rolling window for live throughput, and freezing `gen_end_t` before `await op.wait()`.
+- Align sparkline sampling (`record_delta_rate`) with the unified token estimator, apply light EMA smoothing across up to 32 buckets, and skip tiny trailing end-of-stream fragments so charts do not end with artificial near-zero drops.
+
 ## [1.3.4] - 2026-12-07
 
 ### Fixed

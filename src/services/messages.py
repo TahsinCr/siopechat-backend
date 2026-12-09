@@ -41,7 +41,6 @@ from ..events import BackendEventDispatcher, EventNames
 from ..paths import AppPaths
 from ..storage.cache import BoundedLRUCache
 from ..types import (
-    MessageMetrics,
     MessageRecord,
     NotFoundError,
     PartRecord,
@@ -549,9 +548,10 @@ class MessagesService:
                 elif isinstance(event, VerificationBegin):
                     yield StreamUpdate(kind="verification_begin", chat_id=chat_id)
                 elif isinstance(event, GenerationEnd):
-                    if acc.bucket_chars > 0:
+                    acc.mark_gen_end()
+                    if acc.bucket_tokens > 0 or acc.bucket_chars > 0:
                         acc.record_delta_rate(0, force=True)
-                    metrics_now = acc.current_metrics()
+                    metrics_now = acc.current_metrics(final=True)
                     provisional = acc.build_provisional_record(metrics_now)
                     acc.emitted_generation_end = True
                     yield StreamUpdate(
@@ -567,9 +567,10 @@ class MessagesService:
                         metadata={"spark": list(metrics_now.spark)},
                     )
 
-            if acc.bucket_chars > 0:
+            acc.mark_gen_end()
+            if acc.bucket_tokens > 0 or acc.bucket_chars > 0:
                 acc.record_delta_rate(0, force=True)
-            metrics_end = acc.current_metrics()
+            metrics_end = acc.current_metrics(final=True)
             if not acc.emitted_generation_end:
                 provisional = acc.build_provisional_record(metrics_end)
                 yield StreamUpdate(
@@ -599,30 +600,11 @@ class MessagesService:
             ordered_parts = acc.ordered_parts()
             if not final_text:
                 final_text = "".join(part.text for part in ordered_parts if part.kind == "text")
-            end_t = time.monotonic()
             final_tok = max(
                 estimate_tokens(final_text) if final_text else 0,
                 metrics_end.token_count,
             )
-            final_gen_elapsed = max(
-                0.1,
-                (end_t - acc.gen_start)
-                if acc.gen_start is not None
-                else metrics_end.duration_seconds,
-            )
-            final_avg_tok_s = (
-                round(final_tok / final_gen_elapsed, 1)
-                if final_tok > 0
-                else metrics_end.tokens_per_second
-            )
-            final_metrics = MessageMetrics(
-                duration_seconds=metrics_end.duration_seconds,
-                thinking_seconds=metrics_end.thinking_seconds,
-                token_count=final_tok,
-                tokens_per_second=final_avg_tok_s,
-                is_token_estimated=metrics_end.is_token_estimated,
-                spark=metrics_end.spark,
-            )
+            final_metrics = acc.compute_final_metrics(final_tok)
             await self._chats._bind_confirmed_chat(chat_id, getattr(final_response, "chat", None))
             if not ordered_parts and final_response is not None:
                 converted = response_pair_to_records(

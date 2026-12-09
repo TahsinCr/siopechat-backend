@@ -27,17 +27,34 @@ from ..types import (
 )
 
 
+def _count_cjk_chars(text: str) -> int:
+    """Count CJK/Kana/Hangul ideographic characters using an ASCII fast path."""
+    if not text or text.isascii():
+        return 0
+    return sum(
+        1
+        for ch in text
+        if (
+            "\u2e80" <= ch <= "\u9fff"
+            or "\u3040" <= ch <= "\u30ff"
+            or "\uac00" <= ch <= "\ud7af"
+            or "\uff00" <= ch <= "\uffef"
+        )
+    )
+
+
 def estimate_tokens(text: str) -> int:
     """Fast dependency-free token estimator for WebAI streams."""
-    return _estimate_tokens_from_counts(len(text), len(text.split()))
+    return _estimate_tokens_from_counts(len(text), len(text.split()), _count_cjk_chars(text))
 
 
-def _estimate_tokens_from_counts(chars: int, words: int) -> int:
+def _estimate_tokens_from_counts(chars: int, words: int, cjk_chars: int = 0) -> int:
     if not chars:
         return 0
-    char_est = (chars + 3) // 4
-    word_est = int(words * 1.3)
-    return max(1, (char_est + word_est + 1) // 2)
+    non_cjk_chars = max(0, chars - cjk_chars)
+    non_cjk_est = ((non_cjk_chars + 3) // 4 + int(words * 1.3) + 1) // 2 if non_cjk_chars else 0
+    cjk_est = int(round(cjk_chars * 0.85))
+    return max(1, non_cjk_est + cjk_est)
 
 
 def extract_model_and_effort(model_obj: Any) -> tuple[str | None, str | None]:
