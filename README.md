@@ -12,7 +12,7 @@
 
 **Pure-`asyncio`, UI-agnostic Python core for ChatGPT, Gemini, Claude, and Grok web sessions.**
 
-Extracted from [SiopeChat][siopechat] into an independent, embeddable library powered by [WebAI Provider][webai-provider] (`>=2.2.0,<3`). Build terminal workspaces, MCP servers, desktop clients, or automation workflows on top of a shared SQLite `WAL` archive, strict L1 memory bounds, multi-account authentication, streaming with tools and Deep Research, and cross-process storage coordination.
+Extracted from [SiopeChat][siopechat] into an independent, embeddable library powered by [WebAI Provider][webai-provider] (`>=2.2.3,<3`). Build terminal workspaces, MCP servers, desktop clients, or automation workflows on top of a shared SQLite `WAL` archive, strict L1 memory bounds, multi-account authentication, streaming with tools and Deep Research, and cross-process storage coordination.
 
 > **Scope note:** SiopeChat Backend is an independent library for web chat sessions. It uses your existing browser sessions via [WebAI Provider][webai-provider] and requires **no official developer API keys**. Provider web protocols can change without notice; this project is not affiliated with OpenAI, Anthropic, Google, or xAI.
 
@@ -116,7 +116,7 @@ asyncio.run(main())
 
 ## Core Architecture
 
-- **Pure `asyncio` without thread bridges:** Built directly over `AsyncWebAIProvider` facades from `webai-provider>=2.2.0,<3` without duplicating provider single-flight, rate-limit cooldown, or HTTP download policies.
+- **Pure `asyncio` without thread bridges:** Built directly over `AsyncWebAIProvider` facades from `webai-provider>=2.2.3,<3` without duplicating provider single-flight, rate-limit cooldown, or HTTP download policies.
 - **Dedicated Single-Writer `AsyncSQLite`:** Runs SQLite on one dedicated worker thread (`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`) with cross-process lock coordination so database I/O never blocks the caller's event loop and shared data directories stay consistent.
 - **Strict L1 Memory Bounds:** Inactive chats are never kept in RAM (`BoundedLRUCache` + explicit `backend.chats.evict(chat_id)`), and large inline artifacts are offloaded atomically to disk under `data/artifacts/`.
 - **Targeted `flow*` Coordination:** Uses `flowevent` (`AsyncEventBus`), `flowcoord` (`AsyncLatestTaskCoordinator`, `AsyncKeyedConcurrencyLimiter`, `AsyncTaskScope`), and `flowpipeline` (`AsyncPipeline`).

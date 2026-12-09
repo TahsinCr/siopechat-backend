@@ -12,7 +12,7 @@
 
 **ChatGPT, Gemini, Claude ve Grok web oturumları için saf `asyncio`, arayüzden bağımsız Python çekirdek kütüphanesi.**
 
-[SiopeChat][siopechat]’ten ayrıştırılarak [WebAI Provider][webai-provider] (`>=2.2.0,<3`) üzerine kurulmuş bağımsız ve gömülebilir uygulama çekirdeğidir. Ortak SQLite `WAL` arşivi, sınırlı L1 bellek yönetimi, çoklu hesap kimlik doğrulaması, araçlar ve Deep Research destekli canlı akış ile süreçler arası depolama eşgüdümü üzerinde kendi terminal istemcinizi, MCP sunucunuzu, masaüstü uygulamanızı veya otomasyon akışlarınızı geliştirin.
+[SiopeChat][siopechat]’ten ayrıştırılarak [WebAI Provider][webai-provider] (`>=2.2.3,<3`) üzerine kurulmuş bağımsız ve gömülebilir uygulama çekirdeğidir. Ortak SQLite `WAL` arşivi, sınırlı L1 bellek yönetimi, çoklu hesap kimlik doğrulaması, araçlar ve Deep Research destekli canlı akış ile süreçler arası depolama eşgüdümü üzerinde kendi terminal istemcinizi, MCP sunucunuzu, masaüstü uygulamanızı veya otomasyon akışlarınızı geliştirin.
 
 > **Kapsam notu:** SiopeChat Backend, web sohbet oturumları için bağımsız bir kütüphanedir. [WebAI Provider][webai-provider] aracılığıyla mevcut tarayıcı oturumlarınızı kullanır; **resmî geliştirici API anahtarı gerektirmez**. Sağlayıcı web protokolleri önceden haber verilmeksizin değişebilir; bu proje OpenAI, Anthropic, Google veya xAI ile ilişkili değildir.
 
@@ -116,7 +116,7 @@ asyncio.run(main())
 
 ## Çekirdek Mimari
 
-- **İş parçacığı köprüsüz saf `asyncio`:** Sağlayıcı tekil-istek (single-flight), hız sınırı bekleme veya HTTP indirme politikalarını tekrarlamadan doğrudan `webai-provider>=2.2.0,<3` içindeki `AsyncWebAIProvider` cepheleri üzerine kuruludur.
+- **İş parçacığı köprüsüz saf `asyncio`:** Sağlayıcı tekil-istek (single-flight), hız sınırı bekleme veya HTTP indirme politikalarını tekrarlamadan doğrudan `webai-provider>=2.2.3,<3` içindeki `AsyncWebAIProvider` cepheleri üzerine kuruludur.
 - **Adanmış Tek-Yazıcı `AsyncSQLite`:** SQLite’ı tek bir adanmış iş parçacığında (`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`) ve süreçler arası kilit eşgüdümüyle çalıştırarak olay döngüsünü bloklamadan paylaşımlı veri dizinlerinde tutarlılık sağlar.
 - **Sıkı L1 Bellek Sınırları:** Etkin olmayan sohbetler RAM’de tutulmaz (`BoundedLRUCache` + açık `backend.chats.evict(chat_id)`); büyük satır içi artifact’lar `data/artifacts/` altına atomik olarak diske aktarılır.
 - **Odaklı `flow*` Eşgüdümü:** `flowevent` (`AsyncEventBus`), `flowcoord` (`AsyncLatestTaskCoordinator`, `AsyncKeyedConcurrencyLimiter`, `AsyncTaskScope`) ve `flowpipeline` (`AsyncPipeline`) bileşenlerini kullanır.

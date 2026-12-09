@@ -9,6 +9,12 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.3.5] - 2026-12-09
+
+### Changed
+
+- Require `webai-provider>=2.2.3,<3` for updated Gemini `otAQ7b` field 25 model policy parsing (`ViewerRpcs.getUserStatus` GraphQL removal fix).
+
 ### Fixed
 
 - Measure `tokens_per_second` and `spark` exclusively across active `text` generation intervals using a pause/resume stopwatch in `StreamAccumulator` (`src/services/_stream_agg.py`) and `MessagesService` (`src/services/messages.py`), ignoring `thinking` and `tool` phases even when a stream jumps back and forth between thinking blocks and output text, and removing legacy `bucket_chars`/`gen_start`/`record_delta_rate` accumulators.
