@@ -10,6 +10,9 @@ from typing import Any
 from webaiprovider import (
     Artifact,
     ArtifactDiscovered,
+    AudioFormat,
+    AudioInfo,
+    AudioLimits,
     Capability,
     DeepResearchTool,
     EffortRef,
@@ -32,6 +35,8 @@ from webaiprovider import (
     ThinkingBegin,
     ThinkingDelta,
     ThinkingEnd,
+    TranscriptionEvent,
+    TranscriptionResult,
 )
 from webaiprovider.accounts import SessionState, SessionStatus
 from webaiprovider.errors import RemoteNotFound
@@ -460,6 +465,249 @@ class FakeModelsCollection:
         return ModelSelection(model=str(getattr(target, "id", target)), effort=None)
 
 
+class FakeTranscriptionSession:
+    """Offline fake AsyncTranscriptionSession tracking chunks, finish, cancel, and exit."""
+
+    def __init__(
+        self,
+        provider_name: str,
+        *,
+        stream_events: tuple[TranscriptionEvent, ...] = (),
+        result_text: str = "hello from session",
+        send_error: Exception | None = None,
+        finish_error: Exception | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> None:
+        self._provider_name = provider_name
+        self._stream_events = stream_events or (
+            TranscriptionEvent(type="session_started", text=""),
+            TranscriptionEvent(type="partial", text="hello", delta="hello"),
+            TranscriptionEvent(
+                type="final", text=result_text, delta=" from session", is_final=True
+            ),
+        )
+        self._result_text = result_text
+        self._send_error = send_error
+        self._finish_error = finish_error
+        self.options: dict[str, Any] = dict(options or {})
+        self.sent_chunks: list[bytes] = []
+        self.entered = False
+        self.finished = False
+        self.cancelled = False
+        self.exited = False
+
+    async def __aenter__(self) -> FakeTranscriptionSession:
+        self.entered = True
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        del exc_type, exc, tb
+        self.exited = True
+
+    async def send(self, chunk: bytes) -> None:
+        if self._send_error is not None:
+            raise self._send_error
+        self.sent_chunks.append(chunk)
+
+    async def finish(self) -> TranscriptionResult:
+        if self._finish_error is not None:
+            raise self._finish_error
+        self.finished = True
+        total_bytes = sum(len(chunk) for chunk in self.sent_chunks)
+        return TranscriptionResult(
+            text=self._result_text,
+            provider=self._provider_name,
+            language=self.options.get("language") or "en",
+            duration_seconds=round(total_bytes / 32000, 3) if total_bytes else 0.5,
+            events=self._stream_events,
+            metadata={"chunk_count": len(self.sent_chunks)},
+        )
+
+    async def cancel(self) -> None:
+        self.cancelled = True
+
+    async def events(self) -> AsyncIterator[TranscriptionEvent]:
+        for event in self._stream_events:
+            yield event
+
+    def __aiter__(self) -> AsyncIterator[TranscriptionEvent]:
+        return self.events()
+
+
+class FakeAudioCollection:
+    """Offline fake AsyncAudioCollection compatible with AudioService."""
+
+    def __init__(self, provider: FakeAsyncProvider) -> None:
+        self._provider = provider
+        self._limits = AudioLimits(
+            provider=str(provider.provider_type),
+            supported_formats=frozenset(
+                {
+                    AudioFormat.PCM16,
+                    AudioFormat.WAV,
+                    AudioFormat.OGG_VORBIS,
+                    AudioFormat.WEBM_OPUS,
+                }
+            ),
+            default_sample_rate=24000,
+            default_channels=1,
+            max_duration_seconds=300.0,
+            max_bytes=25 * 1024 * 1024,
+            supports_language_hint=True,
+            supports_live_stream=True,
+            supports_conversation_context=True,
+        )
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.sessions: list[FakeTranscriptionSession] = []
+        self.error_to_raise: Exception | None = None
+        self.validate_error: Exception | None = None
+        self.send_error: Exception | None = None
+        self.finish_error: Exception | None = None
+        self.result_text = "transcribed audio text"
+
+    @property
+    def limits(self) -> AudioLimits:
+        return self._limits
+
+    def inspect(
+        self,
+        audio: Any,
+        *,
+        format: AudioFormat | str | None = None,
+        sample_rate: int | None = None,
+        channels: int | None = None,
+    ) -> AudioInfo:
+        fmt = format if isinstance(format, AudioFormat) else AudioFormat.PCM16
+        size = len(audio) if isinstance(audio, (bytes, bytearray)) else 3200
+        return AudioInfo(
+            format=fmt,
+            size_bytes=size,
+            sample_rate=sample_rate or self._limits.default_sample_rate,
+            channels=channels or self._limits.default_channels,
+            sample_width=2,
+            duration_seconds=round(size / 48000, 3),
+        )
+
+    def validate(
+        self,
+        audio: Any,
+        *,
+        format: AudioFormat | str | None = None,
+        sample_rate: int | None = None,
+        channels: int | None = None,
+    ) -> AudioInfo:
+        if self.validate_error is not None:
+            raise self.validate_error
+        return self.inspect(audio, format=format, sample_rate=sample_rate, channels=channels)
+
+    async def transcribe(
+        self,
+        audio: Any,
+        *,
+        language: str | None = None,
+        format: AudioFormat | str | None = None,
+        sample_rate: int | None = None,
+        channels: int | None = None,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> TranscriptionResult:
+        del audio
+        self.calls.append(
+            (
+                "transcribe",
+                {
+                    "language": language,
+                    "format": format,
+                    "sample_rate": sample_rate,
+                    "channels": channels,
+                    "timeout": timeout,
+                    **options,
+                },
+            )
+        )
+        if self.error_to_raise is not None:
+            raise self.error_to_raise
+        return TranscriptionResult(
+            text=self.result_text,
+            provider=str(self._provider.provider_type),
+            language=language or "en",
+            duration_seconds=1.25,
+            events=(TranscriptionEvent(type="final", text=self.result_text, is_final=True),),
+            metadata={},
+        )
+
+    async def transcribe_stream(
+        self,
+        chunks: Any,
+        *,
+        language: str | None = None,
+        format: AudioFormat | str = AudioFormat.PCM16,
+        sample_rate: int | None = None,
+        channels: int = 1,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> AsyncIterator[TranscriptionEvent]:
+        self.calls.append(
+            (
+                "transcribe_stream",
+                {
+                    "language": language,
+                    "format": format,
+                    "sample_rate": sample_rate,
+                    "channels": channels,
+                    "timeout": timeout,
+                    **options,
+                },
+            )
+        )
+        if hasattr(chunks, "__aiter__"):
+            async for _ in chunks:
+                pass
+        else:
+            for _ in chunks:
+                pass
+        if self.error_to_raise is not None:
+            raise self.error_to_raise
+        yield TranscriptionEvent(type="partial", text="hello", delta="hello")
+        yield TranscriptionEvent(
+            type="final",
+            text=self.result_text,
+            delta=" world",
+            is_final=True,
+        )
+
+    def session(
+        self,
+        *,
+        language: str | None = None,
+        format: AudioFormat | str = AudioFormat.PCM16,
+        sample_rate: int | None = None,
+        channels: int = 1,
+        timeout: float | None = None,
+        **options: Any,
+    ) -> FakeTranscriptionSession:
+        merged = {
+            "language": language,
+            "format": format,
+            "sample_rate": sample_rate,
+            "channels": channels,
+            "timeout": timeout,
+            **options,
+        }
+        self.calls.append(("session", merged))
+        if self.error_to_raise is not None:
+            raise self.error_to_raise
+        sess = FakeTranscriptionSession(
+            str(self._provider.provider_type),
+            result_text=self.result_text,
+            send_error=self.send_error,
+            finish_error=self.finish_error,
+            options=merged,
+        )
+        self.sessions.append(sess)
+        return sess
+
+
 class FakeAsyncProvider:
     """Drop-in async fake compatible with SiopeBackend's provider_factory hook."""
 
@@ -485,6 +733,7 @@ class FakeAsyncProvider:
         self.models = FakeModelsCollection(str(account.provider))
         self.chats = FakeChatsCollection(self)
         self.projects = FakeProjectsCollection()
+        self.audio = FakeAudioCollection(self)
         self.session_state = SessionState.AUTHENTICATED
 
     async def open(self) -> FakeAsyncProvider:

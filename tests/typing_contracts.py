@@ -6,12 +6,16 @@ from siopechat_backend import (
     AccountInfo,
     AppSettings,
     ArtifactRecord,
+    AudioFormat,
+    AudioInfo,
+    AudioLimits,
     BrowserProfileInfo,
     ChatPage,
     ChatSummary,
     ChatWindow,
     DownloadRecord,
     FilePreview,
+    ManagedAudioSession,
     MessageMetrics,
     MessageRecord,
     ModelInfo,
@@ -20,6 +24,8 @@ from siopechat_backend import (
     SiopeBackend,
     StreamUpdate,
     TagRecord,
+    TranscriptionEvent,
+    TranscriptionResult,
     UpdateInfo,
     UserAttachmentRecord,
     WebAIProviderType,
@@ -58,4 +64,37 @@ async def verify_contracts() -> None:
                     _ = (preview.language, metrics, u_atts)
 
         upd_info: UpdateInfo = await backend.updater.check_update(current_version="0.1.0")
-        _ = (settings, accounts, profiles, models, page, window, proj, tag, hits, upd_info)
+
+        can_transcribe: bool = await backend.audio.supports_transcription(acc.key)
+        limits: AudioLimits = await backend.audio.get_limits(acc.key)
+        audio_info: AudioInfo = await backend.audio.validate(
+            acc.key, b"\x00\x01" * 400, format=AudioFormat.PCM16
+        )
+        tr_result: TranscriptionResult = await backend.audio.transcribe(
+            acc.key, b"\x00\x01" * 400, chat_id=chat.id
+        )
+        async for tr_ev in backend.audio.transcribe_stream(acc.key, [b"\x00\x01"]):
+            ev_typed: TranscriptionEvent = tr_ev
+            _ = ev_typed.text
+        session_cm: ManagedAudioSession = backend.audio.session(acc.key, chat_id=chat.id)
+        async with session_cm as sess:
+            await sess.send(b"\x00\x01")
+            sess_res: TranscriptionResult = await sess.finish()
+            _ = sess_res.text
+
+        _ = (
+            settings,
+            accounts,
+            profiles,
+            models,
+            page,
+            window,
+            proj,
+            tag,
+            hits,
+            upd_info,
+            can_transcribe,
+            limits,
+            audio_info,
+            tr_result,
+        )
