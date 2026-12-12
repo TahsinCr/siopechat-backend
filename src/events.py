@@ -28,6 +28,10 @@ class EventNames:
     PROJECT_UPDATED = "project.updated"
     DOWNLOAD_COMPLETED = "download.completed"
     DOWNLOAD_FAILED = "download.failed"
+    AUDIO_STARTED = "audio.started"
+    AUDIO_COMPLETED = "audio.completed"
+    AUDIO_CANCELLED = "audio.cancelled"
+    AUDIO_FAILED = "audio.failed"
 
 
 _FORBIDDEN_FIELDS = frozenset(
@@ -43,6 +47,10 @@ _FORBIDDEN_FIELDS = frozenset(
         "raw_body",
         "message_text",
         "prompt",
+        "transcript",
+        "audio_bytes",
+        "audio_data",
+        "pcm",
     }
 )
 

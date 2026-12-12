@@ -6,6 +6,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from webaiprovider import (
+    AudioFormat,
+    AudioInfo,
+    AudioLimits,
+    AudioSource,
+    TranscriptionEvent,
+    TranscriptionResult,
+)
+
 RoleLiteral = Literal["user", "assistant", "system", "tool"]
 PartKind = Literal["thinking", "text", "tool"]
 DownloadState = Literal["pending", "downloading", "completed", "failed"]
@@ -101,6 +110,22 @@ class StorageError(BackendError):
 
     def __init__(self, message: str, *, code: str = "storage_error") -> None:
         BackendError.__init__(self, message, code=code)
+
+
+class AudioError(BackendError):
+    """Raised when audio transcription or streaming dictation fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "audio_error",
+        provider: str | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        BackendError.__init__(self, message, code=code)
+        self.provider = provider
+        self.retry_after = retry_after
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,3 +459,49 @@ def coerce_tuple(items: Sequence[Any] | None) -> tuple[Any, ...]:
     if not items:
         return ()
     return tuple(items)
+
+
+__all__ = [
+    "AccountAuthError",
+    "AccountInfo",
+    "AppSettings",
+    "ArtifactRecord",
+    "AudioError",
+    "AudioFormat",
+    "AudioInfo",
+    "AudioLimits",
+    "AudioSource",
+    "BackendError",
+    "BrowserProfileInfo",
+    "ChatPage",
+    "ChatSummary",
+    "ChatWindow",
+    "DownloadRecord",
+    "DuplicateSessionError",
+    "EffortOption",
+    "ExportFormat",
+    "FilePreview",
+    "MessageMetrics",
+    "MessageRecord",
+    "ModelInfo",
+    "NotFoundError",
+    "PartRecord",
+    "ProjectAttachmentRecord",
+    "ProjectRecord",
+    "ResearchRecord",
+    "RoleLiteral",
+    "SearchResult",
+    "SourceRecord",
+    "StorageError",
+    "StreamEventKind",
+    "StreamUpdate",
+    "TagRecord",
+    "TranscriptionEvent",
+    "TranscriptionResult",
+    "UnsupportedFeatureError",
+    "UpdateInfo",
+    "UpdateMethod",
+    "UserAttachmentRecord",
+    "ValidationError",
+    "coerce_tuple",
+]

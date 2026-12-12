@@ -1,6 +1,7 @@
 """Async service modules backing SiopeBackend."""
 
 from .accounts import AccountsService
+from .audio import AudioService, ManagedAudioSession
 from .chats import ChatsService
 from .downloads import DownloadsService
 from .messages import MessagesService
@@ -13,8 +14,10 @@ from .updater import UpdaterService
 
 __all__ = [
     "AccountsService",
+    "AudioService",
     "ChatsService",
     "DownloadsService",
+    "ManagedAudioSession",
     "MessagesService",
     "ModelsService",
     "ProjectsService",

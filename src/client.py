@@ -15,6 +15,7 @@ from webaiprovider import AsyncProject
 from .events import BackendEventDispatcher
 from .paths import AppPaths
 from .services.accounts import AccountsService, ProviderFactory
+from .services.audio import AudioService
 from .services.chats import ChatsService
 from .services.downloads import DownloadsService
 from .services.messages import MessagesService
@@ -69,6 +70,7 @@ class SiopeBackend:
         models: ModelsService,
         chats: ChatsService,
         messages: MessagesService,
+        audio: AudioService,
         projects: ProjectsService,
         downloads: DownloadsService,
         search: SearchService,
@@ -84,6 +86,7 @@ class SiopeBackend:
         self.models = models
         self.chats = chats
         self.messages = messages
+        self.audio = audio
         self.projects = projects
         self.downloads = downloads
         self.search = search
@@ -160,6 +163,8 @@ class SiopeBackend:
                     default_tool_timeout=cfg.tool_timeout_seconds,
                 )
                 cleanup.push_async_callback(messages_service.close)
+                audio_service = AudioService(accounts_service, chats_service, events)
+                cleanup.push_async_callback(audio_service.close)
                 projects_service = ProjectsService(db, accounts_service, events)
                 downloads_service = DownloadsService(db, paths, chats_service, events)
                 search_service = SearchService(db)
@@ -176,6 +181,7 @@ class SiopeBackend:
                     models=models_service,
                     chats=chats_service,
                     messages=messages_service,
+                    audio=audio_service,
                     projects=projects_service,
                     downloads=downloads_service,
                     search=search_service,
@@ -281,4 +287,5 @@ class SiopeBackend:
             cleanup.push_async_callback(self._task_scope.aclose)
             cleanup.push_async_callback(self.accounts.close)
             cleanup.push_async_callback(self.chats.close)
+            cleanup.push_async_callback(self.audio.close)
             await self.messages.close()
