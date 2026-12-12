@@ -9,8 +9,18 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-12
+
+### Added
+
+- Add `AudioService` (`SiopeBackend.audio`) and `ManagedAudioSession` in `src/services/audio.py` exposing `supports_transcription()`, `get_limits()`, `inspect()`, `validate()`, `transcribe()`, `transcribe_stream()`, `session()`, `active_count()`, and `cancel_active()` with zero audio/microphone hardware dependencies.
+- Add `AudioError` and re-export `AudioFormat`, `AudioInfo`, `AudioLimits`, `AudioSource`, `TranscriptionEvent`, and `TranscriptionResult` from `siopechat_backend` (`src/types.py`, `src/__init__.py`).
+- Add metadata-only `EventNames` (`audio.started`, `audio.completed`, `audio.cancelled`, `audio.failed`) and extend `_FORBIDDEN_FIELDS` in `src/events.py` with `"transcript"`, `"audio_bytes"`, `"audio_data"`, and `"pcm"` so speech content and raw audio bytes never reach the event bus.
+- Forward optional `chat_id` context to `conversation_id` when supported by provider `AudioLimits`, cancel open `ManagedAudioSession` instances automatically during `SiopeBackend.close()`, and cover the audio layer with offline unit tests (`tests/test_audio.py`), fake provider doubles (`tests/fakes.py`), and Pyright contracts (`tests/typing_contracts.py`).
+
 ### Changed
 
+- Require `webai-provider>=2.3.0,<3` in `pyproject.toml` and update documentation (`README*.md`, `docs/{en,tr}/README.md`, `docs/{en,tr}/api-reference.md`) for `backend.audio`.
 - Clarify in `README.md`, `README-TR.md`, and `README-RU.md` scope notes that available models, features, and usage limits depend on your web AI subscription and account tier.
 
 ## [1.3.5] - 2026-12-09
