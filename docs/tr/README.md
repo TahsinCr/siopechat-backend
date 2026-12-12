@@ -16,6 +16,7 @@
 3. **Tek-Thread `AsyncSQLite`:** Tüm SQLite işlemleri tek adanmış worker thread üzerinde, `WAL`, `synchronous=NORMAL`, `cache_size=-8000` ve `orjson` ile olay döngüsünü bloklamadan yürütülür.
 4. **Tekrardan Kaçınma:** Oturum/katalog `AsyncSingleFlight` birleştirmesi, rate-limit yönetimi ve SSRF korumalı `AsyncChat.download()` doğrudan `webaiprovider` üzerinden kullanılır.
 5. **Disk Offload ve Güvenli Önizleme:** Inline büyük artifact içerikleri `data/artifacts/` altına atomik yazılır; `downloads.read_preview()` kod, JSON, Markdown ve metin dosyalarını 512 KiB sınırıyla önizler.
+6. **Donanımsız Konuşmadan Metne (`backend.audio`):** Ses/mikrofon donanım bağımlılığı olmadan `provider.audio` üzerinde `transcribe()`, `transcribe_stream()` ve yaşam döngüsü yönetilen `ManagedAudioSession` oturumları sunarak backend'i işletim sisteminden bağımsız tutar.
 
 ## Ortak veri dizini kullanımı
 

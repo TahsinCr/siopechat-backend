@@ -12,7 +12,7 @@
 
 **Pure-`asyncio`, UI-agnostic Python core for ChatGPT, Gemini, Claude, and Grok web sessions.**
 
-Extracted from [SiopeChat][siopechat] into an independent, embeddable library powered by [WebAI Provider][webai-provider] (`>=2.2.3,<3`). Build terminal workspaces, MCP servers, desktop clients, or automation workflows on top of a shared SQLite `WAL` archive, strict L1 memory bounds, multi-account authentication, streaming with tools and Deep Research, and cross-process storage coordination.
+Extracted from [SiopeChat][siopechat] into an independent, embeddable library powered by [WebAI Provider][webai-provider] (`>=2.3.0,<3`). Build terminal workspaces, MCP servers, desktop clients, or automation workflows on top of a shared SQLite `WAL` archive, strict L1 memory bounds, multi-account authentication, streaming with tools, Deep Research, and speech-to-text audio transcription, and cross-process storage coordination.
 
 > **Scope note:** SiopeChat Backend is an independent library for web chat sessions. It uses your existing browser sessions via [WebAI Provider][webai-provider] and requires **no official developer API keys**. Available models, features, and usage limits depend on your web AI subscription and account tier. Provider web protocols can change without notice; this project is not affiliated with OpenAI, Anthropic, Google, or xAI.
 
@@ -110,17 +110,18 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-> See the [Architecture Guide][docs] and [`SiopeBackend` Async API Reference][api-docs] for the full service surface (`accounts`, `chats`, `messages`, `projects`, `downloads`, `search`, `tags`, `settings`, `updater`).
+> See the [Architecture Guide][docs] and [`SiopeBackend` Async API Reference][api-docs] for the full service surface (`accounts`, `chats`, `messages`, `audio`, `projects`, `downloads`, `search`, `tags`, `settings`, `updater`).
 
 ---
 
 ## Core Architecture
 
-- **Pure `asyncio` without thread bridges:** Built directly over `AsyncWebAIProvider` facades from `webai-provider>=2.2.3,<3` without duplicating provider single-flight, rate-limit cooldown, or HTTP download policies.
+- **Pure `asyncio` without thread bridges:** Built directly over `AsyncWebAIProvider` facades from `webai-provider>=2.3.0,<3` without duplicating provider single-flight, rate-limit cooldown, audio limits, or HTTP download policies.
 - **Dedicated Single-Writer `AsyncSQLite`:** Runs SQLite on one dedicated worker thread (`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`) with cross-process lock coordination so database I/O never blocks the caller's event loop and shared data directories stay consistent.
 - **Strict L1 Memory Bounds:** Inactive chats are never kept in RAM (`BoundedLRUCache` + explicit `backend.chats.evict(chat_id)`), and large inline artifacts are offloaded atomically to disk under `data/artifacts/`.
 - **Targeted `flow*` Coordination:** Uses `flowevent` (`AsyncEventBus`), `flowcoord` (`AsyncLatestTaskCoordinator`, `AsyncKeyedConcurrencyLimiter`, `AsyncTaskScope`), and `flowpipeline` (`AsyncPipeline`).
 - **Downloads & Terminal Preview:** Reuses `chat.download(artifact)` for remote files and atomic disk storage for inline artifacts, plus safe UTF-8/binary `read_preview()` for code, JSON, Markdown, and text files.
+- **Hardware-Free Speech-to-Text (`backend.audio`):** Provides `transcribe()`, `transcribe_stream()`, and lifecycle-managed `ManagedAudioSession` sessions without microphone hardware dependencies so the library stays pure-`asyncio` and OS-independent.
 - **Install-Aware Update Checks:** Detects install method (`SIOPECHAT_INSTALL_METHOD` or runtime heuristics) and exposes non-blocking PyPI version checks for downstream apps.
 
 ---

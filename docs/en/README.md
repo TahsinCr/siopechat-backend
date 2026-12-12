@@ -16,6 +16,7 @@
 3. **Single-Worker `AsyncSQLite`:** All SQLite reads/writes run on one dedicated background thread with `WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`, and owner-only permissions.
 4. **No `webaiprovider` duplication:** Relies directly on `webaiprovider`'s `AsyncSingleFlight` session/model caching, rate-limit handling, and SSRF-safe `AsyncChat.download()`.
 5. **Inline Payload Offloading & Previews:** Large inline artifacts write atomically to `data/artifacts/`, while `downloads.read_preview()` inspects code, JSON, Markdown, and plain text files safely within a 512 KiB bound.
+6. **Hardware-Free Speech-to-Text (`backend.audio`):** Exposes `transcribe()`, `transcribe_stream()`, and lifecycle-tracked `ManagedAudioSession` sessions over `provider.audio` without audio/microphone hardware dependencies, keeping the backend OS-independent.
 
 ## Sharing a data directory
 
