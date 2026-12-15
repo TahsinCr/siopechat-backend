@@ -615,11 +615,11 @@ wheels = [
 
 [[package]]
 name = "flowpipeline"
-version = "1.0.0"
+version = "1.1.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a8/49/49828cc644f4a55053eb476fcdc2390cf05c8b864778600e52f1f50039b6/flowpipeline-1.0.0.tar.gz", hash = "sha256:ea2ec01ac1432a81f3a6d0b6f61e02327c91ef20dc42158f9e225de033882147", size = 31213, upload-time = "2026-11-23T20:23:37.01Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ae/6b/c0e531c4fb438808c2ca3fb09f8476a3429df1b76eff587d6dd784ba91a5/flowpipeline-1.1.0.tar.gz", hash = "sha256:3d7c51de1b1d95947b63a3b67d95d8089f36fc40f669d572ce27046b0c8c92f3", size = 34150, upload-time = "2026-12-07T17:05:26.734Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c2/2e/e4461abb421a24a8b147fca13270fb75ac3d396b25b31d98b2907f4ba9a9/flowpipeline-1.0.0-py3-none-any.whl", hash = "sha256:30f86b71a1d64fd040577b074f5a58c60f9c0bce756877d03bfbbf0eee2aba14", size = 19486, upload-time = "2026-11-23T20:23:35.916Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/a2/3dcc9f2976477d0e1275ec6697a630411c3fb33edfded6390671793b9ecf/flowpipeline-1.1.0-py3-none-any.whl", hash = "sha256:673646794baa86107eab423595dc3cfba1cb887f89b7dbb5d02135bdfefc81e5", size = 20060, upload-time = "2026-12-07T17:05:25.13Z" },
 ]
 
 [[package]]
