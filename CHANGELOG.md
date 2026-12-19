@@ -9,6 +9,17 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-19
+
+### Changed
+
+- Upgraded dependency to `webai-provider[browser-auth]>=3.2.3,<4` (brings C++20/A2 reactor core, unified ChatGPT `tpp/models` & `-wm` models, Gemini Helium rename, cross-OS runtime CA bundle discovery, Chromium keyring/host-hash validation and RFC 6265 cookie scoping, and drops `browser-cookie3`, `curl-cffi`, `lz4`, `pycryptodomex`, `pywin32`, `shadowcopy`, and `wmi`).
+
+### Fixed
+
+- Updated `GeminiDeepResearchTool` import path to `webaiprovider.providers.gemini`.
+- Renamed offline test fake `FakeAudioCollection` to `FakeAudio` (`AsyncAudio`).
+
 ## [1.4.0] - 2026-12-12
 
 ### Added

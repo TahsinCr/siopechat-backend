@@ -1,7 +1,7 @@
 """Pure-asyncio, zero-UI-coupling backend library for SiopeChat."""
 
 from webaiprovider import DeepResearchTool, ImageGenerationTool, WebAIProviderType, WebSearchTool
-from webaiprovider.providers.gemini.deep_research import GeminiDeepResearchTool
+from webaiprovider.providers.gemini import GeminiDeepResearchTool
 
 from .client import SiopeBackend
 from .events import BackendEvent, BackendEventDispatcher, EventNames
@@ -64,7 +64,7 @@ from .types import (
     ValidationError,
 )
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 __all__ = [
     "AccountAuthError",
