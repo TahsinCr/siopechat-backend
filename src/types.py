@@ -169,6 +169,9 @@ class ModelInfo:
     efforts: tuple[EffortOption, ...] = ()
     default_effort: str | None = None
     rank: int = 0
+    work_mode: bool = False
+    supports_temporary: bool = True
+    supports_project_only: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,6 +184,12 @@ class ProjectRecord:
     name: str
     instructions: str = ""
     updated_at: float = 0.0
+    memory_scope: str | None = None
+
+    @property
+    def project_only(self) -> bool:
+        """True when the project disables global memory sharing."""
+        return self.memory_scope in {"project_only", "project_v2"}
 
 
 @dataclass(frozen=True, slots=True)

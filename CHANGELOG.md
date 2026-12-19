@@ -9,6 +9,17 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-19
+
+### Added
+
+- Exposed provider-reported model context flags on `ModelInfo` (`work_mode`, `supports_temporary`, `supports_project_only`), persisted them in SQLite `model_cache`, and added `ModelsService.filter_for_context(...)` plus optional `temporary` and `project_only` filters on `ModelsService.list(...)`.
+- Added `memory_scope` (and `project_only` property) to `ProjectRecord`, SQLite schema migration v6 (`ALTER TABLE projects ADD COLUMN memory_scope TEXT`), and `ProjectsService` extraction/persistence so clients can detect project-only-memory projects without provider-specific branching.
+
+### Changed
+
+- Upgraded dependency to `webai-provider[browser-auth]>=3.2.4,<4` (brings merged ChatGPT standard + work-mode model catalog with context metadata and fail-fast `UnsupportedOperationError` on temporary `-wm` sends).
+
 ## [1.4.1] - 2026-12-19
 
 ### Changed

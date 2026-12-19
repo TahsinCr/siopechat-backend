@@ -65,7 +65,26 @@ class ProjectsService:
         return self._row_to_project(row)
 
     @staticmethod
+    def _extract_memory_scope(proj: Any) -> str | None:
+        meta = getattr(proj, "metadata", None)
+        if not isinstance(meta, dict):
+            return None
+        scope = meta.get("memory_scope")
+        if isinstance(scope, str) and scope:
+            return scope
+        gizmo = meta.get("gizmo")
+        if isinstance(gizmo, dict):
+            inner = gizmo.get("gizmo")
+            if isinstance(inner, dict) and isinstance(inner.get("memory_scope"), str):
+                return str(inner["memory_scope"]) or None
+            if isinstance(gizmo.get("memory_scope"), str):
+                return str(gizmo["memory_scope"]) or None
+        return None
+
+    @staticmethod
     def _row_to_project(row: sqlite3.Row) -> ProjectRecord:
+        cols = row.keys()
+        mem_scope = row["memory_scope"] if "memory_scope" in cols else None
         return ProjectRecord(
             id=str(row["id"]),
             account_key=str(row["account_key"]),
@@ -73,6 +92,7 @@ class ProjectsService:
             name=str(row["name"]),
             instructions=str(row["instructions"]),
             updated_at=float(row["updated_at"]),
+            memory_scope=str(mem_scope) if mem_scope is not None else None,
         )
 
     async def sync_account(self, account_key: str) -> tuple[tuple[ProjectRecord, ...], bool]:
@@ -90,45 +110,58 @@ class ProjectsService:
         remote_projects = await _list_remote_projects(self._accounts, account_key)
         if remote_projects is None:
             return (), False, []
-        existing_map: dict[str, tuple[str, str]] = {
-            str(r["id"]): (str(r["name"]), str(r["instructions"])) for r in existing_rows
+        existing_map: dict[str, tuple[str, str, str | None]] = {
+            str(r["id"]): (
+                str(r["name"]),
+                str(r["instructions"]),
+                str(r["memory_scope"]) if r["memory_scope"] is not None else None,
+            )
+            for r in existing_rows
         }
 
-        incoming_map: dict[str, tuple[str, str, str]] = {}
+        incoming_map: dict[str, tuple[str, str, str, str | None]] = {}
         for proj in remote_projects:
             remote_id = str(getattr(proj, "remote_id", None) or getattr(proj, "id", ""))
             if not remote_id:
                 continue
             pid = self._project_id(account_key, remote_id)
+            prev = existing_map.get(pid, ("", "", None))
             title = str(getattr(proj, "title", None) or "Untitled Project")
             inst_obj = getattr(proj, "instruction", None)
             instructions = str(
                 getattr(inst_obj, "text", None)
                 or getattr(proj, "instructions", None)
-                or existing_map.get(pid, ("", ""))[1]
+                or prev[1]
                 or ""
             )
-            incoming_map[pid] = (remote_id, title, instructions)
+            mem_scope = self._extract_memory_scope(proj)
+            if mem_scope is None:
+                mem_scope = prev[2]
+            incoming_map[pid] = (remote_id, title, instructions, mem_scope)
 
-        normalized_incoming = {pid: (title, inst) for pid, (_, title, inst) in incoming_map.items()}
+        normalized_incoming = {
+            pid: (title, inst, mem_scope)
+            for pid, (_, title, inst, mem_scope) in incoming_map.items()
+        }
         now = time.time()
 
         def _tx(conn: sqlite3.Connection) -> bool:
             if conn.execute(select, (account_key,)).fetchall() != existing_rows:
                 return False
-            for pid, (remote_id, title, instructions) in incoming_map.items():
-                if existing_map.get(pid) == (title, instructions):
+            for pid, (remote_id, title, instructions, mem_scope) in incoming_map.items():
+                if existing_map.get(pid) == (title, instructions, mem_scope):
                     continue
                 conn.execute(
                     """
-                    INSERT INTO projects(id, account_key, remote_id, name, instructions, updated_at)
-                    VALUES(?, ?, ?, ?, ?, ?)
+                    INSERT INTO projects(id, account_key, remote_id, name, instructions, updated_at, memory_scope)
+                    VALUES(?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         name=excluded.name,
                         instructions=excluded.instructions,
-                        updated_at=excluded.updated_at
+                        updated_at=excluded.updated_at,
+                        memory_scope=excluded.memory_scope
                     """,
-                    (pid, account_key, remote_id, title, instructions, now),
+                    (pid, account_key, remote_id, title, instructions, now, mem_scope),
                 )
             removed_ids = set(existing_map) - set(incoming_map)
             for rid in removed_ids:
@@ -190,6 +223,7 @@ class ProjectsService:
         remote_id = str(getattr(created, "remote_id", None) or getattr(created, "id", ""))
         pid = self._project_id(account_key, remote_id)
         now = time.time()
+        mem_scope = self._extract_memory_scope(created)
         record = ProjectRecord(
             id=pid,
             account_key=account_key,
@@ -197,11 +231,12 @@ class ProjectsService:
             name=str(getattr(created, "title", None) or clean_name),
             instructions=instructions or "",
             updated_at=now,
+            memory_scope=mem_scope,
         )
         await self._db.execute(
             """
-            INSERT OR REPLACE INTO projects(id, account_key, remote_id, name, instructions, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO projects(id, account_key, remote_id, name, instructions, updated_at, memory_scope)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record.id,
@@ -210,6 +245,7 @@ class ProjectsService:
                 record.name,
                 record.instructions,
                 record.updated_at,
+                record.memory_scope,
             ),
         )
         await self._events.emit(
@@ -239,6 +275,7 @@ class ProjectsService:
                 name=clean_name,
                 instructions=record.instructions,
                 updated_at=now,
+                memory_scope=record.memory_scope,
             )
             await self._db.execute(
                 "UPDATE projects SET name = ?, updated_at = ? WHERE id = ?",
@@ -304,6 +341,7 @@ class ProjectsService:
                 name=record.name,
                 instructions=result,
                 updated_at=now,
+                memory_scope=record.memory_scope,
             )
             await self._db.execute(
                 "UPDATE projects SET instructions = ?, updated_at = ? WHERE id = ?",

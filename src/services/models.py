@@ -61,6 +61,13 @@ class ModelsService:
             meta = getattr(model, "metadata", None) or {}
             if isinstance(meta, dict) and meta.get("default_effort"):
                 default_effort = str(meta["default_effort"])
+            work_mode = bool(meta.get("work_mode", False)) if isinstance(meta, dict) else False
+            supports_temporary = (
+                bool(meta.get("supports_temporary", True)) if isinstance(meta, dict) else True
+            )
+            supports_project_only = (
+                bool(meta.get("supports_project_only", True)) if isinstance(meta, dict) else True
+            )
             items.append(
                 ModelInfo(
                     id=str(model.id),
@@ -69,6 +76,9 @@ class ModelsService:
                     efforts=efforts,
                     default_effort=default_effort,
                     rank=int(getattr(model, "rank", 0) or 0),
+                    work_mode=work_mode,
+                    supports_temporary=supports_temporary,
+                    supports_project_only=supports_project_only,
                 )
             )
         return tuple(items)
@@ -99,6 +109,9 @@ class ModelsService:
                     ),
                     default_effort=m.get("default_effort"),
                     rank=int(m.get("rank", 0)),
+                    work_mode=bool(m.get("work_mode", False)),
+                    supports_temporary=bool(m.get("supports_temporary", True)),
+                    supports_project_only=bool(m.get("supports_project_only", True)),
                 )
                 for m in raw
             )
@@ -117,6 +130,9 @@ class ModelsService:
                     "provider": m.provider,
                     "default_effort": m.default_effort,
                     "rank": m.rank,
+                    "work_mode": m.work_mode,
+                    "supports_temporary": m.supports_temporary,
+                    "supports_project_only": m.supports_project_only,
                     "efforts": [{"id": e.id, "name": e.name, "rank": e.rank} for e in m.efforts],
                 }
                 for m in models
@@ -128,18 +144,42 @@ class ModelsService:
             (account_key, payload, time.time()),
         )
 
-    async def list(self, account_key: str, *, force_refresh: bool = False) -> tuple[ModelInfo, ...]:
+    @staticmethod
+    def filter_for_context(
+        models: tuple[ModelInfo, ...],
+        *,
+        temporary: bool = False,
+        project_only: bool = False,
+    ) -> tuple[ModelInfo, ...]:
+        """Filter models according to provider-reported context support flags."""
+        if not temporary and not project_only:
+            return models
+        return tuple(
+            m
+            for m in models
+            if (not temporary or m.supports_temporary)
+            and (not project_only or m.supports_project_only)
+        )
+
+    async def list(
+        self,
+        account_key: str,
+        *,
+        force_refresh: bool = False,
+        temporary: bool = False,
+        project_only: bool = False,
+    ) -> tuple[ModelInfo, ...]:
         """List normalized ModelInfo items using L1 TTL cache, SQLite persistence, and remote."""
         previous = self._catalog_cache.get(account_key)
         if not force_refresh and previous is not None:
-            return previous
+            return self.filter_for_context(previous, temporary=temporary, project_only=project_only)
         if previous is None:
             previous = await self._load_persisted(account_key)
         if not force_refresh and previous is not None:
             self._catalog_cache.put(account_key, previous)
-            return previous
+            return self.filter_for_context(previous, temporary=temporary, project_only=project_only)
         models, _ = await self._refresh(account_key, previous, force=force_refresh)
-        return models
+        return self.filter_for_context(models, temporary=temporary, project_only=project_only)
 
     async def _refresh(
         self, account_key: str, previous: tuple[ModelInfo, ...] | None, *, force: bool
