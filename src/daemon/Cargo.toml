@@ -1,0 +1,24 @@
+[package]
+name = "siopechat-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Single-instance local background service for SiopeChat Backend v2"
+
+[[bin]]
+name = "siopechat-daemon"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+fs2.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+siopechat-backend.workspace = true
+siopechat-protocol.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
