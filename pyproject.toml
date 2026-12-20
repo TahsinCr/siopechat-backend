@@ -1,15 +1,15 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
 
 [project]
 name = "siopechat-backend"
-dynamic = ["version"]
-description = "Pure-asyncio application backend for SiopeChat powered by WebAI Provider"
+version = "2.0.0"
+description = "Thin Python client SDK + single-instance Rust daemon (siopechat-daemon) for SiopeChat"
 requires-python = ">=3.10"
 license = "GPL-3.0-only"
 license-files = ["LICENSE", "COPYRIGHT"]
-authors = [{name = "TahsinCr"}]
+authors = [{ name = "TahsinCr" }]
 readme = "README.md"
 classifiers = [
     "Development Status :: 5 - Production/Stable",
@@ -23,48 +23,27 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Typing :: Typed",
 ]
-dependencies = [
-    "exceptiongroup>=1.2,<2; python_version < '3.11'",
-    "flowcoord>=1.0.0,<2",
-    "flowevent>=2.0.0,<3",
-    "flowpipeline>=1.0.0,<2",
-    "orjson>=3.10,<4",
-    "platformdirs>=4,<5",
-    "webai-provider[browser-auth]>=3.2.6,<4",
-]
+dependencies = []
 
 [project.urls]
 Repository = "https://github.com/TahsinCr/siopechat-backend"
 Changelog = "https://github.com/TahsinCr/siopechat-backend/blob/main/CHANGELOG.md"
 Issues = "https://github.com/TahsinCr/siopechat-backend/issues"
 
-[project.optional-dependencies]
-dev = ["build>=1,<2", "ruff>=0.11,<1", "twine>=6,<8"]
-
-[dependency-groups]
-dev = ["build>=1,<2", "ruff>=0.11,<1", "twine>=6,<8"]
+[tool.maturin]
+bindings = "bin"
+manifest-path = "src/daemon/Cargo.toml"
+python-source = "bindings/python"
+module-name = "siopechat_backend"
+strip = true
 
 [tool.ruff]
 target-version = "py310"
 line-length = 100
-extend-exclude = [".serena"]
+extend-exclude = [".serena", "target"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["siopechat_backend"]
-
-[tool.setuptools]
-package-dir = {"siopechat_backend" = "src"}
-packages = [
-    "siopechat_backend",
-    "siopechat_backend.services",
-    "siopechat_backend.storage",
-]
-
-[tool.setuptools.dynamic]
-version = {attr = "siopechat_backend.__version__"}
-
-[tool.setuptools.package-data]
-siopechat_backend = ["py.typed"]
