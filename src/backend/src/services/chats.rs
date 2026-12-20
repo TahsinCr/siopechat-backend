@@ -455,8 +455,36 @@ impl ChatsService {
             .into_iter()
             .map(|m| m.id)
             .collect();
-        let changed = parsed.iter().any(|m| !existing_ids.contains(&m.id));
+        let parsed_ids: std::collections::HashSet<String> =
+            parsed.iter().map(|m| m.id.clone()).collect();
+        let is_full_tree = serde_json::from_str::<serde_json::Value>(&raw_json)
+            .ok()
+            .and_then(|v| v.as_object().map(|o| o.contains_key("mapping")))
+            .unwrap_or(false);
+        let mut changed = parsed.iter().any(|m| !existing_ids.contains(&m.id));
         if !parsed.is_empty() {
+            if is_full_tree {
+                let stale: Vec<String> = existing_ids
+                    .iter()
+                    .filter(|id| !parsed_ids.contains(*id) && !id.starts_with("pending_"))
+                    .cloned()
+                    .collect();
+                if !stale.is_empty() {
+                    changed = true;
+                    let cid = chat_id.to_owned();
+                    self.db
+                        .query(move |conn| {
+                            for sid in stale {
+                                conn.execute(
+                                    "DELETE FROM messages WHERE chat_id = ?1 AND id = ?2",
+                                    params![cid, sid],
+                                )?;
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                }
+            }
             self.save_messages(chat_id, &parsed).await?;
         }
         let cid = chat_id.to_owned();
@@ -843,6 +871,29 @@ fn extract_chatgpt_messages(
             "assistant" => Role::Assistant,
             _ => continue,
         };
+        if msg
+            .get("metadata")
+            .and_then(|m| m.get("is_visually_hidden_from_conversation"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            continue;
+        }
+        // Skip internal tool/connector calls (e.g. GitHub fetch_file JSON payloads).
+        if let Some(recipient) = msg.get("recipient").and_then(|v| v.as_str()) {
+            if !recipient.is_empty() && recipient != "all" {
+                continue;
+            }
+        }
+        if let Some(ctype) = msg
+            .get("content")
+            .and_then(|c| c.get("content_type"))
+            .and_then(|v| v.as_str())
+        {
+            if !ctype.is_empty() && ctype != "text" && ctype != "multimodal_text" {
+                continue;
+            }
+        }
         let id = msg
             .get("id")
             .or_else(|| node.get("id"))
@@ -882,11 +933,10 @@ fn extract_chatgpt_messages(
             .get("content")
             .and_then(|c| c.get("channel"))
             .and_then(|v| v.as_str());
-        let kind = if channel == Some("analysis") {
-            PartKind::Thinking
-        } else {
-            PartKind::Text
-        };
+        if matches!(channel, Some("analysis") | Some("commentary")) {
+            continue;
+        }
+        let kind = PartKind::Text;
         let ord = out.len() as i64;
         let model = msg
             .get("metadata")
@@ -1182,7 +1232,7 @@ mod tests {
     #[test]
     fn parse_chatgpt_mapping() {
         let raw = r#"{
-            "current_node": "n2",
+            "current_node": "n3",
             "mapping": {
                 "root": {"id": "root", "parent": null, "message": null},
                 "n1": {
@@ -1201,7 +1251,19 @@ mod tests {
                     "message": {
                         "id": "m2",
                         "author": {"role": "assistant"},
-                        "content": {"parts": ["hi there"]},
+                        "recipient": "api_tool.call",
+                        "content": {"content_type": "code", "text": "{\"path\":\"/GitHub/x\"}"},
+                        "metadata": {}
+                    }
+                },
+                "n3": {
+                    "id": "n3",
+                    "parent": "n2",
+                    "message": {
+                        "id": "m3",
+                        "author": {"role": "assistant"},
+                        "recipient": "all",
+                        "content": {"content_type": "text", "parts": ["hi there"]},
                         "metadata": {"model_slug": "gpt-5"}
                     }
                 }
