@@ -111,7 +111,7 @@ jobs:
           "WP_CORE_LIB_DIR=$coreDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "WP_EXTRA_INCLUDE_DIRS=$incDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "WP_EXTRA_LIB_DIRS=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RUSTFLAGS=-L native=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUSTFLAGS=-L native=$libDir -l zlib -l secur32 -l iphlpapi" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "WP_ALLOW_FETCH_DEPS=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - uses: dtolnay/rust-toolchain@stable
