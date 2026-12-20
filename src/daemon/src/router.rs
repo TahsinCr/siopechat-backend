@@ -100,7 +100,7 @@ where
                                         daemon_pid: std::process::id(),
                                         state: lifecycle.state().await,
                                         capabilities: engine.capabilities(),
-                                        update_notice: engine.updater.cached_daemon_notice().await,
+                                        update_notice: None,
                                         active_clients: lifecycle.client_count(),
                                         active_jobs: engine.active_jobs().await,
                                     });
@@ -1153,16 +1153,7 @@ async fn dispatch_rpc(
             )
             .await
             .and_then(to_val),
-        Method::UPDATER_CHECK => to_val(
-            engine
-                .updater
-                .check(
-                    s(p, "package_name"),
-                    s(p, "current_version"),
-                    b(p, "force", false),
-                )
-                .await,
-        ),
+        Method::UPDATER_CHECK => to_val(engine.updater.current_info()),
         other => Err(RpcError::new(
             ErrorCode::NotFound,
             format!("Unknown RPC method: {other}"),
