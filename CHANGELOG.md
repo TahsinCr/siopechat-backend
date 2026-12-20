@@ -16,12 +16,14 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   - `siopechat-backend` (`src/backend`): pure Rust engine featuring a single-writer `rusqlite` actor with `v6`→`v7` migrations and Turkish Unicode case folding, ChaCha20-Poly1305 `SecretBox` credential encryption, `webai-provider` v3.2.6 integration isolated on a dedicated `LocalSet` worker thread (zero `unsafe`), unified `browser-auth` with desktop backends and mobile `WebViewHost` trait, `StreamAccumulator` preserving text on empty `OutputEnd`/`ThinkingEnd`, and a zero-polling `croner` scheduler (`sleep_until` + misfire policies).
   - `siopechat-daemon` (`src/daemon`): single-instance local background service (`daemon.lock`, UDS `0600` / Windows Named Pipe) with `IdleGrace`→`Sleep`/`Exit` lifecycle, daemon-owned forward-only verified self-upgrade hints, OS autostart integration, desktop notifications, and one-shot `auth-extract` CLI.
   - `siopechat-client` (`src/client`): thin async Rust IPC client SDK depending only on `siopechat-protocol`, with atomic FIFO stream/audio framing and end-to-end integration tests (`src/client/tests/ipc_e2e.rs`).
-- Thin zero-dependency Python asyncio client SDK under `bindings/python/siopechat_backend/` packaged with `maturin` (`bindings = "bin"`, `strip = true`, `dependencies = []`), bundling `siopechat-daemon` without SQLite or `webaiprovider` runtime dependencies, plus daemon contract test (`tests/test_daemon_v2.py`).
+- Thin zero-dependency Python asyncio client SDK under `bindings/python/siopechat_backend/` packaged with `maturin` (`bindings = "bin"`, `strip = true`, `dependencies = []`), bundling `siopechat-daemon` without SQLite or `webaiprovider` runtime dependencies, plus Windows Named Pipe transport (`_WindowsNamedPipe` via stdlib `ctypes`) and daemon contract tests (`tests/test_daemon_v2.py`).
+- GitHub Actions CI & release workflows updated for Rust workspace verification (`fmt`, `clippy`, `test` across Linux/macOS/Windows), cross-platform `maturin` wheel builds with native library repair (`auditwheel`/`delocate`/`delvewheel`), and a prepared-but-disabled `crates.yml` workflow ready to enable after the first manual crates.io publish.
 
 ### Changed
 
 - Replaced the legacy in-process Python engine (`src/*.py`, `src/services/`, `src/storage/`) with the shared local Rust daemon architecture so CLI, TUI, MCP, and future server/bridge/mobile clients share one process and wire protocol.
 - Updated `pyproject.toml` build configuration from Python library packaging to `maturin` binary-bundle packaging for `siopechat-backend`.
+- Updated `run_tests.py`, all READMEs (`README.md`, `README-TR.md`, `README-RU.md`), and `docs/{en,tr}/` documentation to match the v2.0.0 Rust daemon architecture and SiopeChat/WebAI Provider badge templates.
 
 ### Fixed
 
