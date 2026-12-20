@@ -20,3 +20,6 @@ downloads/
 *.sqlite3-wal
 *.sqlite3-shm
 *.log
+target/
+*.sock
+*.lock.pid
