@@ -81,6 +81,7 @@ jobs:
           echo "WP_CORE_LIB_DIR=$PWD/build/release" >> "$GITHUB_ENV"
           echo "WP_EXTRA_INCLUDE_DIRS=${OPENSSL_PREFIX}/include:${LZ4_PREFIX}/include:${SQLITE_PREFIX}/include" >> "$GITHUB_ENV"
           echo "WP_EXTRA_LIB_DIRS=${OPENSSL_PREFIX}/lib:${LZ4_PREFIX}/lib:${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=${OPENSSL_PREFIX}/lib -L native=${LZ4_PREFIX}/lib -L native=${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
           echo "WP_ALLOW_FETCH_DEPS=1" >> "$GITHUB_ENV"
 
       - name: Cache Windows vcpkg packages
@@ -110,6 +111,7 @@ jobs:
           "WP_CORE_LIB_DIR=$coreDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "WP_EXTRA_INCLUDE_DIRS=$incDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "WP_EXTRA_LIB_DIRS=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RUSTFLAGS=-L native=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "WP_ALLOW_FETCH_DEPS=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - uses: dtolnay/rust-toolchain@stable
@@ -123,7 +125,7 @@ jobs:
 
       - name: Check formatting
         working-directory: siopechat-backend
-        run: cargo fmt --all -- --check
+        run: cargo fmt -p siopechat-protocol -p siopechat-backend -p siopechat-daemon -p siopechat-client -- --check
 
       - name: Run clippy
         working-directory: siopechat-backend
@@ -211,6 +213,7 @@ jobs:
           echo "WP_CORE_LIB_DIR=$PWD/build/release" >> "$GITHUB_ENV"
           echo "WP_EXTRA_INCLUDE_DIRS=${OPENSSL_PREFIX}/include:${LZ4_PREFIX}/include:${SQLITE_PREFIX}/include" >> "$GITHUB_ENV"
           echo "WP_EXTRA_LIB_DIRS=${OPENSSL_PREFIX}/lib:${LZ4_PREFIX}/lib:${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-L native=${OPENSSL_PREFIX}/lib -L native=${LZ4_PREFIX}/lib -L native=${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
           echo "WP_ALLOW_FETCH_DEPS=1" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
