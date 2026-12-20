@@ -226,7 +226,7 @@ class DaemonTransport:
             kwargs["start_new_session"] = True
         subprocess.Popen(cmd, **kwargs)
 
-    async def _send_raw_frame(self, kind: int, payload: bytes) -> None:
+    async def _send_raw_frame(self, kind: int, payload: bytes, *, drain: bool = True) -> None:
         total = len(payload) + 1
         if total > MAX_FRAME_LEN:
             raise BackendError("Frame exceeds maximum size", code="validation_error")
@@ -237,7 +237,8 @@ class DaemonTransport:
         if self._writer is None:
             raise BackendError("Not connected to siopechat-daemon", code="daemon_unavailable")
         self._writer.write(frame)
-        await self._writer.drain()
+        if drain or self._writer.transport.get_write_buffer_size() >= 65536:
+            await self._writer.drain()
 
     async def _send_json(self, obj: dict[str, Any]) -> None:
         raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -453,7 +454,7 @@ class DaemonTransport:
         return sid, q
 
     async def push_audio_pcm(self, stream_id: int, pcm: bytes) -> None:
-        await self._send_raw_frame(FRAME_AUDIO, struct.pack("<I", stream_id) + pcm)
+        await self._send_raw_frame(FRAME_AUDIO, struct.pack("<I", stream_id) + pcm, drain=False)
 
     async def cancel_stream(self, stream_id: int) -> None:
         await self._send_json({"frame": "cancel_stream", "stream_id": stream_id})

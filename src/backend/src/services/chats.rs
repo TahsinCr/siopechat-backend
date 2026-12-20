@@ -23,6 +23,7 @@ pub struct ChatsService {
     locks: KeyedLocks,
     lru: Mutex<BoundedLruCache<String, ChatSummary>>,
     temp_chats: Mutex<HashMap<String, ChatSummary>>,
+    temp_next_ord: Mutex<HashMap<String, i64>>,
     default_window_size: usize,
 }
 
@@ -41,6 +42,7 @@ impl ChatsService {
             locks: KeyedLocks::new(),
             lru: Mutex::new(BoundedLruCache::new(max_open_chats.max(1))),
             temp_chats: Mutex::new(HashMap::new()),
+            temp_next_ord: Mutex::new(HashMap::new()),
             default_window_size: default_window_size.max(1),
         }
     }
@@ -263,7 +265,7 @@ impl ChatsService {
 
     pub async fn next_ordinal(&self, chat_id: &str) -> Result<i64, RpcError> {
         if self.temp_chats.lock().await.contains_key(chat_id) {
-            return Ok(0);
+            return Ok(*self.temp_next_ord.lock().await.get(chat_id).unwrap_or(&0));
         }
         let cid = chat_id.to_owned();
         self.db
@@ -286,7 +288,17 @@ impl ChatsService {
         chat_id: &str,
         msgs: &[MessageRecord],
     ) -> Result<(), RpcError> {
-        if msgs.is_empty() || self.temp_chats.lock().await.contains_key(chat_id) {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        if self.temp_chats.lock().await.contains_key(chat_id) {
+            let mut ords = self.temp_next_ord.lock().await;
+            let entry = ords.entry(chat_id.to_owned()).or_insert(0);
+            for m in msgs {
+                if m.ordinal + 1 > *entry {
+                    *entry = m.ordinal + 1;
+                }
+            }
             return Ok(());
         }
         let cloned = msgs.to_vec();
@@ -682,6 +694,7 @@ impl ChatsService {
         }
         if chat.temporary {
             self.temp_chats.lock().await.remove(chat_id);
+            self.temp_next_ord.lock().await.remove(chat_id);
             return Ok(());
         }
         let cid = chat_id.to_owned();
