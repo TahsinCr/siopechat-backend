@@ -1,0 +1,35 @@
+[package]
+name = "siopechat-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure Rust core engine for SiopeChat (SQLite actor, WebAI providers, streaming, scheduler)"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chacha20poly1305.workspace = true
+chrono.workspace = true
+croner.workspace = true
+dirs.workspace = true
+iana-time-zone.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+siopechat-protocol.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+webai-provider.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+webaiprovider-browser-auth = { package = "webai-provider-browser-auth", path = "../../../webapi-provider/bindings/rust/browser-auth", version = "3.2.6" }
+
+[dev-dependencies]
+tempfile.workspace = true

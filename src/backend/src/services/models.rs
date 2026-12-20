@@ -1,0 +1,148 @@
+//! Model catalog caching and context-aware filtering (`temporary` / `project_only`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rusqlite::params;
+use serde_json::json;
+use siopechat_protocol::{BroadcastEvent, ErrorCode, EventNames, ModelInfo, RpcError};
+use tokio::sync::{broadcast, Mutex};
+
+use crate::concurrency::now_unix;
+use crate::services::accounts::AccountsService;
+use crate::storage::{StorageActor, TtlCache};
+
+pub struct ModelsService {
+    db: StorageActor,
+    accounts: Arc<AccountsService>,
+    events: broadcast::Sender<BroadcastEvent>,
+    cache: Mutex<TtlCache<String, Vec<ModelInfo>>>,
+}
+
+impl ModelsService {
+    pub fn new(
+        db: StorageActor,
+        accounts: Arc<AccountsService>,
+        events: broadcast::Sender<BroadcastEvent>,
+        ttl_seconds: f64,
+    ) -> Self {
+        Self {
+            db,
+            accounts,
+            events,
+            cache: Mutex::new(TtlCache::new(Duration::from_secs_f64(ttl_seconds.max(1.0)))),
+        }
+    }
+
+    pub fn filter_for_context(
+        models: Vec<ModelInfo>,
+        temporary: bool,
+        project_only: bool,
+    ) -> Vec<ModelInfo> {
+        if !temporary && !project_only {
+            return models;
+        }
+        models
+            .into_iter()
+            .filter(|m| {
+                if temporary && !m.supports_temporary {
+                    return false;
+                }
+                if project_only && !m.supports_project_only {
+                    return false;
+                }
+                true
+            })
+            .collect()
+    }
+
+    pub async fn list(
+        &self,
+        account_key: &str,
+        force_refresh: bool,
+        temporary: bool,
+        project_only: bool,
+    ) -> Result<Vec<ModelInfo>, RpcError> {
+        if !force_refresh {
+            if let Some(cached) = self.cache.lock().await.get(&account_key.to_owned()) {
+                return Ok(Self::filter_for_context(cached, temporary, project_only));
+            }
+            let k = account_key.to_owned();
+            if let Some(raw) = self
+                .db
+                .query(move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT payload_json FROM model_cache WHERE account_key = ?1",
+                            params![k],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok())
+                })
+                .await?
+            {
+                if let Ok(models) = serde_json::from_str::<Vec<ModelInfo>>(&raw) {
+                    if !models.is_empty() {
+                        self.cache
+                            .lock()
+                            .await
+                            .put(account_key.to_owned(), models.clone());
+                        return Ok(Self::filter_for_context(models, temporary, project_only));
+                    }
+                }
+            }
+        }
+        let models = self.sync_account(account_key).await?;
+        Ok(Self::filter_for_context(models, temporary, project_only))
+    }
+
+    pub async fn sync_account(&self, account_key: &str) -> Result<Vec<ModelInfo>, RpcError> {
+        let sess = self.accounts.session_for(account_key).await?;
+        let models = sess.list_models(true).await?;
+        let payload = serde_json::to_string(&models)
+            .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+        let k = account_key.to_owned();
+        let now = now_unix();
+        self.db
+            .query(move |conn| {
+                conn.execute(
+                    "INSERT INTO model_cache(account_key, payload_json, updated_at)
+                     VALUES(?1, ?2, ?3)
+                     ON CONFLICT(account_key) DO UPDATE SET
+                        payload_json = excluded.payload_json,
+                        updated_at = excluded.updated_at",
+                    params![k, payload, now],
+                )?;
+                Ok(())
+            })
+            .await?;
+        self.cache
+            .lock()
+            .await
+            .put(account_key.to_owned(), models.clone());
+        let _ = self.events.send(
+            BroadcastEvent::new(EventNames::MODELS_REFRESHED, now).with_data(
+                json!({ "account_key": account_key, "count": models.len() })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        );
+        Ok(models)
+    }
+
+    pub async fn resolve(
+        &self,
+        account_key: &str,
+        model_id: &str,
+    ) -> Result<Option<ModelInfo>, RpcError> {
+        let list = self.list(account_key, false, false, false).await?;
+        Ok(list
+            .into_iter()
+            .find(|m| m.id.eq_ignore_ascii_case(model_id)))
+    }
+
+    pub async fn clear_cache(&self) {
+        self.cache.lock().await.clear();
+    }
+}

@@ -1,0 +1,1199 @@
+//! Live `ProviderBackend` powered by `webai-provider` v3.2.6 A2 async reactor.
+//!
+//! Each `WebAiSession` runs its `!Send` `AsyncWebAIProvider<Generic>` futures on a
+//! single dedicated `LocalSet` task thread (zero `unsafe`, works cleanly on both
+//! `current_thread` daemon and `multi_thread` server runtimes).
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::thread;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use siopechat_protocol::{
+    ArtifactRecord, AudioLimits, AudioStreamEvent, ChatSummary, EffortOption, ErrorCode, ModelInfo,
+    ProjectAttachmentRecord, ProjectRecord, RawCookie, RpcError, SourceRecord, StreamEventKind,
+    StreamUpdate,
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::LocalSet;
+use webaiprovider::{
+    Account, AccountOptions, AsyncWebAIProvider, AttachmentInput, AudioConfig, AudioFormat,
+    Capability, ErrorKind, Generic, MessageAction, ModelSelection, ProviderType, Runtime,
+    SendOptions, StreamEventKind as WpKind, ToolKind, WebAIError,
+};
+
+use super::{
+    ProviderAudioSessionHandle, ProviderBackend, ProviderSendRequest, ProviderSession,
+    ProviderStreamOutput,
+};
+
+pub struct WebAiProviderBackend;
+
+impl WebAiProviderBackend {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for WebAiProviderBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn map_wp_error(err: WebAIError, provider: &str) -> RpcError {
+    let code = match err.kind {
+        ErrorKind::InvalidArg => ErrorCode::ValidationError,
+        ErrorKind::RateLimited | ErrorKind::ChatRateLimit => ErrorCode::RateLimited,
+        ErrorKind::AccountPaused | ErrorKind::Authentication | ErrorKind::ProfileDecryption => {
+            ErrorCode::AuthError
+        }
+        ErrorKind::RemoteNotFound => ErrorCode::NotFound,
+        ErrorKind::UnsupportedOperation | ErrorKind::FeatureUnavailable => {
+            ErrorCode::UnsupportedFeature
+        }
+        ErrorKind::Cancelled => ErrorCode::Cancelled,
+        ErrorKind::AudioValidation | ErrorKind::Transcription => ErrorCode::AudioError,
+        _ => ErrorCode::BackendError,
+    };
+    let mut out = RpcError::new(code, err.message)
+        .with_detail(err.code)
+        .with_provider(if err.provider.is_empty() {
+            provider
+        } else {
+            &err.provider
+        });
+    if let Some(ms) = err.retry_after_ms {
+        if ms >= 0 {
+            out.retry_after = Some(ms as f64 / 1000.0);
+        }
+    }
+    out
+}
+
+fn capability_names(client: &AsyncWebAIProvider<Generic>) -> Vec<String> {
+    let pairs: &[(Capability, &str)] = &[
+        (Capability::Chat, "chat"),
+        (Capability::Temporary, "temporary"),
+        (Capability::History, "history"),
+        (Capability::Rename, "rename"),
+        (Capability::Delete, "delete"),
+        (Capability::Auth, "auth"),
+        (Capability::Attachments, "attachments"),
+        (Capability::Resources, "resources"),
+        (Capability::Projects, "projects"),
+        (Capability::ProjectCreate, "project_create"),
+        (Capability::ProjectUpdate, "project_update"),
+        (Capability::ProjectDelete, "project_delete"),
+        (Capability::ProjectMembership, "project_membership"),
+        (Capability::Models, "models"),
+        (Capability::Effort, "effort"),
+        (Capability::MessageEdit, "message_edit"),
+        (Capability::MessageRetry, "message_retry"),
+        (Capability::ChatBranch, "chat_branch"),
+        (Capability::WebSearch, "web_search"),
+        (Capability::ImageGeneration, "image_generation"),
+        (Capability::DeepResearch, "deep_research"),
+        (Capability::Transcribe, "transcribe"),
+    ];
+    pairs
+        .iter()
+        .filter(|(c, _)| client.has_capability(*c))
+        .map(|(_, name)| (*name).to_owned())
+        .collect()
+}
+
+fn parse_models_json(raw: &str, provider: &str) -> Vec<ModelInfo> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let arr = val
+        .get("models")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array());
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let id = item
+                .get("slug")
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())?
+                .to_owned();
+            let title = item
+                .get("title")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_owned();
+            let efforts: Vec<EffortOption> = item
+                .get("efforts")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .enumerate()
+                        .filter_map(|(ei, e)| {
+                            let eid = e
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| e.as_str())?
+                                .to_owned();
+                            let ename = e
+                                .get("name")
+                                .or_else(|| e.get("title"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&eid)
+                                .to_owned();
+                            Some(EffortOption {
+                                id: eid,
+                                name: ename,
+                                rank: ei as i32,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_effort = item
+                .get("default_effort")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            let work_mode = item
+                .get("work_mode")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| id.ends_with("-wm"));
+            let supports_temporary = item
+                .get("supports_temporary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!work_mode);
+            let supports_project_only = item
+                .get("supports_project_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!work_mode);
+            Some(ModelInfo {
+                id,
+                title,
+                provider: provider.to_owned(),
+                efforts,
+                default_effort,
+                rank: item
+                    .get("rank")
+                    .and_then(|v| v.as_i64())
+                    .map(|r| r as i32)
+                    .unwrap_or(idx as i32),
+                work_mode,
+                supports_temporary,
+                supports_project_only,
+            })
+        })
+        .collect()
+}
+
+fn parse_tool_kind(tool: Option<&str>) -> ToolKind {
+    match tool.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("web") | Some("web_search") => ToolKind::WebSearch,
+        Some("image") | Some("image_generation") => ToolKind::ImageGeneration,
+        Some("research") | Some("deep_research") => ToolKind::DeepResearch,
+        _ => ToolKind::None,
+    }
+}
+
+fn parse_action(action: Option<&str>) -> MessageAction {
+    match action.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("edit") => MessageAction::Edit,
+        Some("retry") | Some("variant") => MessageAction::Retry,
+        _ => MessageAction::Send,
+    }
+}
+
+enum SessionCmd {
+    Verify(oneshot::Sender<Result<(), RpcError>>),
+    ListModels(bool, oneshot::Sender<Result<Vec<ModelInfo>, RpcError>>),
+    ListChats(u32, oneshot::Sender<Result<Vec<ChatSummary>, RpcError>>),
+    GetChatJson(String, oneshot::Sender<Result<String, RpcError>>),
+    RenameChat(String, String, oneshot::Sender<Result<(), RpcError>>),
+    DeleteChat(String, oneshot::Sender<Result<(), RpcError>>),
+    BranchChat(String, String, oneshot::Sender<Result<String, RpcError>>),
+    MoveChat(
+        String,
+        Option<String>,
+        oneshot::Sender<Result<(), RpcError>>,
+    ),
+    SendStream {
+        req: Box<ProviderSendRequest>,
+        local_chat_id: String,
+        events: mpsc::Sender<StreamUpdate>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+        reply: oneshot::Sender<Result<ProviderStreamOutput, RpcError>>,
+    },
+    ListProjects(oneshot::Sender<Result<Vec<ProjectRecord>, RpcError>>),
+    CreateProject(
+        String,
+        String,
+        bool,
+        oneshot::Sender<Result<ProjectRecord, RpcError>>,
+    ),
+    UpdateProject(
+        String,
+        String,
+        String,
+        oneshot::Sender<Result<ProjectRecord, RpcError>>,
+    ),
+    DeleteProject(String, oneshot::Sender<Result<(), RpcError>>),
+    ListProjectAttachments(
+        String,
+        oneshot::Sender<Result<Vec<ProjectAttachmentRecord>, RpcError>>,
+    ),
+    UploadProjectAttachment(
+        String,
+        String,
+        oneshot::Sender<Result<ProjectAttachmentRecord, RpcError>>,
+    ),
+    DeleteProjectAttachment(String, String, oneshot::Sender<Result<(), RpcError>>),
+    TranscribeFile(
+        String,
+        Option<String>,
+        oneshot::Sender<Result<String, RpcError>>,
+    ),
+    OpenAudioStream {
+        sample_rate_hz: u32,
+        channels: u16,
+        language: Option<String>,
+        out: mpsc::Sender<AudioStreamEvent>,
+        reply: oneshot::Sender<Result<ProviderAudioSessionHandle, RpcError>>,
+    },
+    Close(oneshot::Sender<()>),
+}
+
+struct WebAiSession {
+    provider: String,
+    capabilities: Vec<String>,
+    limits: Option<AudioLimits>,
+    tx: mpsc::Sender<SessionCmd>,
+}
+
+#[async_trait]
+impl ProviderBackend for WebAiProviderBackend {
+    async fn open_session(
+        &self,
+        account_key: &str,
+        provider: &str,
+        cookies: &[RawCookie],
+    ) -> Result<Arc<dyn ProviderSession>, RpcError> {
+        let ptype = ProviderType::from_str(provider).map_err(|e| map_wp_error(e, provider))?;
+        let acc_key = account_key.to_owned();
+        let prov = provider.to_owned();
+        let cookie_vec = cookies.to_vec();
+        let (tx, mut rx) = mpsc::channel::<SessionCmd>(64);
+        let (init_tx, init_rx) =
+            oneshot::channel::<Result<(Vec<String>, Option<AudioLimits>), RpcError>>();
+
+        thread::Builder::new()
+            .name(format!("wp-sess-{}", prov))
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(RpcError::new(
+                            ErrorCode::InternalError,
+                            format!("tokio init failed: {e}"),
+                        )));
+                        return;
+                    }
+                };
+                let local = LocalSet::new();
+                local.block_on(&rt, async move {
+                    let wp_rt = match Runtime::shared() {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(map_wp_error(e, &prov)));
+                            return;
+                        }
+                    };
+                    let pairs: Vec<(&str, &str)> = cookie_vec
+                        .iter()
+                        .filter(|c| !c.name.is_empty() && !c.value.is_empty())
+                        .map(|c| (c.name.as_str(), c.value.as_str()))
+                        .collect();
+                    let acc = match Account::from_cookies(&wp_rt, ptype, &pairs, &AccountOptions::default()) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(map_wp_error(e, &prov)));
+                            return;
+                        }
+                    };
+                    let client = match AsyncWebAIProvider::<Generic>::create(&wp_rt, &acc) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(map_wp_error(e, &prov)));
+                            return;
+                        }
+                    };
+                    if let Err(e) = client.open().await {
+                        let _ = init_tx.send(Err(map_wp_error(e, &prov)));
+                        return;
+                    }
+                    let caps = capability_names(&client);
+                    let limits = client.audio().limits().ok().map(|l| AudioLimits {
+                        sample_rate_hz: l.default_sample_rate,
+                        channels: l.default_channels as u16,
+                        max_duration_seconds: None,
+                        max_bytes: None,
+                        supported_formats: l.supported_formats,
+                    });
+                    let _ = init_tx.send(Ok((caps, limits)));
+
+                    while let Some(cmd) = rx.recv().await {
+                        match cmd {
+                            SessionCmd::Verify(reply) => {
+                                let res = client
+                                    .verify_account()
+                                    .await
+                                    .map(|_| ())
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::ListModels(force, reply) => {
+                                let res = client
+                                    .models()
+                                    .list_json(force)
+                                    .await
+                                    .map(|j| parse_models_json(&j, &prov))
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::ListChats(limit, reply) => {
+                                let res = client
+                                    .chats()
+                                    .list_page("", limit)
+                                    .await
+                                    .map(|page| {
+                                        let val = serde_json::from_str::<serde_json::Value>(&page.raw_json)
+                                            .unwrap_or_default();
+                                        let items = val
+                                            .get("items")
+                                            .or_else(|| val.get("chats"))
+                                            .and_then(|v| v.as_array())
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        items
+                                            .into_iter()
+                                            .filter_map(|c| {
+                                                let rid = c
+                                                    .get("id")
+                                                    .or_else(|| c.get("chat_id"))
+                                                    .and_then(|v| v.as_str())?
+                                                    .to_owned();
+                                                Some(ChatSummary {
+                                                    id: format!("{acc_key}::{rid}"),
+                                                    account_key: acc_key.clone(),
+                                                    remote_id: Some(rid),
+                                                    title: c
+                                                        .get("title")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("New Chat")
+                                                        .to_owned(),
+                                                    project_id: c
+                                                        .get("project_id")
+                                                        .or_else(|| c.get("gizmo_id"))
+                                                        .and_then(|v| v.as_str())
+                                                        .map(str::to_owned),
+                                                    temporary: false,
+                                                    updated_at: c
+                                                        .get("updated_at")
+                                                        .and_then(|v| v.as_f64())
+                                                        .unwrap_or(0.0),
+                                                    synced_at: crate::concurrency::now_unix(),
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::GetChatJson(rid, reply) => {
+                                let res = client
+                                    .chats()
+                                    .get(&rid)
+                                    .await
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::RenameChat(rid, title, reply) => {
+                                let res = client
+                                    .chats()
+                                    .chat(&rid)
+                                    .rename(&title)
+                                    .await
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::DeleteChat(rid, reply) => {
+                                let res = client
+                                    .chats()
+                                    .chat(&rid)
+                                    .delete()
+                                    .await
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::BranchChat(rid, mid, reply) => {
+                                let res = client
+                                    .chats()
+                                    .chat(&rid)
+                                    .branch(&mid)
+                                    .await
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::MoveChat(rid, pid, reply) => {
+                                let res = client
+                                    .chats()
+                                    .chat(&rid)
+                                    .move_to(pid.as_deref())
+                                    .await
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::SendStream {
+                                req,
+                                local_chat_id,
+                                events,
+                                cancel,
+                                reply,
+                            } => {
+                                let c = client.clone();
+                                let p = prov.clone();
+                                tokio::task::spawn_local(async move {
+                                    let out = run_send_stream(&c, &p, *req, &local_chat_id, events, cancel).await;
+                                    let _ = reply.send(out);
+                                });
+                            }
+                            SessionCmd::ListProjects(reply) => {
+                                let res = client
+                                    .projects()
+                                    .list_page("", 100)
+                                    .await
+                                    .map(|page| {
+                                        let val = serde_json::from_str::<serde_json::Value>(&page.raw_json)
+                                            .unwrap_or_default();
+                                        let items = val
+                                            .get("items")
+                                            .or_else(|| val.get("projects"))
+                                            .and_then(|v| v.as_array())
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        items
+                                            .into_iter()
+                                            .filter_map(|pr| {
+                                                let rid = pr.get("id").and_then(|v| v.as_str())?.to_owned();
+                                                Some(ProjectRecord {
+                                                    id: format!("{acc_key}::proj::{rid}"),
+                                                    account_key: acc_key.clone(),
+                                                    remote_id: Some(rid.clone()),
+                                                    name: pr
+                                                        .get("name")
+                                                        .or_else(|| pr.get("title"))
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or(&rid)
+                                                        .to_owned(),
+                                                    instructions: pr
+                                                        .get("instructions")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("")
+                                                        .to_owned(),
+                                                    updated_at: pr
+                                                        .get("updated_at")
+                                                        .and_then(|v| v.as_f64())
+                                                        .unwrap_or(0.0),
+                                                    memory_scope: pr
+                                                        .get("memory_scope")
+                                                        .and_then(|v| v.as_str())
+                                                        .map(str::to_owned),
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::CreateProject(name, instructions, mem_share, reply) => {
+                                let res = client
+                                    .projects()
+                                    .create_with_memory_share(&name, &instructions, mem_share)
+                                    .await
+                                    .map(|info| {
+                                        let v = serde_json::from_str::<serde_json::Value>(&info.raw_json)
+                                            .unwrap_or_default();
+                                        let rid = v
+                                            .get("id")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("unknown")
+                                            .to_owned();
+                                        ProjectRecord {
+                                            id: format!("{acc_key}::proj::{rid}"),
+                                            account_key: acc_key.clone(),
+                                            remote_id: Some(rid),
+                                            name,
+                                            instructions,
+                                            updated_at: crate::concurrency::now_unix(),
+                                            memory_scope: Some(
+                                                if mem_share { "global" } else { "project_only" }.into(),
+                                            ),
+                                        }
+                                    })
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::UpdateProject(rid, name, instructions, reply) => {
+                                let res = client
+                                    .projects()
+                                    .project(&rid)
+                                    .update(&name, &instructions)
+                                    .await
+                                    .map(|_| ProjectRecord {
+                                        id: format!("{acc_key}::proj::{rid}"),
+                                        account_key: acc_key.clone(),
+                                        remote_id: Some(rid),
+                                        name,
+                                        instructions,
+                                        updated_at: crate::concurrency::now_unix(),
+                                        memory_scope: None,
+                                    })
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::DeleteProject(rid, reply) => {
+                                let res = client
+                                    .projects()
+                                    .project(&rid)
+                                    .delete()
+                                    .await
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::ListProjectAttachments(rid, reply) => {
+                                let res = client
+                                    .projects()
+                                    .project(&rid)
+                                    .list_attachments()
+                                    .await
+                                    .map(|atts| {
+                                        atts.into_iter()
+                                            .map(|a| ProjectAttachmentRecord {
+                                                id: a.id,
+                                                project_id: rid.clone(),
+                                                name: a.name,
+                                                mime_type: a.mime_type,
+                                                size_bytes: None,
+                                                resource_type: None,
+                                            })
+                                            .collect()
+                                    })
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::UploadProjectAttachment(rid, file_path, reply) => {
+                                let res = match tokio::fs::read(&file_path).await {
+                                    Ok(bytes) => {
+                                        let name = std::path::Path::new(&file_path)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("file.bin");
+                                        client
+                                            .projects()
+                                            .project(&rid)
+                                            .upload_attachment(
+                                                name,
+                                                "application/octet-stream",
+                                                &bytes,
+                                            )
+                                            .await
+                                            .map(|a| ProjectAttachmentRecord {
+                                                id: a.id,
+                                                project_id: rid,
+                                                name: a.name,
+                                                mime_type: a.mime_type,
+                                                size_bytes: Some(bytes.len() as u64),
+                                                resource_type: None,
+                                            })
+                                            .map_err(|e| map_wp_error(e, &prov))
+                                    }
+                                    Err(e) => Err(RpcError::new(
+                                        ErrorCode::ValidationError,
+                                        format!("Failed reading file: {e}"),
+                                    )),
+                                };
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::DeleteProjectAttachment(rid, aid, reply) => {
+                                let res = client
+                                    .projects()
+                                    .project(&rid)
+                                    .delete_attachment(&aid)
+                                    .await
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::TranscribeFile(file_path, language, reply) => {
+                                let res = match tokio::fs::read(&file_path).await {
+                                    Ok(bytes) => {
+                                        let cfg = AudioConfig {
+                                            format: AudioFormat::Wav,
+                                            sample_rate_hz: 16000,
+                                            channels: 1,
+                                            bits_per_sample: 16,
+                                            language_hint: language,
+                                        };
+                                        client
+                                            .audio()
+                                            .transcribe(&bytes, &cfg, None)
+                                            .await
+                                            .map(|r| r.text)
+                                            .map_err(|e| map_wp_error(e, &prov))
+                                    }
+                                    Err(e) => Err(RpcError::new(
+                                        ErrorCode::ValidationError,
+                                        format!("Failed reading audio: {e}"),
+                                    )),
+                                };
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::OpenAudioStream {
+                                sample_rate_hz,
+                                channels,
+                                language,
+                                out,
+                                reply,
+                            } => {
+                                let cfg = AudioConfig {
+                                    format: AudioFormat::Pcm16,
+                                    sample_rate_hz,
+                                    channels,
+                                    bits_per_sample: 16,
+                                    language_hint: language,
+                                };
+                                let out_cb = out.clone();
+                                match client
+                                    .audio()
+                                    .open_stream(
+                                        &cfg,
+                                        move |ev| {
+                                            let is_final = matches!(
+                                                ev.kind,
+                                                webaiprovider::TranscriptionEventKind::Final
+                                                    | webaiprovider::TranscriptionEventKind::Done
+                                            );
+                                            let _ = out_cb.try_send(AudioStreamEvent {
+                                                kind: if is_final { "final" } else { "partial" }.into(),
+                                                text: ev.text,
+                                                is_final,
+                                                error: None,
+                                            });
+                                        },
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    Ok(stream) => {
+                                        let (pcm_tx, mut pcm_rx) = mpsc::channel::<Bytes>(64);
+                                        let (finish_tx, finish_rx) = oneshot::channel::<bool>();
+                                        tokio::task::spawn_local(async move {
+                                            let mut finish_rx = finish_rx;
+                                            let should_finish = loop {
+                                                tokio::select! {
+                                                    biased;
+                                                    maybe_pcm = pcm_rx.recv() => {
+                                                        match maybe_pcm {
+                                                            Some(pcm) => {
+                                                                if let Err(e) = stream.push(&pcm).await {
+                                                                    let _ = out.send(AudioStreamEvent {
+                                                                        kind: "error".into(),
+                                                                        text: String::new(),
+                                                                        is_final: true,
+                                                                        error: Some(e.message),
+                                                                    }).await;
+                                                                    let _ = stream.cancel().await;
+                                                                    return;
+                                                                }
+                                                            }
+                                                            None => break finish_rx.try_recv().unwrap_or(false),
+                                                        }
+                                                    }
+                                                    res = &mut finish_rx => {
+                                                        break res.unwrap_or(false);
+                                                    }
+                                                }
+                                            };
+                                            if should_finish {
+                                                while let Ok(pcm) = pcm_rx.try_recv() {
+                                                    if let Err(e) = stream.push(&pcm).await {
+                                                        let _ = out.send(AudioStreamEvent {
+                                                            kind: "error".into(),
+                                                            text: String::new(),
+                                                            is_final: true,
+                                                            error: Some(e.message),
+                                                        }).await;
+                                                        let _ = stream.cancel().await;
+                                                        return;
+                                                    }
+                                                }
+                                                match stream.finish().await {
+                                                    Ok(r) => {
+                                                        let _ = out.send(AudioStreamEvent {
+                                                            kind: "final".into(),
+                                                            text: r.text,
+                                                            is_final: true,
+                                                            error: None,
+                                                        }).await;
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = out.send(AudioStreamEvent {
+                                                            kind: "error".into(),
+                                                            text: String::new(),
+                                                            is_final: true,
+                                                            error: Some(e.message),
+                                                        }).await;
+                                                    }
+                                                }
+                                            } else {
+                                                let _ = stream.cancel().await;
+                                            }
+                                        });
+                                        let _ = reply.send(Ok(ProviderAudioSessionHandle {
+                                            tx: pcm_tx,
+                                            finish_tx,
+                                        }));
+                                    }
+                                    Err(e) => {
+                                        let _ = reply.send(Err(map_wp_error(e, &prov)));
+                                    }
+                                }
+                            }
+                            SessionCmd::Close(done) => {
+                                let _ = client.close().await;
+                                let _ = done.send(());
+                                break;
+                            }
+                        }
+                    }
+                });
+            })
+            .map_err(|e| {
+                RpcError::new(
+                    ErrorCode::InternalError,
+                    format!("Failed spawning provider worker thread: {e}"),
+                )
+            })?;
+
+        let (capabilities, limits) = init_rx
+            .await
+            .map_err(|_| RpcError::new(ErrorCode::InternalError, "Provider worker exited"))??;
+
+        Ok(Arc::new(WebAiSession {
+            provider: provider.to_owned(),
+            capabilities,
+            limits,
+            tx,
+        }))
+    }
+}
+
+async fn run_send_stream(
+    client: &AsyncWebAIProvider<Generic>,
+    provider: &str,
+    req: ProviderSendRequest,
+    local_chat_id: &str,
+    events: mpsc::Sender<StreamUpdate>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+) -> Result<ProviderStreamOutput, RpcError> {
+    let mut opts = SendOptions::new()
+        .temporary(req.temporary)
+        .tool(parse_tool_kind(req.tool.as_deref()))
+        .action(parse_action(req.action.as_deref()))
+        .tool_timeout_ms((req.tool_timeout_seconds * 1000.0) as u32);
+    if let Some(cid) = &req.remote_chat_id {
+        opts = opts.chat_id(cid.clone());
+    }
+    if req.model.is_some() || req.effort.is_some() {
+        opts = opts.model(ModelSelection {
+            model: req.model.clone(),
+            effort: req.effort.clone(),
+            tier: None,
+        });
+    }
+    if let Some(mid) = &req.target_message_id {
+        opts = opts.target_message_id(mid.clone());
+    }
+    if let Some(pid) = &req.project_remote_id {
+        opts = opts.project_id(pid.clone());
+    }
+    for path in &req.attachments {
+        opts = opts.attach(AttachmentInput::from_path(path.clone()));
+    }
+
+    let mut op = client
+        .chats()
+        .operation(&req.prompt, &opts)
+        .map_err(|e| map_wp_error(e, provider))?;
+    op.start().map_err(|e| map_wp_error(e, provider))?;
+
+    let mut from_seq = 0u64;
+    let mut remote_chat_id = req.remote_chat_id.clone();
+    let mut message_id = String::new();
+    let mut accumulated = String::new();
+
+    loop {
+        if *cancel.borrow() {
+            op.cancel();
+            return Err(RpcError::new(ErrorCode::Cancelled, "Stream cancelled"));
+        }
+        let Some(batch) = op
+            .next_batch(&mut from_seq, 64)
+            .await
+            .map_err(|e| map_wp_error(e, provider))?
+        else {
+            break;
+        };
+        for ev in batch {
+            let mut upd = StreamUpdate::simple(StreamEventKind::Started, local_chat_id);
+            match ev.kind {
+                WpKind::ThinkingBegin => {
+                    upd.kind = StreamEventKind::ThinkingBegin;
+                    upd.part_id = Some(ev.part_id);
+                }
+                WpKind::ThinkingDelta => {
+                    upd.kind = StreamEventKind::ThinkingDelta;
+                    upd.part_id = Some(ev.part_id);
+                    upd.delta = ev.text;
+                }
+                WpKind::ThinkingReplace => {
+                    upd.kind = StreamEventKind::ThinkingReplace;
+                    upd.part_id = Some(ev.part_id);
+                    upd.text = ev.text;
+                }
+                WpKind::ThinkingEnd => {
+                    upd.kind = StreamEventKind::ThinkingEnd;
+                    upd.part_id = Some(ev.part_id);
+                    upd.text = ev.text;
+                }
+                WpKind::OutputBegin => {
+                    upd.kind = StreamEventKind::TextBegin;
+                    upd.part_id = Some(ev.part_id);
+                }
+                WpKind::OutputDelta => {
+                    upd.kind = StreamEventKind::TextDelta;
+                    upd.part_id = Some(ev.part_id);
+                    accumulated.push_str(&ev.text);
+                    upd.delta = ev.text;
+                }
+                WpKind::OutputReplace => {
+                    upd.kind = StreamEventKind::TextReplace;
+                    upd.part_id = Some(ev.part_id);
+                    accumulated = ev.text.clone();
+                    upd.text = ev.text;
+                }
+                WpKind::OutputEnd => {
+                    upd.kind = StreamEventKind::TextEnd;
+                    upd.part_id = Some(ev.part_id);
+                    upd.text = ev.text;
+                }
+                WpKind::ArtifactDiscovered => {
+                    upd.kind = StreamEventKind::Artifact;
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.metadata_json) {
+                        upd.artifact = Some(ArtifactRecord {
+                            id: v
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("artifact")
+                                .into(),
+                            kind: ev.part_id,
+                            name: v
+                                .get("name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("artifact")
+                                .into(),
+                            mime_type: v
+                                .get("mime_type")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("application/octet-stream")
+                                .into(),
+                            size_bytes: v.get("size_bytes").and_then(|x| x.as_u64()),
+                            download_url: v
+                                .get("download_url")
+                                .and_then(|x| x.as_str())
+                                .map(str::to_owned),
+                            local_path: None,
+                            has_inline_content: false,
+                            title: v.get("title").and_then(|x| x.as_str()).map(str::to_owned),
+                            width: v.get("width").and_then(|x| x.as_u64()).map(|x| x as u32),
+                            height: v.get("height").and_then(|x| x.as_u64()).map(|x| x as u32),
+                        });
+                    }
+                }
+                WpKind::SourceDiscovered => {
+                    upd.kind = StreamEventKind::Source;
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.metadata_json) {
+                        upd.source = Some(SourceRecord {
+                            id: v
+                                .get("id")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("source")
+                                .into(),
+                            url: v.get("url").and_then(|x| x.as_str()).unwrap_or("").into(),
+                            title: v.get("title").and_then(|x| x.as_str()).unwrap_or("").into(),
+                            snippet: v
+                                .get("snippet")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .into(),
+                            kind: "web".into(),
+                            cited: true,
+                        });
+                    }
+                }
+                WpKind::GenerationEnd | WpKind::StatusTerminal => {
+                    upd.kind = StreamEventKind::GenerationEnd;
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.metadata_json) {
+                        if let Some(cid) = v.get("conversation_id").and_then(|x| x.as_str()) {
+                            if !cid.is_empty() {
+                                remote_chat_id = Some(cid.to_owned());
+                            }
+                        }
+                        if let Some(mid) = v.get("message_id").and_then(|x| x.as_str()) {
+                            if !mid.is_empty() {
+                                message_id = mid.to_owned();
+                                upd.message_id = Some(mid.to_owned());
+                            }
+                        }
+                    }
+                }
+                _ => continue,
+            }
+            let _ = events.send(upd).await;
+        }
+    }
+
+    let resp = op.collect().await.map_err(|e| map_wp_error(e, provider))?;
+    let final_text = if !resp.text.is_empty() {
+        resp.text
+    } else {
+        accumulated
+    };
+    if message_id.is_empty() {
+        message_id = uuid::Uuid::new_v4().to_string();
+    }
+    Ok(ProviderStreamOutput {
+        remote_chat_id,
+        message_id,
+        text: final_text,
+    })
+}
+
+async fn call_worker<T>(
+    tx: &mpsc::Sender<SessionCmd>,
+    build: impl FnOnce(oneshot::Sender<Result<T, RpcError>>) -> SessionCmd,
+) -> Result<T, RpcError> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    tx.send(build(reply_tx))
+        .await
+        .map_err(|_| RpcError::new(ErrorCode::BackendError, "Provider session closed"))?;
+    reply_rx
+        .await
+        .map_err(|_| RpcError::new(ErrorCode::BackendError, "Provider worker dropped reply"))?
+}
+
+#[async_trait]
+impl ProviderSession for WebAiSession {
+    fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        self.capabilities.clone()
+    }
+
+    async fn verify(&self) -> Result<(), RpcError> {
+        call_worker(&self.tx, SessionCmd::Verify).await
+    }
+
+    async fn list_models(&self, force_refresh: bool) -> Result<Vec<ModelInfo>, RpcError> {
+        call_worker(&self.tx, |r| SessionCmd::ListModels(force_refresh, r)).await
+    }
+
+    async fn list_chats(&self, limit: u32) -> Result<Vec<ChatSummary>, RpcError> {
+        call_worker(&self.tx, |r| SessionCmd::ListChats(limit, r)).await
+    }
+
+    async fn get_chat_json(&self, remote_chat_id: &str) -> Result<String, RpcError> {
+        let rid = remote_chat_id.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::GetChatJson(rid, r)).await
+    }
+
+    async fn rename_chat(&self, remote_chat_id: &str, title: &str) -> Result<(), RpcError> {
+        let rid = remote_chat_id.to_owned();
+        let t = title.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::RenameChat(rid, t, r)).await
+    }
+
+    async fn delete_chat(&self, remote_chat_id: &str) -> Result<(), RpcError> {
+        let rid = remote_chat_id.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::DeleteChat(rid, r)).await
+    }
+
+    async fn branch_chat(
+        &self,
+        remote_chat_id: &str,
+        message_id: &str,
+    ) -> Result<String, RpcError> {
+        let rid = remote_chat_id.to_owned();
+        let mid = message_id.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::BranchChat(rid, mid, r)).await
+    }
+
+    async fn move_chat_to_project(
+        &self,
+        remote_chat_id: &str,
+        project_remote_id: Option<&str>,
+    ) -> Result<(), RpcError> {
+        let rid = remote_chat_id.to_owned();
+        let pid = project_remote_id.map(str::to_owned);
+        call_worker(&self.tx, |r| SessionCmd::MoveChat(rid, pid, r)).await
+    }
+
+    async fn send_stream(
+        &self,
+        req: ProviderSendRequest,
+        local_chat_id: &str,
+        events: mpsc::Sender<StreamUpdate>,
+        cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<ProviderStreamOutput, RpcError> {
+        let cid = local_chat_id.to_owned();
+        call_worker(&self.tx, |reply| SessionCmd::SendStream {
+            req: Box::new(req),
+            local_chat_id: cid,
+            events,
+            cancel,
+            reply,
+        })
+        .await
+    }
+
+    async fn list_projects(&self) -> Result<Vec<ProjectRecord>, RpcError> {
+        call_worker(&self.tx, SessionCmd::ListProjects).await
+    }
+
+    async fn create_project(
+        &self,
+        name: &str,
+        instructions: &str,
+        memory_share: bool,
+    ) -> Result<ProjectRecord, RpcError> {
+        let n = name.to_owned();
+        let i = instructions.to_owned();
+        call_worker(&self.tx, |r| {
+            SessionCmd::CreateProject(n, i, memory_share, r)
+        })
+        .await
+    }
+
+    async fn update_project(
+        &self,
+        remote_id: &str,
+        name: &str,
+        instructions: &str,
+    ) -> Result<ProjectRecord, RpcError> {
+        let rid = remote_id.to_owned();
+        let n = name.to_owned();
+        let i = instructions.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::UpdateProject(rid, n, i, r)).await
+    }
+
+    async fn delete_project(&self, remote_id: &str) -> Result<(), RpcError> {
+        let rid = remote_id.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::DeleteProject(rid, r)).await
+    }
+
+    async fn list_project_attachments(
+        &self,
+        remote_id: &str,
+    ) -> Result<Vec<ProjectAttachmentRecord>, RpcError> {
+        let rid = remote_id.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::ListProjectAttachments(rid, r)).await
+    }
+
+    async fn upload_project_attachment(
+        &self,
+        remote_id: &str,
+        file_path: &str,
+    ) -> Result<ProjectAttachmentRecord, RpcError> {
+        let rid = remote_id.to_owned();
+        let fp = file_path.to_owned();
+        call_worker(&self.tx, |r| {
+            SessionCmd::UploadProjectAttachment(rid, fp, r)
+        })
+        .await
+    }
+
+    async fn delete_project_attachment(
+        &self,
+        remote_id: &str,
+        attachment_id: &str,
+    ) -> Result<(), RpcError> {
+        let rid = remote_id.to_owned();
+        let aid = attachment_id.to_owned();
+        call_worker(&self.tx, |r| {
+            SessionCmd::DeleteProjectAttachment(rid, aid, r)
+        })
+        .await
+    }
+
+    fn audio_limits(&self) -> Result<AudioLimits, RpcError> {
+        self.limits.clone().ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::UnsupportedFeature,
+                "Audio limits unavailable for this provider",
+            )
+        })
+    }
+
+    async fn transcribe_file(
+        &self,
+        file_path: &str,
+        language: Option<&str>,
+    ) -> Result<String, RpcError> {
+        let fp = file_path.to_owned();
+        let lang = language.map(str::to_owned);
+        call_worker(&self.tx, |r| SessionCmd::TranscribeFile(fp, lang, r)).await
+    }
+
+    async fn open_audio_stream(
+        &self,
+        sample_rate_hz: u32,
+        channels: u16,
+        language: Option<String>,
+        out: mpsc::Sender<AudioStreamEvent>,
+    ) -> Result<ProviderAudioSessionHandle, RpcError> {
+        call_worker(&self.tx, |reply| SessionCmd::OpenAudioStream {
+            sample_rate_hz,
+            channels,
+            language,
+            out,
+            reply,
+        })
+        .await
+    }
+
+    async fn close(&self) {
+        let (done_tx, done_rx) = oneshot::channel();
+        if self.tx.send(SessionCmd::Close(done_tx)).await.is_ok() {
+            let _ = done_rx.await;
+        }
+    }
+}

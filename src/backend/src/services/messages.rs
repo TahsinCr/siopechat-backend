@@ -1,0 +1,538 @@
+//! Streaming message engine with:
+//! - Type-level preservation of accumulated text on empty `TextEnd` / `ThinkingEnd` (v1.4.3 invariant)
+//! - Bounded sequence ring buffer (`VecDeque`) for lossless client reconnect (`subscribe(stream_id, last_seq)`)
+//! - Per-chat serialization lock (parallel across different chats)
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{json, Map};
+use siopechat_protocol::{
+    ArtifactRecord, BroadcastEvent, ErrorCode, EventNames, MessageMetrics, MessageRecord, PartKind,
+    PartRecord, Role, RpcError, SourceRecord, StreamChunk, StreamEventKind, StreamUpdate,
+};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, RwLock};
+
+use crate::concurrency::now_unix;
+use crate::provider::ProviderSendRequest;
+use crate::services::accounts::AccountsService;
+use crate::services::chats::ChatsService;
+
+const RING_CAPACITY: usize = 256;
+
+/// Accumulates streaming parts while guaranteeing empty `TextEnd`/`ThinkingEnd` never wipes text.
+pub struct StreamAccumulator {
+    chat_id: String,
+    parts: Vec<(String, PartKind, String)>,
+    sources: Vec<SourceRecord>,
+    artifacts: Vec<ArtifactRecord>,
+    started_at: Instant,
+    thinking_started_at: Option<Instant>,
+    thinking_seconds: f64,
+    first_text_at: Option<Instant>,
+}
+
+impl StreamAccumulator {
+    pub fn new(chat_id: impl Into<String>) -> Self {
+        Self {
+            chat_id: chat_id.into(),
+            parts: Vec::new(),
+            sources: Vec::new(),
+            artifacts: Vec::new(),
+            started_at: Instant::now(),
+            thinking_started_at: None,
+            thinking_seconds: 0.0,
+            first_text_at: None,
+        }
+    }
+
+    fn part_mut(&mut self, part_id: &str, kind: PartKind) -> &mut String {
+        if let Some(pos) = self.parts.iter().position(|(id, _, _)| id == part_id) {
+            self.parts[pos].1 = kind;
+            return &mut self.parts[pos].2;
+        }
+        self.parts.push((part_id.to_owned(), kind, String::new()));
+        let last = self.parts.len() - 1;
+        &mut self.parts[last].2
+    }
+
+    pub fn apply(&mut self, upd: &StreamUpdate) {
+        let pid = upd.part_id.as_deref().unwrap_or("default");
+        match upd.kind {
+            StreamEventKind::ThinkingBegin => {
+                if self.thinking_started_at.is_none() {
+                    self.thinking_started_at = Some(Instant::now());
+                }
+                let _ = self.part_mut(pid, PartKind::Thinking);
+            }
+            StreamEventKind::ThinkingDelta => {
+                if self.thinking_started_at.is_none() {
+                    self.thinking_started_at = Some(Instant::now());
+                }
+                self.part_mut(pid, PartKind::Thinking).push_str(&upd.delta);
+            }
+            StreamEventKind::ThinkingReplace => {
+                let s = self.part_mut(pid, PartKind::Thinking);
+                s.clear();
+                s.push_str(&upd.text);
+            }
+            StreamEventKind::ThinkingEnd => {
+                // Invariant: empty ThinkingEnd means "keep accumulated thinking text".
+                if !upd.text.is_empty() {
+                    let s = self.part_mut(pid, PartKind::Thinking);
+                    s.clear();
+                    s.push_str(&upd.text);
+                }
+                if let Some(t0) = self.thinking_started_at.take() {
+                    self.thinking_seconds += t0.elapsed().as_secs_f64();
+                }
+            }
+            StreamEventKind::TextBegin => {
+                if self.first_text_at.is_none() {
+                    self.first_text_at = Some(Instant::now());
+                }
+                let _ = self.part_mut(pid, PartKind::Text);
+            }
+            StreamEventKind::TextDelta => {
+                if let Some(t0) = self.thinking_started_at.take() {
+                    self.thinking_seconds += t0.elapsed().as_secs_f64();
+                }
+                if self.first_text_at.is_none() {
+                    self.first_text_at = Some(Instant::now());
+                }
+                self.part_mut(pid, PartKind::Text).push_str(&upd.delta);
+            }
+            StreamEventKind::TextReplace => {
+                let s = self.part_mut(pid, PartKind::Text);
+                s.clear();
+                s.push_str(&upd.text);
+            }
+            StreamEventKind::TextEnd => {
+                // Invariant: empty TextEnd means "keep accumulated text".
+                if !upd.text.is_empty() {
+                    let s = self.part_mut(pid, PartKind::Text);
+                    s.clear();
+                    s.push_str(&upd.text);
+                }
+            }
+            StreamEventKind::Source => {
+                if let Some(src) = &upd.source {
+                    if !self.sources.iter().any(|s| s.url == src.url) {
+                        self.sources.push(src.clone());
+                    }
+                }
+            }
+            StreamEventKind::Artifact => {
+                if let Some(art) = &upd.artifact {
+                    if !self.artifacts.iter().any(|a| a.id == art.id) {
+                        self.artifacts.push(art.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.parts
+            .iter()
+            .filter(|(_, k, _)| *k == PartKind::Text)
+            .map(|(_, _, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    pub fn build_message(
+        &self,
+        message_id: String,
+        ordinal: i64,
+        model: Option<String>,
+        effort: Option<String>,
+        fallback_text: Option<&str>,
+    ) -> MessageRecord {
+        let mut text = self.text();
+        if text.is_empty() {
+            if let Some(fb) = fallback_text {
+                text = fb.to_owned();
+            }
+        }
+        let duration = self.started_at.elapsed().as_secs_f64();
+        let tokens = estimate_tokens(&text);
+        let active_secs = self
+            .first_text_at
+            .map(|t0| t0.elapsed().as_secs_f64().max(0.05))
+            .unwrap_or(duration.max(0.05));
+        let tps = (tokens as f64 / active_secs).min(5000.0);
+
+        let parts: Vec<PartRecord> = self
+            .parts
+            .iter()
+            .map(|(id, kind, t)| PartRecord {
+                id: id.clone(),
+                kind: *kind,
+                text: t.clone(),
+                metadata: Map::new(),
+            })
+            .collect();
+
+        MessageRecord {
+            id: message_id,
+            chat_id: self.chat_id.clone(),
+            ordinal,
+            role: Role::Assistant,
+            text,
+            parts,
+            sources: self.sources.clone(),
+            artifacts: self.artifacts.clone(),
+            attachments: Vec::new(),
+            research: None,
+            metrics: Some(MessageMetrics {
+                duration_seconds: duration,
+                thinking_seconds: (self.thinking_seconds > 0.0).then_some(self.thinking_seconds),
+                token_count: tokens,
+                tokens_per_second: tps,
+                is_token_estimated: true,
+                spark: vec![tps],
+            }),
+            model,
+            effort,
+            actions: vec!["copy".into(), "retry".into()],
+            created_at: now_unix(),
+        }
+    }
+}
+
+fn estimate_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let words = text.split_whitespace().count() as u64;
+    let chars = text.chars().count() as u64;
+    words.max(chars.div_ceil(4))
+}
+
+pub struct ActiveStream {
+    pub stream_id: u64,
+    pub chat_id: String,
+    pub cancel_tx: watch::Sender<bool>,
+    pub ring: Mutex<VecDeque<StreamChunk>>,
+    pub live_tx: broadcast::Sender<StreamChunk>,
+}
+
+pub struct MessagesService {
+    accounts: Arc<AccountsService>,
+    chats: Arc<ChatsService>,
+    events: broadcast::Sender<BroadcastEvent>,
+    next_stream_id: AtomicU64,
+    active_by_id: RwLock<HashMap<u64, Arc<ActiveStream>>>,
+    active_by_chat: RwLock<HashMap<String, u64>>,
+    default_tool_timeout: f64,
+}
+
+impl MessagesService {
+    pub fn new(
+        accounts: Arc<AccountsService>,
+        chats: Arc<ChatsService>,
+        events: broadcast::Sender<BroadcastEvent>,
+        default_tool_timeout: f64,
+    ) -> Self {
+        Self {
+            accounts,
+            chats,
+            events,
+            next_stream_id: AtomicU64::new(1),
+            active_by_id: RwLock::new(HashMap::new()),
+            active_by_chat: RwLock::new(HashMap::new()),
+            default_tool_timeout,
+        }
+    }
+
+    pub async fn active_count(&self) -> usize {
+        self.active_by_id.read().await.len()
+    }
+
+    pub async fn cancel_stream(&self, stream_id: u64) -> bool {
+        if let Some(s) = self.active_by_id.read().await.get(&stream_id) {
+            let _ = s.cancel_tx.send(true);
+            return true;
+        }
+        false
+    }
+
+    pub async fn cancel_chat(&self, chat_id: &str) -> bool {
+        if let Some(sid) = self.active_by_chat.read().await.get(chat_id).copied() {
+            return self.cancel_stream(sid).await;
+        }
+        false
+    }
+
+    /// Re-subscribe to an active stream from `last_seq` without losing buffered deltas.
+    pub async fn subscribe(
+        &self,
+        stream_id: u64,
+        last_seq: u64,
+    ) -> Result<(Vec<StreamChunk>, broadcast::Receiver<StreamChunk>), RpcError> {
+        let stream = self
+            .active_by_id
+            .read()
+            .await
+            .get(&stream_id)
+            .cloned()
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("Stream not active: {stream_id}"),
+                )
+            })?;
+        let rx = stream.live_tx.subscribe();
+        let replay: Vec<StreamChunk> = stream
+            .ring
+            .lock()
+            .await
+            .iter()
+            .filter(|c| c.seq > last_seq)
+            .cloned()
+            .collect();
+        Ok((replay, rx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_send(
+        self: &Arc<Self>,
+        chat_id: String,
+        prompt: String,
+        model: Option<String>,
+        effort: Option<String>,
+        tool: Option<String>,
+        action: Option<String>,
+        target_message_id: Option<String>,
+        attachments: Vec<String>,
+        tool_timeout_seconds: Option<f64>,
+    ) -> Result<(u64, broadcast::Receiver<StreamChunk>), RpcError> {
+        let chat = self.chats.get_summary(&chat_id).await?;
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (live_tx, live_rx) = broadcast::channel(128);
+        let active = Arc::new(ActiveStream {
+            stream_id,
+            chat_id: chat_id.clone(),
+            cancel_tx,
+            ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
+            live_tx,
+        });
+        self.active_by_id
+            .write()
+            .await
+            .insert(stream_id, Arc::clone(&active));
+        self.active_by_chat
+            .write()
+            .await
+            .insert(chat_id.clone(), stream_id);
+
+        let svc = Arc::clone(self);
+        let timeout = tool_timeout_seconds.unwrap_or(self.default_tool_timeout);
+        tokio::spawn(async move {
+            let push_chunk = |seq: u64, update: StreamUpdate, done: bool| {
+                let chunk = StreamChunk {
+                    stream_id,
+                    seq,
+                    update,
+                    done,
+                };
+                let act = Arc::clone(&active);
+                async move {
+                    let mut ring = act.ring.lock().await;
+                    if ring.len() >= RING_CAPACITY {
+                        ring.pop_front();
+                    }
+                    ring.push_back(chunk.clone());
+                    let _ = act.live_tx.send(chunk);
+                }
+            };
+
+            let lock = svc.chats.chat_lock(&chat_id).await;
+            let _guard = lock.lock().await;
+
+            let user_ord = svc.chats.next_ordinal(&chat_id).await.unwrap_or(0);
+            if action.as_deref() != Some("retry") {
+                let user_msg = MessageRecord {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    chat_id: chat_id.clone(),
+                    ordinal: user_ord,
+                    role: Role::User,
+                    text: prompt.clone(),
+                    parts: vec![PartRecord {
+                        id: "user_text".into(),
+                        kind: PartKind::Text,
+                        text: prompt.clone(),
+                        metadata: Map::new(),
+                    }],
+                    sources: Vec::new(),
+                    artifacts: Vec::new(),
+                    attachments: Vec::new(),
+                    research: None,
+                    metrics: None,
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    actions: vec!["copy".into(), "edit".into()],
+                    created_at: now_unix(),
+                };
+                let _ = svc.chats.save_messages(&chat_id, &[user_msg]).await;
+            }
+
+            let sess = match svc.accounts.session_for(&chat.account_key).await {
+                Ok(s) => s,
+                Err(err) => {
+                    let mut u = StreamUpdate::simple(StreamEventKind::Error, &chat_id);
+                    u.error = Some(err.message);
+                    push_chunk(1, u, true).await;
+                    svc.finish_stream(stream_id, &chat_id).await;
+                    return;
+                }
+            };
+
+            let (ev_tx, mut ev_rx) = mpsc::channel::<StreamUpdate>(64);
+            let req = ProviderSendRequest {
+                remote_chat_id: chat.remote_id.clone(),
+                prompt,
+                model: model.clone(),
+                effort: effort.clone(),
+                tool,
+                action,
+                target_message_id,
+                project_remote_id: chat.project_id.clone(),
+                temporary: chat.temporary,
+                attachments,
+                tool_timeout_seconds: timeout,
+            };
+
+            let cid_task = chat_id.clone();
+            let send_handle =
+                tokio::spawn(
+                    async move { sess.send_stream(req, &cid_task, ev_tx, cancel_rx).await },
+                );
+
+            let mut acc = StreamAccumulator::new(&chat_id);
+            let mut seq = 0u64;
+            while let Some(mut upd) = ev_rx.recv().await {
+                acc.apply(&upd);
+                if upd.kind == StreamEventKind::GenerationEnd {
+                    upd.message = Some(
+                        acc.build_message(
+                            upd.message_id
+                                .clone()
+                                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                            user_ord + 1,
+                            model.clone(),
+                            effort.clone(),
+                            None,
+                        ),
+                    );
+                }
+                seq += 1;
+                push_chunk(seq, upd, false).await;
+            }
+
+            match send_handle.await {
+                Ok(Ok(out)) => {
+                    if let Some(ref rid) = out.remote_chat_id {
+                        let _ = svc.chats.bind_remote_id(&chat_id, rid).await;
+                    }
+                    let msg = acc.build_message(
+                        out.message_id.clone(),
+                        user_ord + 1,
+                        model,
+                        effort,
+                        Some(&out.text),
+                    );
+                    let _ = svc
+                        .chats
+                        .save_messages(&chat_id, std::slice::from_ref(&msg))
+                        .await;
+                    let _ = svc.events.send(
+                        BroadcastEvent::new(EventNames::MESSAGE_SAVED, now_unix()).with_data(
+                            json!({
+                                "chat_id": chat_id,
+                                "message_id": msg.id,
+                                "account_key": chat.account_key,
+                            })
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default(),
+                        ),
+                    );
+                    let mut done_upd = StreamUpdate::simple(StreamEventKind::Completed, &chat_id);
+                    done_upd.message_id = Some(msg.id.clone());
+                    done_upd.message = Some(msg);
+                    seq += 1;
+                    push_chunk(seq, done_upd, true).await;
+                }
+                Ok(Err(err)) => {
+                    let mut err_upd = StreamUpdate::simple(StreamEventKind::Error, &chat_id);
+                    err_upd.error = Some(err.message);
+                    seq += 1;
+                    push_chunk(seq, err_upd, true).await;
+                }
+                Err(join_err) => {
+                    let mut err_upd = StreamUpdate::simple(StreamEventKind::Error, &chat_id);
+                    err_upd.error = Some(format!("Stream task failed: {join_err}"));
+                    seq += 1;
+                    push_chunk(seq, err_upd, true).await;
+                }
+            }
+            svc.finish_stream(stream_id, &chat_id).await;
+        });
+
+        Ok((stream_id, live_rx))
+    }
+
+    async fn finish_stream(&self, stream_id: u64, chat_id: &str) {
+        self.active_by_id.write().await.remove(&stream_id);
+        let mut by_chat = self.active_by_chat.write().await;
+        if by_chat.get(chat_id).copied() == Some(stream_id) {
+            by_chat.remove(chat_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_text_and_thinking_end_preserve_accumulated_text() {
+        let mut acc = StreamAccumulator::new("c1");
+        let mut t1 = StreamUpdate::simple(StreamEventKind::ThinkingDelta, "c1");
+        t1.part_id = Some("th1".into());
+        t1.delta = "reasoning step".into();
+        acc.apply(&t1);
+
+        let mut te = StreamUpdate::simple(StreamEventKind::ThinkingEnd, "c1");
+        te.part_id = Some("th1".into());
+        te.text = String::new();
+        acc.apply(&te);
+
+        let mut d1 = StreamUpdate::simple(StreamEventKind::TextDelta, "c1");
+        d1.part_id = Some("out1".into());
+        d1.delta = "Hello ".into();
+        acc.apply(&d1);
+
+        let mut d2 = StreamUpdate::simple(StreamEventKind::TextDelta, "c1");
+        d2.part_id = Some("out1".into());
+        d2.delta = "world!".into();
+        acc.apply(&d2);
+
+        let mut oe = StreamUpdate::simple(StreamEventKind::TextEnd, "c1");
+        oe.part_id = Some("out1".into());
+        oe.text = String::new();
+        acc.apply(&oe);
+
+        let msg = acc.build_message("m1".into(), 1, Some("gpt-6-2-instant".into()), None, None);
+        assert_eq!(msg.text, "Hello world!");
+        assert_eq!(msg.parts.len(), 2);
+        assert_eq!(msg.parts[0].text, "reasoning step");
+        assert_eq!(msg.parts[1].text, "Hello world!");
+    }
+}

@@ -1,0 +1,25 @@
+pub mod accounts;
+pub mod audio;
+pub mod chats;
+pub mod downloads;
+pub mod messages;
+pub mod models;
+pub mod projects;
+pub mod scheduler;
+pub mod search;
+pub mod settings;
+pub mod tags;
+pub mod updater;
+
+pub use accounts::AccountsService;
+pub use audio::AudioService;
+pub use chats::ChatsService;
+pub use downloads::DownloadsService;
+pub use messages::{MessagesService, StreamAccumulator};
+pub use models::ModelsService;
+pub use projects::ProjectsService;
+pub use scheduler::SchedulerService;
+pub use search::SearchService;
+pub use settings::SettingsService;
+pub use tags::TagsService;
+pub use updater::UpdaterService;

@@ -1,0 +1,64 @@
+//! Atomic `config.json` settings service.
+
+use serde_json::{Map, Value};
+use siopechat_protocol::{AppSettings, BroadcastEvent, ErrorCode, EventNames, RpcError};
+use tokio::sync::{broadcast, RwLock};
+
+use crate::concurrency::now_unix;
+use crate::paths::{atomic_write_private, AppPaths};
+
+pub struct SettingsService {
+    paths: AppPaths,
+    events: broadcast::Sender<BroadcastEvent>,
+    current: RwLock<AppSettings>,
+}
+
+impl SettingsService {
+    pub fn new(paths: AppPaths, events: broadcast::Sender<BroadcastEvent>) -> Self {
+        let loaded = Self::read_from_disk(&paths).unwrap_or_default();
+        Self {
+            paths,
+            events,
+            current: RwLock::new(loaded),
+        }
+    }
+
+    fn read_from_disk(paths: &AppPaths) -> Option<AppSettings> {
+        let raw = std::fs::read(&paths.settings_path).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    pub async fn get(&self) -> AppSettings {
+        self.current.read().await.clone()
+    }
+
+    pub async fn update(&self, patch: Map<String, Value>) -> Result<AppSettings, RpcError> {
+        let updated = {
+            let mut guard = self.current.write().await;
+            let mut merged = serde_json::to_value(&*guard)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+            if let Value::Object(ref mut obj) = merged {
+                for (k, v) in patch {
+                    obj.insert(k, v);
+                }
+            }
+            let next: AppSettings = serde_json::from_value(merged)
+                .map_err(|e| RpcError::new(ErrorCode::ValidationError, e.to_string()))?;
+            let bytes = serde_json::to_vec_pretty(&next)
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+            atomic_write_private(&self.paths.settings_path, &bytes).map_err(|e| {
+                RpcError::new(
+                    ErrorCode::StorageError,
+                    format!("Failed saving settings: {e}"),
+                )
+            })?;
+            *guard = next.clone();
+            next
+        };
+        let _ = self.events.send(BroadcastEvent::new(
+            EventNames::SETTINGS_CHANGED,
+            now_unix(),
+        ));
+        Ok(updated)
+    }
+}
