@@ -1,0 +1,20 @@
+[package]
+name = "siopechat-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Lightweight async Rust client SDK for siopechat-daemon (zero DB or provider dependencies)"
+
+[dependencies]
+bytes.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+siopechat-protocol.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
