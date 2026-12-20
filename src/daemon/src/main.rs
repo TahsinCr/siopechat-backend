@@ -205,6 +205,9 @@ async fn run_serve(args: CliArgs) {
             std::process::exit(1);
         }
     };
+    if !args.mock {
+        let _ = legacy_migrate::migrate_sessions_once(&engine).await;
+    }
 
     let idle_grace = Duration::from_secs(
         args.idle_grace_override

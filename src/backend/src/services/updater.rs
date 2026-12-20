@@ -24,17 +24,37 @@ pub trait VersionFetcher: Send + Sync {
 
 pub struct PyPiFetcher {
     client: reqwest::Client,
+    client_v4: reqwest::Client,
 }
 
 impl PyPiFetcher {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(8))
             .user_agent("siopechat-backend-updater/2")
             .build()
             .unwrap_or_default();
-        Self { client }
+        let client_v4 = reqwest::Client::builder()
+            .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(8))
+            .user_agent("siopechat-backend-updater/2")
+            .build()
+            .unwrap_or_else(|_| client.clone());
+        Self { client, client_v4 }
     }
+}
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut src = err.source();
+    while let Some(cause) = src {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        src = cause.source();
+    }
+    out
 }
 
 impl Default for PyPiFetcher {
@@ -47,12 +67,16 @@ impl Default for PyPiFetcher {
 impl VersionFetcher for PyPiFetcher {
     async fn fetch_latest(&self, package_name: &str) -> Result<(String, Option<String>), String> {
         let url = format!("https://pypi.org/pypi/{package_name}/json");
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("PyPI request failed: {e}"))?;
+        let resp = match self.client.get(&url).send().await {
+            Ok(r) => r,
+            Err(first) if first.is_timeout() || first.is_connect() => self
+                .client_v4
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("PyPI request failed: {}", format_error_chain(&e)))?,
+            Err(e) => return Err(format!("PyPI request failed: {}", format_error_chain(&e))),
+        };
         if !resp.status().is_success() {
             return Err(format!("PyPI returned HTTP {}", resp.status()));
         }
