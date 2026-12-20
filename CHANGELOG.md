@@ -9,6 +9,17 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.4.3] - 2026-12-20
+
+### Fixed
+
+- Preserved accumulated stream text when `OutputEnd` or `ThinkingEnd` arrives with empty `text=""` in `MessagesService._consume_operation` (`src/services/messages.py`), preventing provisional `generation_end` and final `completed` message parts from being wiped to empty strings (fixing disappearing ChatGPT replies at the end of streaming).
+- Added regression test `test_empty_output_and_thinking_end_preserve_accumulated_text` in `tests/test_prepare_and_metrics.py`.
+
+### Changed
+
+- Upgraded dependency to `webai-provider[browser-auth]>=3.2.6,<4` (fixing ChatGPT temporary-chat follow-up `HTTP 422` errors by omitting `temporary_chat_requests_personalization` after chat creation).
+
 ## [1.4.2] - 2026-12-19
 
 ### Added

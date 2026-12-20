@@ -30,7 +30,7 @@ dependencies = [
     "flowpipeline>=1.0.0,<2",
     "orjson>=3.10,<4",
     "platformdirs>=4,<5",
-    "webai-provider[browser-auth]>=3.2.4,<4",
+    "webai-provider[browser-auth]>=3.2.6,<4",
 ]
 
 [project.urls]

@@ -255,6 +255,95 @@ class PrepareAndMetricsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(len(final_m.spark) >= 2)
         self.assertGreater(min(final_m.spark), 60.0)
 
+    async def test_empty_output_and_thinking_end_preserve_accumulated_text(self) -> None:
+        from webaiprovider import (
+            GenerationEnd,
+            Message,
+            OutputBegin,
+            OutputDelta,
+            OutputEnd,
+            Response,
+            ThinkingBegin,
+            ThinkingDelta,
+            ThinkingEnd,
+        )
+
+        from siopechat_backend.services.messages import MessagesService
+
+        class _FakeOp:
+            def __init__(self) -> None:
+                self._events = [
+                    ThinkingBegin(part_id="th1"),
+                    ThinkingDelta(part_id="th1", delta="step one"),
+                    ThinkingEnd(part_id="th1", text=""),
+                    OutputBegin(part_id="out1"),
+                    OutputDelta(part_id="out1", delta="Hello "),
+                    OutputDelta(part_id="out1", delta="world!"),
+                    OutputEnd(part_id="out1", text=""),
+                    GenerationEnd(),
+                ]
+
+            async def stream(self):
+                for ev in self._events:
+                    yield ev
+
+            async def wait(self):
+                return Response(
+                    "Hello world!",
+                    id="resp_1",
+                    message=Message("hi", role="user", id="u_1"),
+                )
+
+        class _FakeChats:
+            async def _bind_confirmed_chat(self, *_: object) -> None:
+                return None
+
+            async def save_messages(self, *_: object) -> None:
+                return None
+
+        class _FakeEvents:
+            async def emit(self, *_: object, **__: object) -> None:
+                return None
+
+        class _FakeCache:
+            def put(self, *_: object, **__: object) -> None:
+                return None
+
+        svc = MessagesService.__new__(MessagesService)
+        svc._events = _FakeEvents()
+        svc._chats = _FakeChats()
+        svc._recent_responses = _FakeCache()
+        svc._active_ops = {}
+        svc._schedule_tail_prepare = lambda *_: None
+        updates = [
+            upd
+            async for upd in svc._consume_operation(
+                chat_id="chat_1",
+                op=_FakeOp(),
+                ordinal=1,
+                fallback_model="gpt-6-2-instant",
+                fallback_effort=None,
+            )
+        ]
+        gen_end = next(u for u in updates if u.kind == "generation_end")
+        completed = next(u for u in updates if u.kind == "completed")
+        self.assertEqual(gen_end.message.text, "Hello world!")
+        self.assertEqual(
+            [(p.kind, p.text) for p in gen_end.message.parts],
+            [
+                ("thinking", "step one"),
+                ("text", "Hello world!"),
+            ],
+        )
+        self.assertEqual(completed.message.text, "Hello world!")
+        self.assertEqual(
+            [(p.kind, p.text) for p in completed.message.parts],
+            [
+                ("thinking", "step one"),
+                ("text", "Hello world!"),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -416,7 +416,8 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, ThinkingEnd):
-                    acc.upsert_part(event.part_id, "thinking", text=event.text)
+                    if event.text:
+                        acc.upsert_part(event.part_id, "thinking", text=event.text)
                     acc.end_thinking()
                     m = acc.current_metrics()
                     yield StreamUpdate(
@@ -465,7 +466,8 @@ class MessagesService:
                         metadata={"spark": list(m.spark)},
                     )
                 elif isinstance(event, OutputEnd):
-                    acc.upsert_part(event.part_id, "text", text=event.text)
+                    if event.text:
+                        acc.upsert_part(event.part_id, "text", text=event.text)
                     acc.record_text_progress(force=True)
                     m = acc.current_metrics()
                     yield StreamUpdate(
