@@ -447,83 +447,15 @@ impl ChatsService {
         };
         let sess = self.accounts.session_for(&chat.account_key).await?;
         let raw_json = sess.get_chat_json(&rid).await?;
-        let val: serde_json::Value = serde_json::from_str(&raw_json).unwrap_or_default();
-        let remote_msgs = val
-            .get("messages")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let mut parsed: Vec<MessageRecord> = Vec::with_capacity(remote_msgs.len());
+        let now = now_unix();
+        let parsed = parse_remote_chat_messages(chat_id, &raw_json, now);
         let existing_ids: std::collections::HashSet<String> = self
             .get_all_messages(chat_id)
             .await?
             .into_iter()
             .map(|m| m.id)
             .collect();
-        let mut changed = false;
-        let now = now_unix();
-        for (idx, item) in remote_msgs.iter().enumerate() {
-            let id = item
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{chat_id}:sync:{idx}"));
-            let role = match item
-                .get("role")
-                .and_then(|v| v.as_str())
-                .unwrap_or("assistant")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "user" => Role::User,
-                "system" => Role::System,
-                "tool" => Role::Tool,
-                _ => Role::Assistant,
-            };
-            let text = item
-                .get("text")
-                .or_else(|| item.get("content"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_owned();
-            if !existing_ids.contains(&id) {
-                changed = true;
-            }
-            parsed.push(MessageRecord {
-                id,
-                chat_id: chat_id.to_owned(),
-                ordinal: item
-                    .get("ordinal")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(idx as i64),
-                role,
-                parts: vec![PartRecord {
-                    id: format!("p_{idx}"),
-                    kind: PartKind::Text,
-                    text: text.clone(),
-                    metadata: serde_json::Map::new(),
-                }],
-                text,
-                sources: Vec::new(),
-                artifacts: Vec::new(),
-                attachments: Vec::new(),
-                research: None,
-                metrics: None,
-                model: item
-                    .get("model")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned),
-                effort: item
-                    .get("effort")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned),
-                actions: Vec::new(),
-                created_at: item
-                    .get("created_at")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(now),
-            });
-        }
+        let changed = parsed.iter().any(|m| !existing_ids.contains(&m.id));
         if !parsed.is_empty() {
             self.save_messages(chat_id, &parsed).await?;
         }
@@ -817,5 +749,522 @@ impl ChatsService {
     pub async fn suspend(&self) {
         self.lru.lock().await.clear();
         self.locks.clear().await;
+    }
+}
+
+fn parse_timestamp_field(val: Option<&serde_json::Value>, fallback: f64) -> f64 {
+    let Some(v) = val else { return fallback };
+    if let Some(f) = v.as_f64() {
+        return f;
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            return dt.timestamp() as f64 + (dt.timestamp_subsec_nanos() as f64 / 1e9);
+        }
+    }
+    fallback
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_text_message(
+    id: String,
+    chat_id: &str,
+    ordinal: i64,
+    role: Role,
+    parts: Vec<PartRecord>,
+    text: String,
+    model: Option<String>,
+    effort: Option<String>,
+    created_at: f64,
+) -> MessageRecord {
+    let actions = if role == Role::Assistant {
+        vec!["copy".into(), "retry".into()]
+    } else {
+        vec!["copy".into(), "edit".into()]
+    };
+    MessageRecord {
+        id,
+        chat_id: chat_id.to_owned(),
+        ordinal,
+        role,
+        parts,
+        text,
+        sources: Vec::new(),
+        artifacts: Vec::new(),
+        attachments: Vec::new(),
+        research: None,
+        metrics: None,
+        model,
+        effort,
+        actions,
+        created_at,
+    }
+}
+
+fn extract_chatgpt_messages(
+    chat_id: &str,
+    root: &serde_json::Map<String, serde_json::Value>,
+    now: f64,
+) -> Vec<MessageRecord> {
+    let Some(mapping) = root.get("mapping").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut chain: Vec<&serde_json::Map<String, serde_json::Value>> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut cur = root.get("current_node").and_then(|v| v.as_str());
+    while let Some(nid) = cur {
+        if !seen.insert(nid) {
+            break;
+        }
+        let Some(node) = mapping.get(nid).and_then(|v| v.as_object()) else {
+            break;
+        };
+        chain.push(node);
+        cur = node.get("parent").and_then(|v| v.as_str());
+    }
+    if chain.is_empty() {
+        chain = mapping.values().filter_map(|v| v.as_object()).collect();
+    } else {
+        chain.reverse();
+    }
+
+    let mut out = Vec::new();
+    for node in chain {
+        let Some(msg) = node.get("message").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let role_str = msg
+            .get("author")
+            .and_then(|a| a.get("role"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let role = match role_str {
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            _ => continue,
+        };
+        let id = msg
+            .get("id")
+            .or_else(|| node.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if id.is_empty() {
+            continue;
+        }
+        let mut text_chunks: Vec<String> = Vec::new();
+        if let Some(content) = msg.get("content").and_then(|v| v.as_object()) {
+            if let Some(parts) = content.get("parts").and_then(|v| v.as_array()) {
+                for p in parts {
+                    if let Some(s) = p.as_str() {
+                        if !s.is_empty() {
+                            text_chunks.push(s.to_owned());
+                        }
+                    } else if let Some(s) = p.get("text").and_then(|v| v.as_str()) {
+                        if !s.is_empty() {
+                            text_chunks.push(s.to_owned());
+                        }
+                    }
+                }
+            }
+            if text_chunks.is_empty() {
+                if let Some(s) = content.get("text").and_then(|v| v.as_str()) {
+                    if !s.is_empty() {
+                        text_chunks.push(s.to_owned());
+                    }
+                }
+            }
+        }
+        if text_chunks.is_empty() {
+            continue;
+        }
+        let text = text_chunks.join("\n");
+        let channel = msg
+            .get("content")
+            .and_then(|c| c.get("channel"))
+            .and_then(|v| v.as_str());
+        let kind = if channel == Some("analysis") {
+            PartKind::Thinking
+        } else {
+            PartKind::Text
+        };
+        let ord = out.len() as i64;
+        let model = msg
+            .get("metadata")
+            .and_then(|m| m.get("model_slug"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let created_at = parse_timestamp_field(msg.get("create_time"), now);
+        out.push(make_text_message(
+            id.to_owned(),
+            chat_id,
+            ord,
+            role,
+            vec![PartRecord {
+                id: format!("p_{ord}"),
+                kind,
+                text: text.clone(),
+                metadata: serde_json::Map::new(),
+            }],
+            text,
+            model,
+            None,
+            created_at,
+        ));
+    }
+    out
+}
+
+fn extract_gemini_messages(
+    chat_id: &str,
+    data: &[serde_json::Value],
+    now: f64,
+) -> Vec<MessageRecord> {
+    let Some(turns) = data.first().and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, turn_val) in turns.iter().rev().enumerate() {
+        let Some(turn) = turn_val.as_array() else {
+            continue;
+        };
+        let rid = turn
+            .first()
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.get(1))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("turn-{idx}"));
+
+        if let Some(user_text) = turn
+            .get(2)
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let ord = out.len() as i64;
+            out.push(make_text_message(
+                format!("{rid}:user"),
+                chat_id,
+                ord,
+                Role::User,
+                vec![PartRecord {
+                    id: format!("p_{ord}"),
+                    kind: PartKind::Text,
+                    text: user_text.to_owned(),
+                    metadata: serde_json::Map::new(),
+                }],
+                user_text.to_owned(),
+                None,
+                None,
+                now,
+            ));
+        }
+
+        if let Some(cand) = turn
+            .get(3)
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_array())
+        {
+            let cand_id = cand
+                .first()
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{rid}:model"));
+            let mut model_text = cand
+                .get(1)
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if model_text.starts_with("http://googleusercontent.com/card_content/")
+                || model_text.starts_with("https://googleusercontent.com/card_content/")
+            {
+                if let Some(alt) = cand
+                    .get(22)
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                {
+                    model_text = alt.to_owned();
+                }
+            }
+            let thoughts_text = cand
+                .get(37)
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            let mut parts = Vec::new();
+            if let Some(th) = thoughts_text {
+                parts.push(PartRecord {
+                    id: format!("{cand_id}:thoughts"),
+                    kind: PartKind::Thinking,
+                    text: th,
+                    metadata: serde_json::Map::new(),
+                });
+            }
+            if !model_text.is_empty() {
+                parts.push(PartRecord {
+                    id: format!("{cand_id}:text"),
+                    kind: PartKind::Text,
+                    text: model_text.clone(),
+                    metadata: serde_json::Map::new(),
+                });
+            }
+            if !parts.is_empty() {
+                let ord = out.len() as i64;
+                out.push(make_text_message(
+                    cand_id,
+                    chat_id,
+                    ord,
+                    Role::Assistant,
+                    parts,
+                    model_text,
+                    None,
+                    None,
+                    now,
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Normalize provider-native chat JSON (ChatGPT `mapping`, Claude `chat_messages`,
+/// Grok `responses`, Gemini turn array, or normalized `messages`) into `MessageRecord`s.
+pub fn parse_remote_chat_messages(chat_id: &str, raw_json: &str, now: f64) -> Vec<MessageRecord> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+    if let serde_json::Value::Array(arr) = &val {
+        return extract_gemini_messages(chat_id, arr, now);
+    }
+    let Some(obj) = val.as_object() else {
+        return Vec::new();
+    };
+    if obj.get("mapping").is_some_and(|v| v.is_object()) {
+        return extract_chatgpt_messages(chat_id, obj, now);
+    }
+    let Some(raw_msgs) = obj
+        .get("chat_messages")
+        .or_else(|| obj.get("messages"))
+        .or_else(|| obj.get("responses"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::with_capacity(raw_msgs.len());
+    for (idx, item) in raw_msgs.iter().enumerate() {
+        let Some(entry) = item.as_object() else {
+            continue;
+        };
+        let id = entry
+            .get("uuid")
+            .or_else(|| entry.get("responseId"))
+            .or_else(|| entry.get("id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{chat_id}:sync:{idx}"));
+        let sender = entry
+            .get("sender")
+            .or_else(|| entry.get("role"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("assistant")
+            .to_ascii_lowercase();
+        let role = match sender.as_str() {
+            "human" | "user" => Role::User,
+            "system" => Role::System,
+            "tool" => Role::Tool,
+            _ => Role::Assistant,
+        };
+        let mut parts: Vec<PartRecord> = Vec::new();
+        let mut text_chunks: Vec<String> = Vec::new();
+        if let Some(content_arr) = entry.get("content").and_then(|v| v.as_array()) {
+            for (pidx, p) in content_arr.iter().enumerate() {
+                if let Some(s) = p.as_str() {
+                    if !s.is_empty() {
+                        text_chunks.push(s.to_owned());
+                        parts.push(PartRecord {
+                            id: format!("p_{idx}_{pidx}"),
+                            kind: PartKind::Text,
+                            text: s.to_owned(),
+                            metadata: serde_json::Map::new(),
+                        });
+                    }
+                } else if let Some(po) = p.as_object() {
+                    let ptype = po.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+                    let ptext = po
+                        .get("text")
+                        .or_else(|| po.get("thinking"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if ptext.is_empty() {
+                        continue;
+                    }
+                    let kind = if ptype == "thinking" {
+                        PartKind::Thinking
+                    } else {
+                        text_chunks.push(ptext.to_owned());
+                        PartKind::Text
+                    };
+                    parts.push(PartRecord {
+                        id: format!("p_{idx}_{pidx}"),
+                        kind,
+                        text: ptext.to_owned(),
+                        metadata: serde_json::Map::new(),
+                    });
+                }
+            }
+        }
+        let text = if !text_chunks.is_empty() {
+            text_chunks.join("\n")
+        } else {
+            entry
+                .get("text")
+                .or_else(|| entry.get("message"))
+                .or_else(|| entry.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+        if parts.is_empty() && !text.is_empty() {
+            parts.push(PartRecord {
+                id: format!("p_{idx}"),
+                kind: PartKind::Text,
+                text: text.clone(),
+                metadata: serde_json::Map::new(),
+            });
+        }
+        if parts.is_empty() && text.is_empty() {
+            continue;
+        }
+        let ord = entry
+            .get("ordinal")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(out.len() as i64);
+        let model = entry
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let effort = entry
+            .get("effort")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let created_at = parse_timestamp_field(
+            entry.get("created_at").or_else(|| entry.get("createTime")),
+            now,
+        );
+        out.push(make_text_message(
+            id, chat_id, ord, role, parts, text, model, effort, created_at,
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_chatgpt_mapping() {
+        let raw = r#"{
+            "current_node": "n2",
+            "mapping": {
+                "root": {"id": "root", "parent": null, "message": null},
+                "n1": {
+                    "id": "n1",
+                    "parent": "root",
+                    "message": {
+                        "id": "m1",
+                        "author": {"role": "user"},
+                        "content": {"parts": ["hello"]},
+                        "create_time": 1700000000.0
+                    }
+                },
+                "n2": {
+                    "id": "n2",
+                    "parent": "n1",
+                    "message": {
+                        "id": "m2",
+                        "author": {"role": "assistant"},
+                        "content": {"parts": ["hi there"]},
+                        "metadata": {"model_slug": "gpt-5"}
+                    }
+                }
+            }
+        }"#;
+        let msgs = parse_remote_chat_messages("c1", raw, 1.0);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, Role::User);
+        assert_eq!(msgs[0].text, "hello");
+        assert_eq!(msgs[1].role, Role::Assistant);
+        assert_eq!(msgs[1].text, "hi there");
+        assert_eq!(msgs[1].model.as_deref(), Some("gpt-5"));
+    }
+
+    #[test]
+    fn parse_claude_chat_messages_with_thinking() {
+        let raw = r#"{
+            "chat_messages": [
+                {"uuid": "u1", "sender": "human", "text": "q", "created_at": "2026-01-01T00:00:00Z"},
+                {"uuid": "a1", "sender": "assistant", "content": [
+                    {"type": "thinking", "thinking": "hmm"},
+                    {"type": "text", "text": "answer"}
+                ]}
+            ]
+        }"#;
+        let msgs = parse_remote_chat_messages("c2", raw, 1.0);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, Role::User);
+        assert_eq!(msgs[1].role, Role::Assistant);
+        assert_eq!(msgs[1].text, "answer");
+        assert_eq!(msgs[1].parts.len(), 2);
+        assert_eq!(msgs[1].parts[0].kind, PartKind::Thinking);
+    }
+
+    #[test]
+    fn parse_gemini_turn_array() {
+        let raw = r#"[
+            [
+                [["c_1", "r_2"], null, [["second question"]], [[["rc_2", ["second answer"]]]]],
+                [["c_1", "r_1"], null, [["first question"]], [[["rc_1", ["first answer"]]]]]
+            ]
+        ]"#;
+        let msgs = parse_remote_chat_messages("c3", raw, 1.0);
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0].text, "first question");
+        assert_eq!(msgs[1].text, "first answer");
+        assert_eq!(msgs[2].text, "second question");
+        assert_eq!(msgs[3].text, "second answer");
+    }
+
+    #[test]
+    fn parse_grok_responses() {
+        let raw = r#"{
+            "responses": [
+                {"responseId": "g1", "sender": "human", "message": "hey grok"},
+                {"responseId": "g2", "sender": "assistant", "message": "hey!"}
+            ]
+        }"#;
+        let msgs = parse_remote_chat_messages("c4", raw, 1.0);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, Role::User);
+        assert_eq!(msgs[0].text, "hey grok");
+        assert_eq!(msgs[1].role, Role::Assistant);
+        assert_eq!(msgs[1].text, "hey!");
     }
 }
