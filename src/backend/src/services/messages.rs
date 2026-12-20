@@ -11,7 +11,8 @@ use std::time::Instant;
 use serde_json::{json, Map};
 use siopechat_protocol::{
     ArtifactRecord, BroadcastEvent, ErrorCode, EventNames, MessageMetrics, MessageRecord, PartKind,
-    PartRecord, Role, RpcError, SourceRecord, StreamChunk, StreamEventKind, StreamUpdate,
+    PartRecord, ResearchRecord, Role, RpcError, SourceRecord, StreamChunk, StreamEventKind,
+    StreamUpdate,
 };
 use tokio::sync::{broadcast, mpsc, watch, Mutex, RwLock};
 
@@ -28,6 +29,7 @@ pub struct StreamAccumulator {
     parts: Vec<(String, PartKind, String)>,
     sources: Vec<SourceRecord>,
     artifacts: Vec<ArtifactRecord>,
+    research: Option<ResearchRecord>,
     started_at: Instant,
     thinking_started_at: Option<Instant>,
     thinking_seconds: f64,
@@ -41,6 +43,7 @@ impl StreamAccumulator {
             parts: Vec::new(),
             sources: Vec::new(),
             artifacts: Vec::new(),
+            research: None,
             started_at: Instant::now(),
             thinking_started_at: None,
             thinking_seconds: 0.0,
@@ -131,6 +134,11 @@ impl StreamAccumulator {
                     }
                 }
             }
+            StreamEventKind::ResearchPlan | StreamEventKind::ResearchProgress => {
+                if let Some(res) = &upd.research {
+                    self.research = Some(res.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -187,7 +195,7 @@ impl StreamAccumulator {
             sources: self.sources.clone(),
             artifacts: self.artifacts.clone(),
             attachments: Vec::new(),
-            research: None,
+            research: self.research.clone(),
             metrics: Some(MessageMetrics {
                 duration_seconds: duration,
                 thinking_seconds: (self.thinking_seconds > 0.0).then_some(self.thinking_seconds),
@@ -494,6 +502,118 @@ impl MessagesService {
         if by_chat.get(chat_id).copied() == Some(stream_id) {
             by_chat.remove(chat_id);
         }
+    }
+
+    pub async fn research_action(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        action: &str,
+        timeout_seconds: Option<f64>,
+    ) -> Result<ResearchRecord, RpcError> {
+        let chat = self.chats.get_summary(chat_id).await?;
+        let mut msgs = self.chats.get_all_messages(chat_id).await?;
+        let pos = msgs
+            .iter()
+            .position(|m| m.id == message_id)
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::NotFound,
+                    format!("Message not found in chat '{chat_id}': {message_id}"),
+                )
+            })?;
+        let mut rec = msgs[pos].research.clone().unwrap_or(ResearchRecord {
+            status: "idle".into(),
+            session_id: None,
+            plan_id: None,
+            plan_title: None,
+            plan_steps: Vec::new(),
+            countdown_seconds: None,
+            conversation_id: chat.remote_id.clone(),
+            message_id: Some(message_id.to_owned()),
+        });
+        let act = action.trim().to_ascii_lowercase();
+        if act == "status" {
+            return Ok(rec);
+        }
+
+        let rid = chat.remote_id.clone().ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::ValidationError,
+                "Chat has no remote ID for Deep Research",
+            )
+        })?;
+        let sess = self.accounts.session_for(&chat.account_key).await?;
+        let sid = rec
+            .session_id
+            .clone()
+            .unwrap_or_else(|| message_id.to_owned());
+
+        let updated = match act.as_str() {
+            "start" => {
+                if rec.session_id.is_some() {
+                    sess.research_approve(&sid, &rid).await?
+                } else {
+                    sess.research_start(
+                        &msgs[pos].text,
+                        &rid,
+                        msgs[pos].model.as_deref().unwrap_or(""),
+                    )
+                    .await?
+                }
+            }
+            "pause" => {
+                let mut paused = rec.clone();
+                paused.status = "paused".into();
+                paused
+            }
+            "cancel" => {
+                sess.research_cancel(&sid).await?;
+                let mut cancelled = rec.clone();
+                cancelled.status = "cancelled".into();
+                cancelled
+            }
+            "wait" | "poll" => {
+                let deadline = Instant::now()
+                    + std::time::Duration::from_secs_f64(timeout_seconds.unwrap_or(120.0).max(0.5));
+                let mut cur = sess.research_poll(&sid, &rid).await?;
+                while matches!(
+                    cur.status.as_str(),
+                    "planning" | "running" | "waiting_for_approval"
+                ) && Instant::now() < deadline
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    cur = sess.research_poll(&sid, &rid).await?;
+                }
+                cur
+            }
+            other => {
+                return Err(RpcError::new(
+                    ErrorCode::ValidationError,
+                    format!("Unsupported research action: {other}"),
+                ));
+            }
+        };
+        rec = updated;
+        rec.message_id = Some(message_id.to_owned());
+        msgs[pos].research = Some(rec.clone());
+        let _ = self
+            .chats
+            .save_messages(chat_id, std::slice::from_ref(&msgs[pos]))
+            .await;
+        let _ = self.events.send(
+            BroadcastEvent::new(EventNames::RESEARCH_UPDATED, now_unix()).with_data(
+                json!({
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "status": rec.status,
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            ),
+        );
+        Ok(rec)
     }
 }
 

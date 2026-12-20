@@ -27,8 +27,10 @@ impl Method {
     pub const ACCOUNTS_GET: &'static str = "accounts.get";
     pub const ACCOUNTS_RESOLVE: &'static str = "accounts.resolve";
     pub const ACCOUNTS_IMPORT_COOKIES: &'static str = "accounts.import_cookies";
+    pub const ACCOUNTS_IMPORT_COOKIE_FILE: &'static str = "accounts.import_cookie_file";
     pub const ACCOUNTS_UPDATE_CREDENTIALS: &'static str = "accounts.update_credentials";
     pub const ACCOUNTS_ADD_FROM_BROWSER: &'static str = "accounts.add_from_browser";
+    pub const ACCOUNTS_AUTH_FROM_BROWSER: &'static str = "accounts.auth_from_browser";
     pub const ACCOUNTS_AUTH_LOGIN: &'static str = "accounts.auth_login";
     pub const ACCOUNTS_LIST_BROWSER_PROFILES: &'static str = "accounts.list_browser_profiles";
     pub const ACCOUNTS_RENAME: &'static str = "accounts.rename";
@@ -64,6 +66,8 @@ impl Method {
 
     pub const AUDIO_GET_LIMITS: &'static str = "audio.get_limits";
     pub const AUDIO_INSPECT: &'static str = "audio.inspect";
+    pub const AUDIO_SUPPORTS_TRANSCRIPTION: &'static str = "audio.supports_transcription";
+    pub const AUDIO_VALIDATE: &'static str = "audio.validate";
     pub const AUDIO_TRANSCRIBE: &'static str = "audio.transcribe";
     pub const AUDIO_SESSION_START: &'static str = "audio.session_start";
     pub const AUDIO_SESSION_FINISH: &'static str = "audio.session_finish";
@@ -82,6 +86,7 @@ impl Method {
 
     pub const DOWNLOADS_LIST: &'static str = "downloads.list";
     pub const DOWNLOADS_ARTIFACT: &'static str = "downloads.artifact";
+    pub const DOWNLOADS_LIST_CHAT_ATTACHMENTS: &'static str = "downloads.list_chat_attachments";
     pub const DOWNLOADS_USER_ATTACHMENT: &'static str = "downloads.user_attachment";
     pub const DOWNLOADS_REMOVE: &'static str = "downloads.remove";
     pub const DOWNLOADS_PREVIEW: &'static str = "downloads.preview";

@@ -666,6 +666,74 @@ pub struct AudioLimits {
     pub max_bytes: Option<u64>,
     #[serde(default)]
     pub supported_formats: Vec<String>,
+    #[serde(default)]
+    pub supports_live_stream: bool,
+    #[serde(default)]
+    pub supports_language_hint: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioInfo {
+    pub format: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_width: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptionResult {
+    pub text: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserAuthError {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowserAuthReport {
+    #[serde(default)]
+    pub added: Vec<AccountInfo>,
+    #[serde(default)]
+    pub updated: Vec<AccountInfo>,
+    #[serde(default)]
+    pub errors: Vec<BrowserAuthError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerifyAccountResult {
+    pub account: AccountInfo,
+    #[serde(default)]
+    pub refreshed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncAccountResult {
+    #[serde(default)]
+    pub chats_changed: bool,
+    #[serde(default)]
+    pub projects_synced: usize,
+    #[serde(default)]
+    pub models_synced: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

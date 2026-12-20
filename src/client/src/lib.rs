@@ -13,11 +13,12 @@ use bytes::{Bytes, BytesMut};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use siopechat_protocol::{
-    encode_audio_frame, encode_json_frame, try_decode_frame, AccountInfo, AudioLimits,
-    AudioStreamEvent, BroadcastEvent, ChatPage, ChatSummary, ChatWindow, ClientFrame, ClientHello,
-    ErrorCode, FrameKind, Method, ModelInfo, ProjectRecord, RawCookie, RpcError, RpcRequest,
-    ScheduleRecord, SearchResult, ServerFrame, ServerHello, StreamChunk, TagRecord, UpdateInfo,
-    VERSION,
+    encode_audio_frame, encode_json_frame, try_decode_frame, AccountInfo, AudioInfo, AudioLimits,
+    AudioStreamEvent, BroadcastEvent, BrowserAuthReport, ChatPage, ChatSummary, ChatWindow,
+    ClientFrame, ClientHello, DownloadRecord, ErrorCode, FilePreview, FrameKind, Method, ModelInfo,
+    ProjectRecord, RawCookie, ResearchRecord, RpcError, RpcRequest, ScheduleRecord, SearchResult,
+    ServerFrame, ServerHello, StreamChunk, TagRecord, TranscriptionResult, UpdateInfo,
+    UserAttachmentRecord, VerifyAccountResult, VERSION,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
@@ -555,8 +556,209 @@ impl SiopeClient {
         self.call_typed(Method::SCHEDULES_LIST, json!({})).await
     }
 
+    pub async fn auth_from_browser(
+        &self,
+        provider: &str,
+        browser: Option<&str>,
+        profile_id: Option<&str>,
+    ) -> Result<BrowserAuthReport, RpcError> {
+        self.call_typed(
+            Method::ACCOUNTS_AUTH_FROM_BROWSER,
+            json!({ "provider": provider, "browser": browser, "profile_id": profile_id }),
+        )
+        .await
+    }
+
+    pub async fn import_cookie_file(
+        &self,
+        provider: &str,
+        file_path: &str,
+        label: Option<&str>,
+    ) -> Result<AccountInfo, RpcError> {
+        self.call_typed(
+            Method::ACCOUNTS_IMPORT_COOKIE_FILE,
+            json!({ "provider": provider, "file_path": file_path, "label": label }),
+        )
+        .await
+    }
+
+    pub async fn verify_account(&self, account_key: &str) -> Result<VerifyAccountResult, RpcError> {
+        self.call_typed(
+            Method::ACCOUNTS_VERIFY,
+            json!({ "account_key": account_key }),
+        )
+        .await
+    }
+
+    pub async fn sync_chat(&self, chat_id: &str) -> Result<bool, RpcError> {
+        let v = self
+            .call_raw(Method::CHATS_SYNC_CHAT, json!({ "chat_id": chat_id }))
+            .await?;
+        Ok(v.get("changed").and_then(Value::as_bool).unwrap_or(false))
+    }
+
+    pub async fn research_action(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        action: &str,
+        timeout_seconds: Option<f64>,
+    ) -> Result<ResearchRecord, RpcError> {
+        self.call_typed(
+            Method::MESSAGES_RESEARCH_ACTION,
+            json!({
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "action": action,
+                "timeout_seconds": timeout_seconds,
+            }),
+        )
+        .await
+    }
+
+    pub async fn download_artifact(
+        &self,
+        chat_id: &str,
+        artifact_ref: &str,
+        filename: Option<&str>,
+    ) -> Result<DownloadRecord, RpcError> {
+        self.call_typed(
+            Method::DOWNLOADS_ARTIFACT,
+            json!({ "chat_id": chat_id, "artifact_ref": artifact_ref, "filename": filename }),
+        )
+        .await
+    }
+
+    pub async fn list_chat_attachments(
+        &self,
+        chat_id: &str,
+    ) -> Result<Vec<UserAttachmentRecord>, RpcError> {
+        self.call_typed(
+            Method::DOWNLOADS_LIST_CHAT_ATTACHMENTS,
+            json!({ "chat_id": chat_id }),
+        )
+        .await
+    }
+
+    pub async fn download_user_attachment(
+        &self,
+        chat_id: &str,
+        attachment_ref: &str,
+        filename: Option<&str>,
+    ) -> Result<DownloadRecord, RpcError> {
+        self.call_typed(
+            Method::DOWNLOADS_USER_ATTACHMENT,
+            json!({ "chat_id": chat_id, "attachment_ref": attachment_ref, "filename": filename }),
+        )
+        .await
+    }
+
+    pub async fn list_downloads(
+        &self,
+        account_key: Option<&str>,
+        chat_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DownloadRecord>, RpcError> {
+        self.call_typed(
+            Method::DOWNLOADS_LIST,
+            json!({ "account_key": account_key, "chat_id": chat_id, "limit": limit }),
+        )
+        .await
+    }
+
+    pub async fn remove_download(
+        &self,
+        download_id: &str,
+        delete_file: bool,
+    ) -> Result<bool, RpcError> {
+        let v = self
+            .call_raw(
+                Method::DOWNLOADS_REMOVE,
+                json!({ "download_id": download_id, "delete_file": delete_file }),
+            )
+            .await?;
+        Ok(v.get("deleted").and_then(Value::as_bool).unwrap_or(false))
+    }
+
+    pub async fn read_preview(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<FilePreview, RpcError> {
+        self.call_typed(
+            Method::DOWNLOADS_PREVIEW,
+            json!({ "path": path, "max_bytes": max_bytes }),
+        )
+        .await
+    }
+
+    pub async fn supports_transcription(&self, account_key: &str) -> Result<bool, RpcError> {
+        let v = self
+            .call_raw(
+                Method::AUDIO_SUPPORTS_TRANSCRIPTION,
+                json!({ "account_key": account_key }),
+            )
+            .await?;
+        Ok(v.get("supported").and_then(Value::as_bool).unwrap_or(false))
+    }
+
+    pub async fn inspect_audio(
+        &self,
+        file_path: Option<&str>,
+        filename: Option<&str>,
+        format: Option<&str>,
+    ) -> Result<AudioInfo, RpcError> {
+        self.call_typed(
+            Method::AUDIO_INSPECT,
+            json!({ "file_path": file_path, "filename": filename, "format": format }),
+        )
+        .await
+    }
+
+    pub async fn validate_audio(
+        &self,
+        account_key: &str,
+        file_path: &str,
+    ) -> Result<AudioInfo, RpcError> {
+        self.call_typed(
+            Method::AUDIO_VALIDATE,
+            json!({ "account_key": account_key, "file_path": file_path }),
+        )
+        .await
+    }
+
+    pub async fn transcribe_file(
+        &self,
+        account_key: &str,
+        file_path: &str,
+        language: Option<&str>,
+    ) -> Result<TranscriptionResult, RpcError> {
+        self.call_typed(
+            Method::AUDIO_TRANSCRIBE,
+            json!({ "account_key": account_key, "file_path": file_path, "language": language }),
+        )
+        .await
+    }
+
     pub async fn check_update(&self) -> Result<UpdateInfo, RpcError> {
         self.call_typed(Method::UPDATER_CHECK, json!({})).await
+    }
+
+    pub async fn check_update_for(
+        &self,
+        package_name: Option<&str>,
+        current_version: Option<&str>,
+        force: bool,
+    ) -> Result<UpdateInfo, RpcError> {
+        self.call_typed(
+            Method::UPDATER_CHECK,
+            json!({
+                "package_name": package_name,
+                "current_version": current_version,
+                "force": force,
+            }),
+        )
+        .await
     }
 }
 

@@ -7,8 +7,8 @@
 use std::str::FromStr;
 
 use async_trait::async_trait;
-use siopechat_protocol::{BrowserProfileInfo, ErrorCode, RawCookie, RpcError};
-use webaiprovider::ProviderType;
+use siopechat_protocol::{AudioInfo, BrowserProfileInfo, ErrorCode, RawCookie, RpcError};
+use webaiprovider::{AudioFormat, ProviderType};
 
 #[derive(Debug, Clone)]
 pub struct LoginSpec {
@@ -96,6 +96,66 @@ pub async fn login_with_host(
     let spec = default_login_spec(provider)?;
     let raw = host.open_login(spec).await?;
     normalize_and_validate_cookies(provider, raw)
+}
+
+pub fn parse_audio_format(hint: Option<&str>, filename: &str) -> AudioFormat {
+    let raw = hint
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            std::path::Path::new(filename)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        });
+    match raw.as_str() {
+        "pcm" | "pcm16" => AudioFormat::Pcm16,
+        "wav" | "wave" => AudioFormat::Wav,
+        "opus" => AudioFormat::Opus,
+        "webm" | "webm_opus" => AudioFormat::WebmOpus,
+        "ogg" | "vorbis" | "ogg_vorbis" => AudioFormat::OggVorbis,
+        "m4a" | "mp4" | "aac" | "mp4_aac" => AudioFormat::Mp4Aac,
+        _ => AudioFormat::Unknown,
+    }
+}
+
+pub fn audio_format_name(fmt: AudioFormat) -> &'static str {
+    match fmt {
+        AudioFormat::Pcm16 => "pcm16",
+        AudioFormat::Wav => "wav",
+        AudioFormat::Opus => "opus",
+        AudioFormat::WebmOpus => "webm_opus",
+        AudioFormat::OggVorbis => "ogg_vorbis",
+        AudioFormat::Mp4Aac => "mp4_aac",
+        AudioFormat::Unknown => "unknown",
+    }
+}
+
+pub fn inspect_audio_bytes(
+    bytes: &[u8],
+    filename: &str,
+    format_hint: Option<&str>,
+    sample_rate_hz: u32,
+    channels: u16,
+) -> Result<AudioInfo, RpcError> {
+    if bytes.is_empty() {
+        return Err(RpcError::new(
+            ErrorCode::AudioError,
+            "Audio payload is empty",
+        ));
+    }
+    let hint = format_hint.map(|s| parse_audio_format(Some(s), filename));
+    let info = webaiprovider::inspect_audio(bytes, filename, hint, sample_rate_hz, channels)
+        .map_err(|e| RpcError::new(ErrorCode::AudioError, e.message).with_detail(e.code))?;
+    Ok(AudioInfo {
+        format: audio_format_name(info.format).into(),
+        size_bytes: info.size_bytes,
+        sample_rate_hz: info.sample_rate_hz,
+        channels: info.channels,
+        sample_width: info.sample_width,
+        duration_seconds: info.duration_seconds,
+    })
 }
 
 pub const fn has_desktop_browser_auth() -> bool {

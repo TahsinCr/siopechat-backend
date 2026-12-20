@@ -135,7 +135,7 @@ jobs:
 
       - name: Check formatting
         working-directory: siopechat-backend
-        run: cargo fmt -p siopechat-protocol -p siopechat-backend -p siopechat-daemon -p siopechat-client -- --check
+        run: cargo fmt -p siopechat-protocol -p siopechat-backend -p siopechat-daemon -p siopechat-client -p siopechat-tests -- --check
 
       - name: Run clippy
         working-directory: siopechat-backend
@@ -238,11 +238,11 @@ jobs:
 
       - name: Ruff lint
         working-directory: siopechat-backend
-        run: python -m ruff check bindings/python tests/test_daemon_v2.py run_tests.py
+        run: python -m ruff check bindings/python run_tests.py
 
       - name: Ruff format check
         working-directory: siopechat-backend
-        run: python -m ruff format --check bindings/python tests/test_daemon_v2.py run_tests.py
+        run: python -m ruff format --check bindings/python run_tests.py
 
       - name: Build siopechat-daemon for Python contract tests
         working-directory: siopechat-backend

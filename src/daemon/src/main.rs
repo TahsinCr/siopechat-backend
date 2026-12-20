@@ -312,6 +312,25 @@ async fn run_serve(args: CliArgs) {
         }
     });
 
+    // Zero-polling daily passive update checker (never auto-downloads binaries).
+    let upd_engine = Arc::clone(&engine);
+    let upd_shutdown = Arc::clone(&shutdown);
+    let upd_mock = args.mock;
+    let upd_task = tokio::spawn(async move {
+        if upd_mock {
+            return;
+        }
+        loop {
+            if upd_engine.settings.get().await.check_updates_on_start {
+                let _ = upd_engine.updater.check(None, None, false).await;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(86_400)) => {}
+                _ = upd_shutdown.notified() => break,
+            }
+        }
+    });
+
     // Accept loop (Unix Domain Socket on POSIX, Named Pipe on Windows).
     let accept_engine = Arc::clone(&engine);
     let accept_lc = Arc::clone(&lifecycle);
@@ -437,6 +456,7 @@ async fn run_serve(args: CliArgs) {
 
     let _ = accept_task.await;
     let _ = sched_task.await;
+    let _ = upd_task.await;
     engine.shutdown().await;
     #[cfg(unix)]
     {

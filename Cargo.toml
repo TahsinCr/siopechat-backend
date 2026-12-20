@@ -5,6 +5,7 @@ members = [
     "src/backend",
     "src/daemon",
     "src/client",
+    "tests",
 ]
 
 [workspace.package]
@@ -40,4 +41,5 @@ sha2 = "0.10"
 base64 = "0.22"
 async-trait = "0.1"
 fs2 = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tempfile = "3"

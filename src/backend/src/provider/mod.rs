@@ -10,13 +10,15 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use siopechat_protocol::{
     AudioLimits, AudioStreamEvent, ChatSummary, EffortOption, ErrorCode, ModelInfo,
-    ProjectAttachmentRecord, ProjectRecord, RawCookie, RpcError, StreamEventKind, StreamUpdate,
+    ProjectAttachmentRecord, ProjectRecord, RawCookie, ResearchRecord, RpcError, StreamEventKind,
+    StreamUpdate, TranscriptionResult,
 };
 use tokio::sync::{mpsc, Mutex};
 
 pub use auth::{
-    default_login_spec, extract_browser_cookies, has_desktop_browser_auth, list_browser_profiles,
-    login_interactive_desktop, login_with_host, LoginSpec, WebViewHost,
+    audio_format_name, default_login_spec, extract_browser_cookies, has_desktop_browser_auth,
+    inspect_audio_bytes, list_browser_profiles, login_interactive_desktop, login_with_host,
+    parse_audio_format, LoginSpec, WebViewHost,
 };
 pub use webai::WebAiProviderBackend;
 
@@ -65,6 +67,28 @@ pub trait ProviderSession: Send + Sync {
         remote_chat_id: &str,
         project_remote_id: Option<&str>,
     ) -> Result<(), RpcError>;
+    async fn download_resource(
+        &self,
+        remote_chat_id: &str,
+        resource_uri: &str,
+    ) -> Result<(Vec<u8>, String), RpcError>;
+    async fn research_start(
+        &self,
+        prompt: &str,
+        remote_chat_id: &str,
+        model_id: &str,
+    ) -> Result<ResearchRecord, RpcError>;
+    async fn research_approve(
+        &self,
+        session_id: &str,
+        remote_chat_id: &str,
+    ) -> Result<ResearchRecord, RpcError>;
+    async fn research_poll(
+        &self,
+        session_id: &str,
+        remote_chat_id: &str,
+    ) -> Result<ResearchRecord, RpcError>;
+    async fn research_cancel(&self, session_id: &str) -> Result<(), RpcError>;
     async fn send_stream(
         &self,
         req: ProviderSendRequest,
@@ -105,7 +129,7 @@ pub trait ProviderSession: Send + Sync {
         &self,
         file_path: &str,
         language: Option<&str>,
-    ) -> Result<String, RpcError>;
+    ) -> Result<TranscriptionResult, RpcError>;
     async fn open_audio_stream(
         &self,
         sample_rate_hz: u32,
@@ -301,6 +325,73 @@ impl ProviderSession for MockSession {
         Ok(())
     }
 
+    async fn download_resource(
+        &self,
+        _remote_chat_id: &str,
+        resource_uri: &str,
+    ) -> Result<(Vec<u8>, String), RpcError> {
+        Ok((
+            format!("mock-resource:{resource_uri}").into_bytes(),
+            "text/plain".into(),
+        ))
+    }
+
+    async fn research_start(
+        &self,
+        _prompt: &str,
+        remote_chat_id: &str,
+        _model_id: &str,
+    ) -> Result<ResearchRecord, RpcError> {
+        Ok(ResearchRecord {
+            status: "waiting_for_approval".into(),
+            session_id: Some(format!("mock-res-{}", uuid::Uuid::new_v4())),
+            plan_id: Some("plan-1".into()),
+            plan_title: Some("Mock Research Plan".into()),
+            plan_steps: vec!["Gather sources".into(), "Synthesize findings".into()],
+            countdown_seconds: Some(30),
+            conversation_id: Some(remote_chat_id.to_owned()),
+            message_id: None,
+        })
+    }
+
+    async fn research_approve(
+        &self,
+        session_id: &str,
+        remote_chat_id: &str,
+    ) -> Result<ResearchRecord, RpcError> {
+        Ok(ResearchRecord {
+            status: "running".into(),
+            session_id: Some(session_id.to_owned()),
+            plan_id: Some("plan-1".into()),
+            plan_title: Some("Mock Research Plan".into()),
+            plan_steps: vec!["Gather sources".into(), "Synthesize findings".into()],
+            countdown_seconds: None,
+            conversation_id: Some(remote_chat_id.to_owned()),
+            message_id: None,
+        })
+    }
+
+    async fn research_poll(
+        &self,
+        session_id: &str,
+        remote_chat_id: &str,
+    ) -> Result<ResearchRecord, RpcError> {
+        Ok(ResearchRecord {
+            status: "completed".into(),
+            session_id: Some(session_id.to_owned()),
+            plan_id: Some("plan-1".into()),
+            plan_title: Some("Mock Research Plan".into()),
+            plan_steps: vec!["Gather sources".into(), "Synthesize findings".into()],
+            countdown_seconds: None,
+            conversation_id: Some(remote_chat_id.to_owned()),
+            message_id: None,
+        })
+    }
+
+    async fn research_cancel(&self, _session_id: &str) -> Result<(), RpcError> {
+        Ok(())
+    }
+
     async fn send_stream(
         &self,
         req: ProviderSendRequest,
@@ -471,15 +562,22 @@ impl ProviderSession for MockSession {
             max_duration_seconds: Some(300.0),
             max_bytes: Some(16 * 1024 * 1024),
             supported_formats: vec!["pcm16".into(), "wav".into()],
+            supports_live_stream: true,
+            supports_language_hint: true,
         })
     }
 
     async fn transcribe_file(
         &self,
         file_path: &str,
-        _language: Option<&str>,
-    ) -> Result<String, RpcError> {
-        Ok(format!("[mock-transcript:{file_path}]"))
+        language: Option<&str>,
+    ) -> Result<TranscriptionResult, RpcError> {
+        Ok(TranscriptionResult {
+            text: format!("[mock-transcript:{file_path}]"),
+            provider: self.provider.clone(),
+            language: language.map(str::to_owned),
+            duration_seconds: None,
+        })
     }
 
     async fn open_audio_stream(

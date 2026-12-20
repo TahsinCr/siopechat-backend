@@ -1,0 +1,65 @@
+[package]
+name = "siopechat-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "siopechat_tests_common"
+path = "common.rs"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+siopechat-backend.workspace = true
+siopechat-protocol.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+siopechat-client = { path = "../src/client", version = "2.0.0" }
+
+[[test]]
+name = "accounts_models"
+path = "accounts_models.rs"
+
+[[test]]
+name = "chats_history"
+path = "chats_history.rs"
+
+[[test]]
+name = "messages_tools"
+path = "messages_tools.rs"
+
+[[test]]
+name = "downloads_files"
+path = "downloads_files.rs"
+
+[[test]]
+name = "audio"
+path = "audio.rs"
+
+[[test]]
+name = "projects"
+path = "projects.rs"
+
+[[test]]
+name = "search_tags"
+path = "search_tags.rs"
+
+[[test]]
+name = "settings_updater"
+path = "settings_updater.rs"
+
+[[test]]
+name = "storage_paths"
+path = "storage_paths.rs"
+
+[[test]]
+name = "daemon_ipc"
+path = "daemon_ipc.rs"

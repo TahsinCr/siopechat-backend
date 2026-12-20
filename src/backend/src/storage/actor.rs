@@ -20,9 +20,26 @@ use crate::storage::migrations::apply_migrations;
 
 /// Unicode + Turkish case-folding helper matching v1 `fold_search_text`.
 pub fn fold_search_text(text: &str) -> String {
-    text.replace('İ', "i")
-        .to_lowercase()
-        .replace('\u{0307}', "")
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            'İ' | 'I' | 'ı' | 'i' => out.push('i'),
+            'Ş' | 'ş' => out.push('s'),
+            'Ğ' | 'ğ' => out.push('g'),
+            'Ç' | 'ç' => out.push('c'),
+            'Ö' | 'ö' => out.push('o'),
+            'Ü' | 'ü' => out.push('u'),
+            '\u{0307}' => {}
+            other => {
+                for lower in other.to_lowercase() {
+                    if lower != '\u{0307}' {
+                        out.push(lower);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 type DbJob = Box<dyn FnOnce(&mut Connection) + Send + 'static>;

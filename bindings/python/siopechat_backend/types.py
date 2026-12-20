@@ -172,8 +172,16 @@ class AppPaths:
     @classmethod
     def resolve(cls, root: str | os.PathLike[str] | None = None) -> AppPaths:
         env_root = os.environ.get("SIOPECHAT_HOME")
+        portable_flag = os.environ.get("SIOPECHAT_PORTABLE", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        portable_root = os.environ.get("SIOPECHAT_PORTABLE_ROOT")
         if root is not None:
             home = Path(root).expanduser().resolve()
+        elif portable_flag and portable_root:
+            home = (Path(portable_root).expanduser().resolve() / ".siopechat").resolve()
         elif env_root:
             home = Path(env_root).expanduser().resolve()
         else:
@@ -683,6 +691,72 @@ class AudioLimits:
     max_duration_seconds: float | None = None
     max_bytes: int | None = None
     supported_formats: tuple[str, ...] = ()
+    supports_live_stream: bool = False
+    supports_language_hint: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AudioInfo:
+    format: str
+    size_bytes: int
+    sample_rate_hz: int | None = None
+    channels: int | None = None
+    sample_width: int | None = None
+    duration_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptionResult:
+    text: str
+    provider: str
+    language: str | None = None
+    duration_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserAuthError:
+    provider: str
+    code: str
+    message: str
+    browser: str | None = None
+    profile: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BrowserAuthReport:
+    added: tuple[AccountInfo, ...] = ()
+    updated: tuple[AccountInfo, ...] = ()
+    errors: tuple[BrowserAuthError, ...] = ()
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> BrowserAuthReport:
+        return cls(
+            added=tuple(AccountInfo.from_dict(a) for a in (d.get("added") or ())),
+            updated=tuple(AccountInfo.from_dict(a) for a in (d.get("updated") or ())),
+            errors=tuple(BrowserAuthError(**e) for e in (d.get("errors") or ())),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyAccountResult:
+    account: AccountInfo
+    refreshed: bool = False
+    method: str | None = None
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> VerifyAccountResult:
+        return cls(
+            account=AccountInfo.from_dict(d["account"]),
+            refreshed=bool(d.get("refreshed", False)),
+            method=d.get("method"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SyncAccountResult:
+    chats_changed: bool = False
+    projects_synced: int = 0
+    models_synced: int = 0
 
 
 @dataclass(frozen=True, slots=True)

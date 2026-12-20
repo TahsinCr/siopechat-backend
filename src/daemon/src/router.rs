@@ -100,7 +100,7 @@ where
                                         daemon_pid: std::process::id(),
                                         state: lifecycle.state().await,
                                         capabilities: engine.capabilities(),
-                                        update_notice: None,
+                                        update_notice: engine.updater.cached_daemon_notice().await,
                                         active_clients: lifecycle.client_count(),
                                         active_jobs: engine.active_jobs().await,
                                     });
@@ -421,6 +421,26 @@ async fn dispatch_rpc(
             (Ok(k), Ok(l)) => engine.accounts.rename(&k, &l).await.and_then(to_val),
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
+        Method::ACCOUNTS_IMPORT_COOKIE_FILE => {
+            match (req_s(p, "provider"), req_s(p, "file_path")) {
+                (Ok(prov), Ok(fp)) => engine
+                    .accounts
+                    .import_cookie_file(&prov, &fp, s(p, "label"))
+                    .await
+                    .and_then(to_val),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        Method::ACCOUNTS_AUTH_FROM_BROWSER => to_val(
+            engine
+                .accounts
+                .auth_from_browser(
+                    s(p, "provider").unwrap_or("all"),
+                    s(p, "browser"),
+                    s(p, "profile_id").or_else(|| s(p, "profile")),
+                )
+                .await,
+        ),
         Method::ACCOUNTS_VERIFY => match req_s(p, "account_key") {
             Ok(k) => engine.accounts.verify(&k).await.and_then(to_val),
             Err(e) => Err(e),
@@ -480,7 +500,7 @@ async fn dispatch_rpc(
                 s(p, "account_key"),
                 s(p, "project_id"),
                 p.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
-                p.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize,
+                p.get("limit").and_then(Value::as_u64).map(|v| v as usize),
             )
             .await
             .and_then(to_val),
@@ -502,15 +522,28 @@ async fn dispatch_rpc(
             Err(e) => Err(e),
         },
         Method::CHATS_OPEN | Method::CHATS_GET_MESSAGES => match req_s(p, "chat_id") {
-            Ok(cid) => engine
-                .chats
-                .get_messages(
-                    &cid,
-                    p.get("limit").and_then(Value::as_u64).map(|v| v as usize),
-                    p.get("before_ordinal").and_then(Value::as_i64),
-                )
-                .await
-                .and_then(to_val),
+            Ok(cid) => {
+                let roles: Option<Vec<String>> =
+                    p.get("roles").and_then(Value::as_array).map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    });
+                engine
+                    .chats
+                    .get_messages_filtered(
+                        &cid,
+                        p.get("limit").and_then(Value::as_u64).map(|v| v as usize),
+                        p.get("before_ordinal").and_then(Value::as_i64),
+                        p.get("tail").and_then(Value::as_u64).map(|v| v as usize),
+                        p.get("head").and_then(Value::as_u64).map(|v| v as usize),
+                        p.get("from_ordinal").and_then(Value::as_i64),
+                        p.get("to_ordinal").and_then(Value::as_i64),
+                        roles.as_deref(),
+                    )
+                    .await
+                    .and_then(to_val)
+            }
             Err(e) => Err(e),
         },
         Method::CHATS_GET_ALL_MESSAGES => match req_s(p, "chat_id") {
@@ -530,7 +563,11 @@ async fn dispatch_rpc(
             Err(e) => Err(e),
         },
         Method::CHATS_BRANCH => match (req_s(p, "chat_id"), req_s(p, "message_id")) {
-            (Ok(cid), Ok(mid)) => engine.chats.branch(&cid, &mid).await.and_then(to_val),
+            (Ok(cid), Ok(mid)) => engine
+                .chats
+                .branch(&cid, &mid, s(p, "title"))
+                .await
+                .and_then(to_val),
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
         Method::CHATS_MOVE_TO_PROJECT => match req_s(p, "chat_id") {
@@ -545,6 +582,14 @@ async fn dispatch_rpc(
             Ok(k) => engine
                 .chats
                 .sync_account(&k)
+                .await
+                .map(|changed| json!({ "changed": changed })),
+            Err(e) => Err(e),
+        },
+        Method::CHATS_SYNC_CHAT => match req_s(p, "chat_id") {
+            Ok(cid) => engine
+                .chats
+                .sync_chat(&cid)
                 .await
                 .map(|changed| json!({ "changed": changed })),
             Err(e) => Err(e),
@@ -665,8 +710,67 @@ async fn dispatch_rpc(
                 ))
             }
         }
+        Method::MESSAGES_RESEARCH_ACTION => {
+            match (
+                req_s(p, "chat_id"),
+                req_s(p, "message_id"),
+                req_s(p, "action"),
+            ) {
+                (Ok(cid), Ok(mid), Ok(act)) => engine
+                    .messages
+                    .research_action(
+                        &cid,
+                        &mid,
+                        &act,
+                        p.get("timeout_seconds")
+                            .or_else(|| p.get("timeout"))
+                            .and_then(Value::as_f64),
+                    )
+                    .await
+                    .and_then(to_val),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+            }
+        }
         Method::AUDIO_GET_LIMITS => match req_s(p, "account_key") {
             Ok(k) => engine.audio.get_limits(&k).await.and_then(to_val),
+            Err(e) => Err(e),
+        },
+        Method::AUDIO_SUPPORTS_TRANSCRIPTION => match req_s(p, "account_key") {
+            Ok(k) => engine
+                .audio
+                .supports_transcription(&k)
+                .await
+                .map(|supported| json!({ "supported": supported })),
+            Err(e) => Err(e),
+        },
+        Method::AUDIO_INSPECT => engine
+            .audio
+            .inspect(
+                s(p, "file_path"),
+                s(p, "audio_bytes_b64"),
+                s(p, "filename"),
+                s(p, "format"),
+                p.get("sample_rate_hz")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(16000) as u32,
+                p.get("channels").and_then(Value::as_u64).unwrap_or(1) as u16,
+            )
+            .await
+            .and_then(to_val),
+        Method::AUDIO_VALIDATE => match req_s(p, "account_key") {
+            Ok(k) => engine
+                .audio
+                .validate(
+                    &k,
+                    s(p, "file_path"),
+                    s(p, "audio_bytes_b64"),
+                    s(p, "filename"),
+                    s(p, "format"),
+                    p.get("sample_rate_hz").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    p.get("channels").and_then(Value::as_u64).unwrap_or(0) as u16,
+                )
+                .await
+                .and_then(to_val),
             Err(e) => Err(e),
         },
         Method::AUDIO_TRANSCRIBE => match (req_s(p, "account_key"), req_s(p, "file_path")) {
@@ -674,7 +778,7 @@ async fn dispatch_rpc(
                 .audio
                 .transcribe_file(&k, &fp, s(p, "language"))
                 .await
-                .map(|text| json!({ "text": text })),
+                .and_then(to_val),
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
         Method::AUDIO_SESSION_START => match req_s(p, "account_key") {
@@ -812,13 +916,43 @@ async fn dispatch_rpc(
         }
         Method::DOWNLOADS_LIST => engine
             .downloads
-            .list(p.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize)
+            .list(
+                s(p, "account_key"),
+                s(p, "chat_id"),
+                p.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize,
+            )
             .await
             .and_then(to_val),
+        Method::DOWNLOADS_ARTIFACT => match (req_s(p, "chat_id"), req_s(p, "artifact_ref")) {
+            (Ok(cid), Ok(aref)) => engine
+                .downloads
+                .download_artifact(&cid, &aref, s(p, "filename"))
+                .await
+                .and_then(to_val),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        Method::DOWNLOADS_LIST_CHAT_ATTACHMENTS => match req_s(p, "chat_id") {
+            Ok(cid) => engine
+                .downloads
+                .list_chat_attachments(&cid)
+                .await
+                .and_then(to_val),
+            Err(e) => Err(e),
+        },
+        Method::DOWNLOADS_USER_ATTACHMENT => {
+            match (req_s(p, "chat_id"), req_s(p, "attachment_ref")) {
+                (Ok(cid), Ok(aref)) => engine
+                    .downloads
+                    .download_user_attachment(&cid, &aref, s(p, "filename"))
+                    .await
+                    .and_then(to_val),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
         Method::DOWNLOADS_REMOVE => match req_s(p, "download_id") {
             Ok(id) => engine
                 .downloads
-                .remove(&id)
+                .remove(&id, b(p, "delete_file", true))
                 .await
                 .map(|deleted| json!({ "deleted": deleted })),
             Err(e) => Err(e),
@@ -828,7 +962,10 @@ async fn dispatch_rpc(
                 .downloads
                 .read_preview(
                     std::path::Path::new(&path),
-                    p.get("max_chars").and_then(Value::as_u64).unwrap_or(16_384) as usize,
+                    p.get("max_bytes")
+                        .or_else(|| p.get("max_chars"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(16_384) as usize,
                 )
                 .await
                 .and_then(to_val),
@@ -863,6 +1000,7 @@ async fn dispatch_rpc(
                     s(p, "query").unwrap_or(""),
                     scope,
                     s(p, "account_key"),
+                    s(p, "chat_id"),
                     p.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize,
                 )
                 .await
@@ -970,25 +1108,29 @@ async fn dispatch_rpc(
                 let chats = engine.chats.sync_account(&key).await;
                 let projects = engine.projects.sync_account(&key).await;
                 let models = engine.models.sync_account(&key).await;
-                Ok(json!({
-                    "account_key": key,
-                    "chats": chats.unwrap_or(false),
-                    "projects": projects.map(|v| v.len()).unwrap_or(0),
-                    "models": models.map(|v| v.len()).unwrap_or(0),
-                }))
+                to_val(siopechat_protocol::SyncAccountResult {
+                    chats_changed: chats.unwrap_or(false),
+                    projects_synced: projects.map(|v| v.len()).unwrap_or(0),
+                    models_synced: models.map(|v| v.len()).unwrap_or(0),
+                })
             }
             Err(e) => Err(e),
         },
         Method::SYNC_ALL => match engine.accounts.list().await {
             Ok(accounts) => {
-                let mut synced = 0usize;
+                let mut results = serde_json::Map::new();
                 for acc in accounts.into_iter().filter(|a| a.enabled) {
-                    let _ = engine.chats.sync_account(&acc.key).await;
-                    let _ = engine.projects.sync_account(&acc.key).await;
-                    let _ = engine.models.sync_account(&acc.key).await;
-                    synced += 1;
+                    let chats = engine.chats.sync_account(&acc.key).await;
+                    let projects = engine.projects.sync_account(&acc.key).await;
+                    let models = engine.models.sync_account(&acc.key).await;
+                    let entry = siopechat_protocol::SyncAccountResult {
+                        chats_changed: chats.unwrap_or(false),
+                        projects_synced: projects.map(|v| v.len()).unwrap_or(0),
+                        models_synced: models.map(|v| v.len()).unwrap_or(0),
+                    };
+                    results.insert(acc.key, serde_json::to_value(entry).unwrap_or(Value::Null));
                 }
-                Ok(json!({ "synced_accounts": synced }))
+                Ok(Value::Object(results))
             }
             Err(e) => Err(e),
         },
@@ -1011,7 +1153,16 @@ async fn dispatch_rpc(
             )
             .await
             .and_then(to_val),
-        Method::UPDATER_CHECK => to_val(engine.updater.current_info()),
+        Method::UPDATER_CHECK => to_val(
+            engine
+                .updater
+                .check(
+                    s(p, "package_name"),
+                    s(p, "current_version"),
+                    b(p, "force", false),
+                )
+                .await,
+        ),
         other => Err(RpcError::new(
             ErrorCode::NotFound,
             format!("Unknown RPC method: {other}"),

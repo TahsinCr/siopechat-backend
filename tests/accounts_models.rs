@@ -1,0 +1,100 @@
+//! Account dedupe, cookie files, credentials rotation, disabled guard, and model cache TTL.
+
+use std::sync::atomic::Ordering;
+
+use siopechat_protocol::ErrorCode;
+use siopechat_tests_common::{open_fake_engine, sample_cookie};
+
+#[tokio::test]
+async fn account_dedupe_cookie_file_disabled_guard_and_model_cache() {
+    let (dir, engine, state) = open_fake_engine().await;
+    let mut ev_rx = engine.events.subscribe();
+
+    let acc = engine
+        .accounts
+        .import_cookies(
+            "chatgpt",
+            Some("main"),
+            vec![sample_cookie("tok-1")],
+            Some("cookies"),
+            None,
+            None,
+            Some("req-1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(acc.key, "chatgpt:main");
+
+    // Duplicate session without idempotency key returns DuplicateSession pointing at existing key.
+    let err = engine
+        .accounts
+        .import_cookies(
+            "chatgpt",
+            Some("second"),
+            vec![sample_cookie("tok-1")],
+            Some("cookies"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::DuplicateSession);
+    assert_eq!(err.existing_account_key.as_deref(), Some("chatgpt:main"));
+
+    // Broadcast event must never expose cookie values.
+    let ev = ev_rx.recv().await.unwrap();
+    assert_eq!(ev.event_type, "account.added");
+    let ev_json = serde_json::to_string(&ev).unwrap();
+    assert!(!ev_json.contains("tok-1"));
+
+    // Cookie file import (name->value JSON object format).
+    let cookie_file = dir.path().join("gemini_cookies.json");
+    std::fs::write(&cookie_file, r#"{"__Secure-1PSID":"gem-tok-99"}"#).unwrap();
+    let gem = engine
+        .accounts
+        .import_cookie_file("gemini", cookie_file.to_str().unwrap(), Some("work"))
+        .await
+        .unwrap();
+    assert_eq!(gem.key, "gemini:work");
+
+    // Model cache hits on repeat list, refreshes on force_refresh=true.
+    let models = engine
+        .models
+        .list(&acc.key, false, false, false)
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(state.models_calls.load(Ordering::Relaxed), 1);
+    let temp = engine
+        .models
+        .list(&acc.key, false, true, false)
+        .await
+        .unwrap();
+    assert_eq!(temp.len(), 1);
+    assert_eq!(temp[0].id, "fast-1");
+    assert_eq!(state.models_calls.load(Ordering::Relaxed), 1);
+    engine
+        .models
+        .list(&acc.key, true, false, false)
+        .await
+        .unwrap();
+    assert_eq!(state.models_calls.load(Ordering::Relaxed), 2);
+
+    // Credentials rotation updates cleanly; verify returns VerifyAccountResult.
+    let rotated = engine
+        .accounts
+        .update_credentials(&acc.key, vec![sample_cookie("tok-2")])
+        .await
+        .unwrap();
+    assert!(rotated.authenticated);
+    let ver = engine.accounts.verify(&acc.key).await.unwrap();
+    assert_eq!(ver.account.key, acc.key);
+
+    // Disabling an account blocks opening provider sessions.
+    engine.accounts.set_enabled(&acc.key, false).await.unwrap();
+    let dis_err = engine.accounts.session_for(&acc.key).await.err().unwrap();
+    assert_eq!(dis_err.code, ErrorCode::ValidationError);
+
+    engine.shutdown().await;
+}

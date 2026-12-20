@@ -7,8 +7,8 @@ use rusqlite::{params, Row};
 use serde_json::json;
 use siopechat_protocol::{
     ArtifactRecord, BroadcastEvent, ChatPage, ChatSummary, ChatWindow, ErrorCode, EventNames,
-    MessageMetrics, MessageRecord, PartRecord, ResearchRecord, Role, RpcError, SourceRecord,
-    UserAttachmentRecord,
+    MessageMetrics, MessageRecord, PartKind, PartRecord, ResearchRecord, Role, RpcError,
+    SourceRecord, UserAttachmentRecord,
 };
 use tokio::sync::{broadcast, Mutex};
 
@@ -133,9 +133,9 @@ impl ChatsService {
         account_key: Option<&str>,
         project_id: Option<&str>,
         offset: usize,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<ChatPage, RpcError> {
-        let lim = limit.clamp(1, 500);
+        let lim = limit.unwrap_or(500).clamp(1, 5000);
         let fetch = (lim + 1) as i64;
         let off = offset as i64;
         let acc = account_key.map(str::to_owned);
@@ -354,6 +354,191 @@ impl ChatsService {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_messages_filtered(
+        &self,
+        chat_id: &str,
+        limit: Option<usize>,
+        before_ordinal: Option<i64>,
+        tail: Option<usize>,
+        head: Option<usize>,
+        from_ordinal: Option<i64>,
+        to_ordinal: Option<i64>,
+        roles: Option<&[String]>,
+    ) -> Result<ChatWindow, RpcError> {
+        let chat = self.get_summary(chat_id).await?;
+        if chat.temporary {
+            return Ok(ChatWindow {
+                chat,
+                messages: Vec::new(),
+                has_older: false,
+                oldest_ordinal: None,
+                newest_ordinal: None,
+                from_cache: true,
+            });
+        }
+        let has_advanced = tail.is_some()
+            || head.is_some()
+            || from_ordinal.is_some()
+            || to_ordinal.is_some()
+            || roles.is_some_and(|r| !r.is_empty());
+        if !has_advanced {
+            return self.get_messages(chat_id, limit, before_ordinal).await;
+        }
+        let mut all = self.get_all_messages(chat_id).await?;
+        if let Some(before) = before_ordinal {
+            all.retain(|m| m.ordinal < before);
+        }
+        if let Some(from) = from_ordinal {
+            all.retain(|m| m.ordinal >= from);
+        }
+        if let Some(to) = to_ordinal {
+            all.retain(|m| m.ordinal <= to);
+        }
+        if let Some(role_filter) = roles.filter(|r| !r.is_empty()) {
+            all.retain(|m| {
+                role_filter
+                    .iter()
+                    .any(|rf| rf.eq_ignore_ascii_case(m.role.as_str()))
+            });
+        }
+        let mut has_older = false;
+        if let Some(h) = head {
+            let take = h.max(1);
+            all.truncate(take);
+        } else if let Some(t) = tail.or(limit) {
+            let take = t.max(1);
+            if all.len() > take {
+                has_older = true;
+                all = all.split_off(all.len() - take);
+            }
+        }
+        let oldest_ordinal = all.first().map(|m| m.ordinal);
+        let newest_ordinal = all.last().map(|m| m.ordinal);
+        Ok(ChatWindow {
+            chat,
+            messages: all,
+            has_older,
+            oldest_ordinal,
+            newest_ordinal,
+            from_cache: true,
+        })
+    }
+
+    pub async fn sync_chat(&self, chat_id: &str) -> Result<bool, RpcError> {
+        let chat = self.get_summary(chat_id).await?;
+        if chat.temporary {
+            return Ok(false);
+        }
+        let Some(rid) = chat.remote_id.clone() else {
+            return Ok(false);
+        };
+        let sess = self.accounts.session_for(&chat.account_key).await?;
+        let raw_json = sess.get_chat_json(&rid).await?;
+        let val: serde_json::Value = serde_json::from_str(&raw_json).unwrap_or_default();
+        let remote_msgs = val
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut parsed: Vec<MessageRecord> = Vec::with_capacity(remote_msgs.len());
+        let existing_ids: std::collections::HashSet<String> = self
+            .get_all_messages(chat_id)
+            .await?
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        let mut changed = false;
+        let now = now_unix();
+        for (idx, item) in remote_msgs.iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{chat_id}:sync:{idx}"));
+            let role = match item
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("assistant")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "user" => Role::User,
+                "system" => Role::System,
+                "tool" => Role::Tool,
+                _ => Role::Assistant,
+            };
+            let text = item
+                .get("text")
+                .or_else(|| item.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if !existing_ids.contains(&id) {
+                changed = true;
+            }
+            parsed.push(MessageRecord {
+                id,
+                chat_id: chat_id.to_owned(),
+                ordinal: item
+                    .get("ordinal")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(idx as i64),
+                role,
+                parts: vec![PartRecord {
+                    id: format!("p_{idx}"),
+                    kind: PartKind::Text,
+                    text: text.clone(),
+                    metadata: serde_json::Map::new(),
+                }],
+                text,
+                sources: Vec::new(),
+                artifacts: Vec::new(),
+                attachments: Vec::new(),
+                research: None,
+                metrics: None,
+                model: item
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                effort: item
+                    .get("effort")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                actions: Vec::new(),
+                created_at: item
+                    .get("created_at")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(now),
+            });
+        }
+        if !parsed.is_empty() {
+            self.save_messages(chat_id, &parsed).await?;
+        }
+        let cid = chat_id.to_owned();
+        self.db
+            .query(move |conn| {
+                conn.execute(
+                    "UPDATE chats SET synced_at = ?1 WHERE id = ?2",
+                    params![now, cid],
+                )?;
+                Ok(())
+            })
+            .await?;
+        self.lru.lock().await.remove(&chat_id.to_owned());
+        if changed {
+            let _ = self.events.send(
+                BroadcastEvent::new(EventNames::CHAT_SYNCED, now).with_data(
+                    json!({ "chat_id": chat_id, "account_key": chat.account_key })
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+            );
+        }
+        Ok(changed)
+    }
+
     pub async fn get_messages(
         &self,
         chat_id: &str,
@@ -515,7 +700,12 @@ impl ChatsService {
         Ok(())
     }
 
-    pub async fn branch(&self, chat_id: &str, message_id: &str) -> Result<ChatSummary, RpcError> {
+    pub async fn branch(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        title: Option<&str>,
+    ) -> Result<ChatSummary, RpcError> {
         let chat = self.get_summary(chat_id).await?;
         let rid = chat.remote_id.clone().ok_or_else(|| {
             RpcError::new(
@@ -531,7 +721,11 @@ impl ChatsService {
             id: new_id.clone(),
             account_key: chat.account_key.clone(),
             remote_id: Some(new_rid),
-            title: format!("{} (branch)", chat.title),
+            title: title
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{} (branch)", chat.title)),
             project_id: chat.project_id.clone(),
             temporary: false,
             updated_at: now,
@@ -557,6 +751,32 @@ impl ChatsService {
         project_id: Option<&str>,
     ) -> Result<ChatSummary, RpcError> {
         let chat = self.get_summary(chat_id).await?;
+        if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+            let pid_owned = pid.to_owned();
+            let proj_acc: Option<String> = self
+                .db
+                .query(move |conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT account_key FROM projects WHERE id = ?1",
+                            params![pid_owned],
+                            |r| r.get(0),
+                        )
+                        .ok())
+                })
+                .await?;
+            if let Some(owner) = proj_acc {
+                if owner != chat.account_key {
+                    return Err(RpcError::new(
+                        ErrorCode::ValidationError,
+                        format!(
+                            "Cannot move chat belonging to '{}' into project belonging to '{owner}'",
+                            chat.account_key
+                        ),
+                    ));
+                }
+            }
+        }
         if let Some(rid) = &chat.remote_id {
             let sess = self.accounts.session_for(&chat.account_key).await?;
             sess.move_chat_to_project(rid, project_id).await?;

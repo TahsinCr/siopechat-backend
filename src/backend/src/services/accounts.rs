@@ -7,7 +7,8 @@ use rusqlite::{params, Row};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use siopechat_protocol::{
-    AccountInfo, BroadcastEvent, BrowserProfileInfo, ErrorCode, EventNames, RawCookie, RpcError,
+    AccountInfo, BroadcastEvent, BrowserAuthError, BrowserAuthReport, BrowserProfileInfo,
+    ErrorCode, EventNames, RawCookie, RpcError, VerifyAccountResult,
 };
 use tokio::sync::{broadcast, RwLock};
 
@@ -397,7 +398,141 @@ impl AccountsService {
         &self,
         browser_selector: Option<&str>,
     ) -> Result<Vec<BrowserProfileInfo>, RpcError> {
-        list_browser_profiles(browser_selector).await
+        let profiles = list_browser_profiles(browser_selector).await?;
+        let now = now_unix();
+        let cached = profiles.clone();
+        let _ = self
+            .db
+            .query(move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute("DELETE FROM browser_profiles", [])?;
+                for p in &cached {
+                    let key = format!("{}:{}:{}", p.family, p.browser, p.profile_id);
+                    let meta = serde_json::json!({
+                        "cookie_backend": p.cookie_backend,
+                        "cookies_path": p.cookies_path,
+                        "is_default": p.is_default,
+                    })
+                    .to_string();
+                    tx.execute(
+                        "INSERT OR REPLACE INTO browser_profiles(
+                            key, family, browser, profile_id, profile_name, is_default, metadata_json, updated_at
+                        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                        params![
+                            key,
+                            p.family,
+                            p.browser,
+                            p.profile_id,
+                            p.profile_name,
+                            i64::from(p.is_default),
+                            meta,
+                            now,
+                        ],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await;
+        Ok(profiles)
+    }
+
+    pub async fn import_cookie_file(
+        &self,
+        provider: &str,
+        file_path: &str,
+        label: Option<&str>,
+    ) -> Result<AccountInfo, RpcError> {
+        let raw = tokio::fs::read_to_string(file_path).await.map_err(|e| {
+            RpcError::new(
+                ErrorCode::NotFound,
+                format!("Failed reading cookie file '{file_path}': {e}"),
+            )
+        })?;
+        let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            RpcError::new(
+                ErrorCode::ValidationError,
+                format!("Invalid cookie JSON: {e}"),
+            )
+        })?;
+        let cookies = parse_cookies_value(&val)?;
+        self.import_cookies(provider, label, cookies, Some("cookies"), None, None, None)
+            .await
+    }
+
+    pub async fn auth_from_browser(
+        &self,
+        provider: &str,
+        browser_selector: Option<&str>,
+        profile_id: Option<&str>,
+    ) -> BrowserAuthReport {
+        let prov = provider.trim().to_ascii_lowercase();
+        let targets: Vec<&str> = if prov.is_empty() || prov == "all" {
+            vec!["chatgpt", "claude", "gemini", "grok"]
+        } else {
+            vec![prov.as_str()]
+        };
+        let mut report = BrowserAuthReport {
+            added: Vec::new(),
+            updated: Vec::new(),
+            errors: Vec::new(),
+        };
+        for target in targets {
+            let cookies = match extract_browser_cookies(target, browser_selector, profile_id).await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    report.errors.push(BrowserAuthError {
+                        provider: target.to_owned(),
+                        browser: browser_selector.map(str::to_owned),
+                        profile: profile_id.map(str::to_owned),
+                        code: err
+                            .detail_code
+                            .unwrap_or_else(|| err.code.as_str().to_owned()),
+                        message: err.message,
+                    });
+                    continue;
+                }
+            };
+            match self
+                .import_cookies(
+                    target,
+                    None,
+                    cookies.clone(),
+                    Some("browser"),
+                    browser_selector,
+                    profile_id,
+                    None,
+                )
+                .await
+            {
+                Ok(acc) => report.added.push(acc),
+                Err(err) if err.code == ErrorCode::DuplicateSession => {
+                    if let Some(existing_key) = err.existing_account_key {
+                        match self.update_credentials(&existing_key, cookies).await {
+                            Ok(acc) => report.updated.push(acc),
+                            Err(uerr) => report.errors.push(BrowserAuthError {
+                                provider: target.to_owned(),
+                                browser: browser_selector.map(str::to_owned),
+                                profile: profile_id.map(str::to_owned),
+                                code: uerr.code.as_str().to_owned(),
+                                message: uerr.message,
+                            }),
+                        }
+                    }
+                }
+                Err(err) => report.errors.push(BrowserAuthError {
+                    provider: target.to_owned(),
+                    browser: browser_selector.map(str::to_owned),
+                    profile: profile_id.map(str::to_owned),
+                    code: err
+                        .detail_code
+                        .unwrap_or_else(|| err.code.as_str().to_owned()),
+                    message: err.message,
+                }),
+            }
+        }
+        report
     }
 
     pub async fn add_from_browser(
@@ -534,10 +669,15 @@ impl AccountsService {
         self.get(key).await
     }
 
-    pub async fn verify(&self, key: &str) -> Result<AccountInfo, RpcError> {
+    pub async fn verify(&self, key: &str) -> Result<VerifyAccountResult, RpcError> {
         let sess = self.session_for(key).await?;
         sess.verify().await?;
-        self.get(key).await
+        let account = self.get(key).await?;
+        Ok(VerifyAccountResult {
+            method: account.auth_method.clone(),
+            account,
+            refreshed: false,
+        })
     }
 
     pub async fn remove(&self, key: &str) -> Result<(), RpcError> {
@@ -558,10 +698,16 @@ impl AccountsService {
     }
 
     pub async fn session_for(&self, key: &str) -> Result<Arc<dyn ProviderSession>, RpcError> {
+        let info = self.get(key).await?;
+        if !info.enabled {
+            return Err(RpcError::new(
+                ErrorCode::ValidationError,
+                format!("Account '{key}' is disabled"),
+            ));
+        }
         if let Some(sess) = self.sessions.read().await.get(key) {
             return Ok(Arc::clone(sess));
         }
-        let info = self.get(key).await?;
         let k = key.to_owned();
         let ct_opt: Option<String> = self
             .db
@@ -606,4 +752,59 @@ impl AccountsService {
         }
         self.backend.close_all().await;
     }
+}
+
+fn parse_cookies_value(val: &serde_json::Value) -> Result<Vec<RawCookie>, RpcError> {
+    if let Some(arr) = val.as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let Ok(c) = serde_json::from_value::<RawCookie>(item.clone()) {
+                out.push(c);
+            } else if let (Some(name), Some(value)) = (
+                item.get("name").and_then(|v| v.as_str()),
+                item.get("value").and_then(|v| v.as_str()),
+            ) {
+                out.push(RawCookie {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                    domain: item
+                        .get("domain")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    path: item
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("/")
+                        .to_owned(),
+                    expires_unix: item.get("expires").and_then(|v| v.as_i64()).unwrap_or(0),
+                    secure: item.get("secure").and_then(|v| v.as_bool()).unwrap_or(true),
+                });
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(nested) = obj.get("cookies") {
+            return parse_cookies_value(nested);
+        }
+        let mut out = Vec::with_capacity(obj.len());
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                out.push(RawCookie {
+                    name: k.clone(),
+                    value: s.to_owned(),
+                    domain: String::new(),
+                    path: "/".into(),
+                    expires_unix: 0,
+                    secure: true,
+                });
+            }
+        }
+        return Ok(out);
+    }
+    Err(RpcError::new(
+        ErrorCode::ValidationError,
+        "Cookie JSON must be a list of cookie objects or a name->value object",
+    ))
 }

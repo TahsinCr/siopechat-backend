@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import AsyncIterator, Callable, Coroutine, Generator
 from types import TracebackType
@@ -13,9 +14,11 @@ from .types import (
     AgentRunRecord,
     AppPaths,
     AppSettings,
+    AudioInfo,
     AudioLimits,
     AudioStreamEvent,
     BroadcastEvent,
+    BrowserAuthReport,
     BrowserProfileInfo,
     ChatPage,
     ChatSummary,
@@ -28,11 +31,16 @@ from .types import (
     ProjectRecord,
     QuotaRecord,
     RawCookie,
+    ResearchRecord,
     ScheduleRecord,
     SearchResult,
     StreamUpdate,
+    SyncAccountResult,
     TagRecord,
+    TranscriptionResult,
     UpdateInfo,
+    UserAttachmentRecord,
+    VerifyAccountResult,
 )
 
 
@@ -153,9 +161,33 @@ class _AccountsClient:
             )
         )
 
-    async def verify(self, account_key: str) -> AccountInfo:
-        return AccountInfo.from_dict(
+    async def verify(self, account_key: str) -> VerifyAccountResult:
+        return VerifyAccountResult.from_dict(
             await self._t.call("accounts.verify", {"account_key": account_key})
+        )
+
+    async def import_cookie_file(
+        self, provider: str, file_path: str | os.PathLike[str], *, label: str | None = None
+    ) -> AccountInfo:
+        return AccountInfo.from_dict(
+            await self._t.call(
+                "accounts.import_cookie_file",
+                {"provider": provider, "file_path": str(file_path), "label": label},
+            )
+        )
+
+    async def auth_from_browser(
+        self,
+        provider: str = "all",
+        *,
+        browser: str | None = None,
+        profile_id: str | None = None,
+    ) -> BrowserAuthReport:
+        return BrowserAuthReport.from_dict(
+            await self._t.call(
+                "accounts.auth_from_browser",
+                {"provider": provider, "browser": browser, "profile_id": profile_id},
+            )
         )
 
     async def remove(self, account_key: str) -> None:
@@ -247,7 +279,7 @@ class _ChatsClient:
         *,
         project_id: str | None = None,
         offset: int = 0,
-        limit: int = 50,
+        limit: int | None = 50,
     ) -> ChatPage:
         d = await self._t.call(
             "chats.list",
@@ -290,11 +322,29 @@ class _ChatsClient:
         )
 
     async def get_messages(
-        self, chat_id: str, *, limit: int | None = None, before_ordinal: int | None = None
+        self,
+        chat_id: str,
+        *,
+        limit: int | None = None,
+        before_ordinal: int | None = None,
+        tail: int | None = None,
+        head: int | None = None,
+        from_ordinal: int | None = None,
+        to_ordinal: int | None = None,
+        roles: list[str] | tuple[str, ...] | None = None,
     ) -> ChatWindow:
         d = await self._t.call(
             "chats.get_messages",
-            {"chat_id": chat_id, "limit": limit, "before_ordinal": before_ordinal},
+            {
+                "chat_id": chat_id,
+                "limit": limit,
+                "before_ordinal": before_ordinal,
+                "tail": tail,
+                "head": head,
+                "from_ordinal": from_ordinal,
+                "to_ordinal": to_ordinal,
+                "roles": list(roles) if roles is not None else None,
+            },
         )
         return ChatWindow(
             chat=ChatSummary.from_dict(d["chat"]),
@@ -304,6 +354,15 @@ class _ChatsClient:
             newest_ordinal=d.get("newest_ordinal"),
             from_cache=bool(d.get("from_cache", True)),
         )
+
+    async def open(
+        self,
+        chat_id: str,
+        *,
+        limit: int | None = None,
+        before_ordinal: int | None = None,
+    ) -> ChatWindow:
+        return await self.get_messages(chat_id, limit=limit, before_ordinal=before_ordinal)
 
     async def get_all_messages(self, chat_id: str) -> tuple[MessageRecord, ...]:
         rows = await self._t.call("chats.get_all_messages", {"chat_id": chat_id})
@@ -317,9 +376,14 @@ class _ChatsClient:
     async def delete(self, chat_id: str) -> None:
         await self._t.call("chats.delete", {"chat_id": chat_id})
 
-    async def branch(self, chat_id: str, message_id: str) -> ChatSummary:
+    async def branch(
+        self, chat_id: str, message_id: str, *, title: str | None = None
+    ) -> ChatSummary:
         return ChatSummary.from_dict(
-            await self._t.call("chats.branch", {"chat_id": chat_id, "message_id": message_id})
+            await self._t.call(
+                "chats.branch",
+                {"chat_id": chat_id, "message_id": message_id, "title": title},
+            )
         )
 
     async def move_to_project(self, chat_id: str, project_id: str | None) -> ChatSummary:
@@ -329,9 +393,13 @@ class _ChatsClient:
             )
         )
 
-    async def sync_account(self, account_key: str) -> tuple[ChatSummary, ...]:
-        rows = await self._t.call("chats.sync_account", {"account_key": account_key})
-        return tuple(ChatSummary.from_dict(r) for r in rows)
+    async def sync_account(self, account_key: str) -> bool:
+        res = await self._t.call("chats.sync_account", {"account_key": account_key})
+        return bool(res.get("changed", False))
+
+    async def sync_chat(self, chat_id: str) -> bool:
+        res = await self._t.call("chats.sync_chat", {"chat_id": chat_id})
+        return bool(res.get("changed", False))
 
     async def evict(self, chat_id: str) -> None:
         await self._t.call("chats.evict", {"chat_id": chat_id})
@@ -428,6 +496,48 @@ class _MessagesClient:
         res = await self._t.call("messages.cancel", params)
         return bool(res.get("cancelled"))
 
+    async def research_action(
+        self,
+        chat_id: str,
+        message_id: str,
+        action: str,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> ResearchRecord:
+        d = await self._t.call(
+            "messages.research_action",
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "action": action,
+                "timeout_seconds": timeout_seconds,
+            },
+        )
+        return ResearchRecord(
+            status=d["status"],
+            session_id=d.get("session_id"),
+            plan_id=d.get("plan_id"),
+            plan_title=d.get("plan_title"),
+            plan_steps=tuple(d.get("plan_steps") or ()),
+            countdown_seconds=d.get("countdown_seconds"),
+            conversation_id=d.get("conversation_id"),
+            message_id=d.get("message_id"),
+        )
+
+    async def start_research(self, chat_id: str, message_id: str) -> ResearchRecord:
+        return await self.research_action(chat_id, message_id, "start")
+
+    async def pause_research(self, chat_id: str, message_id: str) -> ResearchRecord:
+        return await self.research_action(chat_id, message_id, "pause")
+
+    async def cancel_research(self, chat_id: str, message_id: str) -> ResearchRecord:
+        return await self.research_action(chat_id, message_id, "cancel")
+
+    async def wait_research(
+        self, chat_id: str, message_id: str, *, timeout: float | None = None
+    ) -> ResearchRecord:
+        return await self.research_action(chat_id, message_id, "wait", timeout_seconds=timeout)
+
 
 class ManagedAudioSession:
     def __init__(self, t: DaemonTransport, stream_id: int, q: Any) -> None:
@@ -481,16 +591,75 @@ class _AudioClient:
             max_duration_seconds=d.get("max_duration_seconds"),
             max_bytes=d.get("max_bytes"),
             supported_formats=tuple(d.get("supported_formats") or ()),
+            supports_live_stream=bool(d.get("supports_live_stream", False)),
+            supports_language_hint=bool(d.get("supports_language_hint", False)),
         )
 
+    async def supports_transcription(self, account_key: str) -> bool:
+        res = await self._t.call("audio.supports_transcription", {"account_key": account_key})
+        return bool(res.get("supported", False))
+
+    async def inspect(
+        self,
+        file_path: str | os.PathLike[str] | None = None,
+        *,
+        audio_bytes_b64: str | None = None,
+        filename: str | None = None,
+        format: str | None = None,
+        sample_rate_hz: int = 16000,
+        channels: int = 1,
+    ) -> AudioInfo:
+        d = await self._t.call(
+            "audio.inspect",
+            {
+                "file_path": str(file_path) if file_path is not None else None,
+                "audio_bytes_b64": audio_bytes_b64,
+                "filename": filename,
+                "format": format,
+                "sample_rate_hz": sample_rate_hz,
+                "channels": channels,
+            },
+        )
+        return AudioInfo(**d)
+
+    async def validate(
+        self,
+        account_key: str,
+        file_path: str | os.PathLike[str] | None = None,
+        *,
+        audio_bytes_b64: str | None = None,
+        filename: str | None = None,
+        format: str | None = None,
+        sample_rate_hz: int = 0,
+        channels: int = 0,
+    ) -> AudioInfo:
+        d = await self._t.call(
+            "audio.validate",
+            {
+                "account_key": account_key,
+                "file_path": str(file_path) if file_path is not None else None,
+                "audio_bytes_b64": audio_bytes_b64,
+                "filename": filename,
+                "format": format,
+                "sample_rate_hz": sample_rate_hz,
+                "channels": channels,
+            },
+        )
+        return AudioInfo(**d)
+
     async def transcribe(
-        self, account_key: str, file_path: str, *, language: str | None = None
-    ) -> str:
+        self, account_key: str, file_path: str | os.PathLike[str], *, language: str | None = None
+    ) -> TranscriptionResult:
         res = await self._t.call(
             "audio.transcribe",
-            {"account_key": account_key, "file_path": file_path, "language": language},
+            {"account_key": account_key, "file_path": str(file_path), "language": language},
         )
-        return str(res.get("text", ""))
+        return TranscriptionResult(
+            text=str(res.get("text", "")),
+            provider=str(res.get("provider", "")),
+            language=res.get("language"),
+            duration_seconds=res.get("duration_seconds"),
+        )
 
     async def session(
         self,
@@ -569,12 +738,12 @@ class _ProjectsClient:
         await self._t.call("projects.delete", {"project_id": project_id})
 
     async def add_attachment(
-        self, project_id: str, path: str, *, name: str | None = None
+        self, project_id: str, file_path: str | os.PathLike[str], *, name: str | None = None
     ) -> ProjectAttachmentRecord:
         return ProjectAttachmentRecord(
             **await self._t.call(
                 "projects.add_attachment",
-                {"project_id": project_id, "path": path, "name": name},
+                {"project_id": project_id, "file_path": str(file_path), "name": name},
             )
         )
 
@@ -589,14 +758,61 @@ class _DownloadsClient:
     def __init__(self, t: DaemonTransport) -> None:
         self._t = t
 
-    async def list(self, limit: int = 50) -> tuple[DownloadRecord, ...]:
+    async def list(
+        self,
+        *,
+        account_key: str | None = None,
+        chat_id: str | None = None,
+        limit: int = 50,
+    ) -> tuple[DownloadRecord, ...]:
         return tuple(
-            DownloadRecord(**d) for d in await self._t.call("downloads.list", {"limit": limit})
+            DownloadRecord(**d)
+            for d in await self._t.call(
+                "downloads.list",
+                {"account_key": account_key, "chat_id": chat_id, "limit": limit},
+            )
         )
 
-    async def read_preview(self, path: str, *, max_chars: int = 16384) -> FilePreview:
+    async def download_artifact(
+        self, chat_id: str, artifact_ref: str, *, filename: str | None = None
+    ) -> DownloadRecord:
+        return DownloadRecord(
+            **await self._t.call(
+                "downloads.artifact",
+                {"chat_id": chat_id, "artifact_ref": artifact_ref, "filename": filename},
+            )
+        )
+
+    async def list_chat_attachments(self, chat_id: str) -> tuple[UserAttachmentRecord, ...]:
+        rows = await self._t.call("downloads.list_chat_attachments", {"chat_id": chat_id})
+        return tuple(UserAttachmentRecord(**a) for a in rows)
+
+    async def download_user_attachment(
+        self, chat_id: str, attachment_ref: str, *, filename: str | None = None
+    ) -> DownloadRecord:
+        return DownloadRecord(
+            **await self._t.call(
+                "downloads.user_attachment",
+                {"chat_id": chat_id, "attachment_ref": attachment_ref, "filename": filename},
+            )
+        )
+
+    async def remove(self, download_id: str, *, delete_file: bool = True) -> bool:
+        res = await self._t.call(
+            "downloads.remove", {"download_id": download_id, "delete_file": delete_file}
+        )
+        return bool(res.get("deleted", False))
+
+    async def read_preview(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        max_bytes: int | None = None,
+        max_chars: int = 16384,
+    ) -> FilePreview:
+        limit = max_bytes if max_bytes is not None else max_chars
         return FilePreview(
-            **await self._t.call("downloads.preview", {"path": path, "max_chars": max_chars})
+            **await self._t.call("downloads.preview", {"path": str(path), "max_bytes": limit})
         )
 
     async def export_chat(
@@ -619,11 +835,18 @@ class _SearchClient:
         *,
         scope: str = "all",
         account_key: str | None = None,
+        chat_id: str | None = None,
         limit: int = 50,
     ) -> tuple[SearchResult, ...]:
         rows = await self._t.call(
             "search.query",
-            {"query": text, "scope": scope, "account_key": account_key, "limit": limit},
+            {
+                "query": text,
+                "scope": scope,
+                "account_key": account_key,
+                "chat_id": chat_id,
+                "limit": limit,
+            },
         )
         return tuple(SearchResult(**r) for r in rows)
 
@@ -714,11 +937,67 @@ class _SchedulesClient:
 
 
 class _UpdaterClient:
+    _SELF_UPGRADEABLE = frozenset({"pip", "pipx", "uv_tool"})
+
     def __init__(self, t: DaemonTransport) -> None:
         self._t = t
 
-    async def check_update(self) -> UpdateInfo:
-        return UpdateInfo(**await self._t.call("updater.check"))
+    async def check_update(
+        self,
+        package_name: str | None = None,
+        *,
+        current_version: str | None = None,
+        force: bool = False,
+    ) -> UpdateInfo:
+        return UpdateInfo(
+            **await self._t.call(
+                "updater.check",
+                {
+                    "package_name": package_name,
+                    "current_version": current_version,
+                    "force": force,
+                },
+            )
+        )
+
+    @classmethod
+    def can_self_upgrade(cls, install_method: str | None) -> bool:
+        return bool(install_method and install_method.lower() in cls._SELF_UPGRADEABLE)
+
+
+class EventSubscription:
+    def __init__(self, task: asyncio.Task[None]) -> None:
+        self._task = task
+
+    async def close(self) -> None:
+        if not self._task.done():
+            self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+
+
+class _EventsClient:
+    def __init__(self, backend: SiopeBackend) -> None:
+        self._backend = backend
+        self._subs: list[EventSubscription] = []
+
+    async def subscribe(self, callback: Callable[[BroadcastEvent], Any]) -> EventSubscription:
+        await self._backend.subscribe_events()
+
+        async def _pump() -> None:
+            while True:
+                ev = await self._backend.next_event()
+                res = callback(ev)
+                if asyncio.iscoroutine(res):
+                    await res
+
+        sub = EventSubscription(asyncio.create_task(_pump(), name="siope_events_pump"))
+        self._subs.append(sub)
+        return sub
+
+    async def close_all(self) -> None:
+        subs, self._subs = self._subs, []
+        for sub in subs:
+            await sub.close()
 
 
 class SiopeBackend:
@@ -739,6 +1018,7 @@ class SiopeBackend:
         self.settings = _SettingsClient(transport)
         self.schedules = _SchedulesClient(transport)
         self.updater = _UpdaterClient(transport)
+        self.events = _EventsClient(self)
 
     @property
     def server_hello(self) -> dict[str, Any]:
@@ -774,11 +1054,24 @@ class SiopeBackend:
 
         return _OpenHandle(_create())
 
-    async def sync_account(self, account_key: str) -> dict[str, Any]:
-        return dict(await self._t.call("sync.account", {"account_key": account_key}))
+    async def sync_account(self, account_key: str) -> SyncAccountResult:
+        d = await self._t.call("sync.account", {"account_key": account_key})
+        return SyncAccountResult(
+            chats_changed=bool(d.get("chats_changed", False)),
+            projects_synced=int(d.get("projects_synced", 0)),
+            models_synced=int(d.get("models_synced", 0)),
+        )
 
-    async def sync_all(self) -> dict[str, Any]:
-        return dict(await self._t.call("sync.all"))
+    async def sync_all(self) -> dict[str, SyncAccountResult]:
+        raw = await self._t.call("sync.all")
+        return {
+            k: SyncAccountResult(
+                chats_changed=bool(v.get("chats_changed", False)),
+                projects_synced=int(v.get("projects_synced", 0)),
+                models_synced=int(v.get("models_synced", 0)),
+            )
+            for k, v in dict(raw).items()
+        }
 
     async def status(self) -> dict[str, Any]:
         return dict(await self._t.call("daemon.status"))
@@ -812,4 +1105,5 @@ class SiopeBackend:
         )
 
     async def close(self) -> None:
+        await self.events.close_all()
         await self._t.close()

@@ -1,34 +1,13 @@
 //! End-to-end IPC integration tests against the real `siopechat-daemon --mock` binary.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use siopechat_client::{ConnectOptions, SiopeClient};
 use siopechat_protocol::{RawCookie, StreamEventKind};
-
-fn daemon_bin() -> PathBuf {
-    let cur = std::env::current_exe().unwrap();
-    for anc in cur.ancestors() {
-        let cand = anc.join(if cfg!(windows) {
-            "siopechat-daemon.exe"
-        } else {
-            "siopechat-daemon"
-        });
-        if cand.is_file() {
-            return cand;
-        }
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/debug")
-        .join(if cfg!(windows) {
-            "siopechat-daemon.exe"
-        } else {
-            "siopechat-daemon"
-        })
-}
+use siopechat_tests_common::daemon_bin;
 
 #[tokio::test]
-async fn end_to_end_single_daemon_stream_audio_and_filtering() {
+async fn end_to_end_single_daemon_stream_audio_schedules_and_new_rpcs() {
     let dir = tempfile::tempdir().unwrap();
     let opts = ConnectOptions {
         root: Some(dir.path().to_path_buf()),
@@ -42,17 +21,15 @@ async fn end_to_end_single_daemon_stream_audio_and_filtering() {
     let mut opts2 = opts.clone();
     opts2.client_name = "test-client-2".into();
 
-    // Connect two clients concurrently -> both must land on the exact same daemon PID.
+    // Two concurrent clients must share the exact same daemon PID.
     let (c1, c2) = tokio::join!(SiopeClient::connect(opts), SiopeClient::connect(opts2));
     let c1 = c1.expect("client 1 connect");
     let c2 = c2.expect("client 2 connect");
     assert_eq!(c1.server_hello().daemon_pid, c2.server_hello().daemon_pid);
 
-    // Ping & events subscription.
     c2.enable_events().await.unwrap();
     let mut ev_rx = c2.subscribe_events();
-    let pong = c1.ping().await.unwrap();
-    assert_eq!(pong["pong"], true);
+    assert_eq!(c1.ping().await.unwrap()["pong"], true);
 
     // Atomic + idempotent cookie import.
     let cookies = vec![RawCookie {
@@ -67,14 +44,12 @@ async fn end_to_end_single_daemon_stream_audio_and_filtering() {
         .import_cookies("chatgpt", Some("main"), &cookies, Some("req-1".into()))
         .await
         .unwrap();
-    // Same idempotency key returns the exact same account (not DuplicateSession).
     let acc1_replay = c1
         .import_cookies("chatgpt", Some("main"), &cookies, Some("req-1".into()))
         .await
         .unwrap();
     assert_eq!(acc1.key, acc1_replay.key);
 
-    // Second client receives sanitized broadcast event (no cookie secrets!).
     let ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
         .await
         .unwrap()
@@ -82,7 +57,11 @@ async fn end_to_end_single_daemon_stream_audio_and_filtering() {
     assert_eq!(ev.event_type, "account.added");
     assert!(!ev.data.contains_key("cookie"));
 
-    // Model context filtering: temporary=true excludes -wm models.
+    // Verify returns structured VerifyAccountResult.
+    let ver = c1.verify_account(&acc1.key).await.unwrap();
+    assert_eq!(ver.account.key, acc1.key);
+
+    // Model context filtering.
     let all_models = c1
         .list_models(&acc1.key, false, false, false)
         .await
@@ -94,7 +73,7 @@ async fn end_to_end_single_daemon_stream_audio_and_filtering() {
         .iter()
         .all(|m| !m.work_mode && m.supports_temporary));
 
-    // Create chat and stream message (mock emits empty TextEnd; text must be preserved!).
+    // Streaming message preserves accumulated text on empty TextEnd.
     let chat = c1
         .create_chat(&acc1.key, Some("İstanbul Testi"), None, false)
         .await
@@ -125,6 +104,11 @@ async fn end_to_end_single_daemon_stream_audio_and_filtering() {
     }
     assert!(saw_gen_end);
     assert_eq!(final_text, "[chatgpt] Echo: merhaba dunya");
+
+    // sync_chat, audio supports_transcription, and downloads list work over real IPC.
+    assert!(!c1.sync_chat(&chat.id).await.unwrap());
+    assert!(c1.supports_transcription(&acc1.key).await.unwrap());
+    assert!(c1.list_downloads(None, None, 10).await.unwrap().is_empty());
 
     // Zero-base64 binary 0x02 audio streaming roundtrip.
     let (aid, mut arx) = c1.start_audio_session(&acc1.key, 16000, 1).await.unwrap();

@@ -12,21 +12,74 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use siopechat_protocol::{
     ArtifactRecord, AudioLimits, AudioStreamEvent, ChatSummary, EffortOption, ErrorCode, ModelInfo,
-    ProjectAttachmentRecord, ProjectRecord, RawCookie, RpcError, SourceRecord, StreamEventKind,
-    StreamUpdate,
+    ProjectAttachmentRecord, ProjectRecord, RawCookie, ResearchRecord, RpcError, SourceRecord,
+    StreamEventKind, StreamUpdate, TranscriptionResult,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
 use webaiprovider::{
     Account, AccountOptions, AsyncWebAIProvider, AttachmentInput, AudioConfig, AudioFormat,
-    Capability, ErrorKind, Generic, MessageAction, ModelSelection, ProviderType, Runtime,
-    SendOptions, StreamEventKind as WpKind, ToolKind, WebAIError,
+    Capability, ErrorKind, Generic, MessageAction, ModelSelection, ProviderType,
+    ResearchSession as WpResearchSession, Runtime, SendOptions, StreamEventKind as WpKind,
+    ToolKind, WebAIError,
 };
 
 use super::{
-    ProviderAudioSessionHandle, ProviderBackend, ProviderSendRequest, ProviderSession,
-    ProviderStreamOutput,
+    parse_audio_format, ProviderAudioSessionHandle, ProviderBackend, ProviderSendRequest,
+    ProviderSession, ProviderStreamOutput,
 };
+
+fn map_research_session(s: WpResearchSession, remote_chat_id: &str) -> ResearchRecord {
+    let status = if s.status.trim().is_empty() {
+        "running".to_owned()
+    } else {
+        s.status.to_ascii_lowercase()
+    };
+    let val = serde_json::from_str::<serde_json::Value>(&s.raw_json).unwrap_or_default();
+    let plan_steps = val
+        .get("plan_steps")
+        .or_else(|| val.get("steps"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    ResearchRecord {
+        status,
+        session_id: if s.session_id.is_empty() {
+            None
+        } else {
+            Some(s.session_id)
+        },
+        plan_id: val
+            .get("plan_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        plan_title: if s.title.is_empty() {
+            val.get("plan_title")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        } else {
+            Some(s.title)
+        },
+        plan_steps,
+        countdown_seconds: val
+            .get("countdown_seconds")
+            .and_then(|v| v.as_i64())
+            .map(|n| n as i32),
+        conversation_id: if s.conversation_id.is_empty() {
+            Some(remote_chat_id.to_owned())
+        } else {
+            Some(s.conversation_id)
+        },
+        message_id: val
+            .get("message_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+    }
+}
 
 pub struct WebAiProviderBackend;
 
@@ -222,6 +275,28 @@ enum SessionCmd {
         Option<String>,
         oneshot::Sender<Result<(), RpcError>>,
     ),
+    DownloadResource(
+        String,
+        String,
+        oneshot::Sender<Result<(Vec<u8>, String), RpcError>>,
+    ),
+    ResearchStart(
+        String,
+        String,
+        String,
+        oneshot::Sender<Result<ResearchRecord, RpcError>>,
+    ),
+    ResearchApprove(
+        String,
+        String,
+        oneshot::Sender<Result<ResearchRecord, RpcError>>,
+    ),
+    ResearchPoll(
+        String,
+        String,
+        oneshot::Sender<Result<ResearchRecord, RpcError>>,
+    ),
+    ResearchCancel(String, oneshot::Sender<Result<(), RpcError>>),
     SendStream {
         req: Box<ProviderSendRequest>,
         local_chat_id: String,
@@ -256,7 +331,7 @@ enum SessionCmd {
     TranscribeFile(
         String,
         Option<String>,
-        oneshot::Sender<Result<String, RpcError>>,
+        oneshot::Sender<Result<TranscriptionResult, RpcError>>,
     ),
     OpenAudioStream {
         sample_rate_hz: u32,
@@ -346,6 +421,8 @@ impl ProviderBackend for WebAiProviderBackend {
                         max_duration_seconds: None,
                         max_bytes: None,
                         supported_formats: l.supported_formats,
+                        supports_live_stream: l.supports_live_stream,
+                        supports_language_hint: true,
                     });
                     let _ = init_tx.send(Ok((caps, limits)));
 
@@ -457,6 +534,51 @@ impl ProviderBackend for WebAiProviderBackend {
                                     .chats()
                                     .chat(&rid)
                                     .move_to(pid.as_deref())
+                                    .await
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::DownloadResource(rid, uri, reply) => {
+                                let res = client
+                                    .chats()
+                                    .chat(&rid)
+                                    .download_resource(&uri)
+                                    .await
+                                    .map(|d| (d.bytes, d.mime_type))
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::ResearchStart(prompt, rid, model_id, reply) => {
+                                let res = client
+                                    .research()
+                                    .start(&prompt, &rid, &model_id, None)
+                                    .await
+                                    .map(|s| map_research_session(s, &rid))
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::ResearchApprove(sid, rid, reply) => {
+                                let res = client
+                                    .research()
+                                    .approve(&sid, &rid, None)
+                                    .await
+                                    .map(|s| map_research_session(s, &rid))
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::ResearchPoll(sid, rid, reply) => {
+                                let res = client
+                                    .research()
+                                    .poll(&sid, &rid, None)
+                                    .await
+                                    .map(|s| map_research_session(s, &rid))
+                                    .map_err(|e| map_wp_error(e, &prov));
+                                let _ = reply.send(res);
+                            }
+                            SessionCmd::ResearchCancel(sid, reply) => {
+                                let res = client
+                                    .research()
+                                    .cancel(&sid)
                                     .await
                                     .map_err(|e| map_wp_error(e, &prov));
                                 let _ = reply.send(res);
@@ -644,18 +766,29 @@ impl ProviderBackend for WebAiProviderBackend {
                             SessionCmd::TranscribeFile(file_path, language, reply) => {
                                 let res = match tokio::fs::read(&file_path).await {
                                     Ok(bytes) => {
+                                        let detected = parse_audio_format(None, &file_path);
+                                        let fmt = if detected == AudioFormat::Unknown {
+                                            AudioFormat::Wav
+                                        } else {
+                                            detected
+                                        };
                                         let cfg = AudioConfig {
-                                            format: AudioFormat::Wav,
+                                            format: fmt,
                                             sample_rate_hz: 16000,
                                             channels: 1,
                                             bits_per_sample: 16,
-                                            language_hint: language,
+                                            language_hint: language.clone(),
                                         };
                                         client
                                             .audio()
                                             .transcribe(&bytes, &cfg, None)
                                             .await
-                                            .map(|r| r.text)
+                                            .map(|r| TranscriptionResult {
+                                                text: r.text,
+                                                provider: prov.clone(),
+                                                language,
+                                                duration_seconds: None,
+                                            })
                                             .map_err(|e| map_wp_error(e, &prov))
                                     }
                                     Err(e) => Err(RpcError::new(
@@ -958,6 +1091,60 @@ async fn run_send_stream(
                         });
                     }
                 }
+                WpKind::ResearchPlanReady | WpKind::ResearchProgress => {
+                    upd.kind = if matches!(ev.kind, WpKind::ResearchPlanReady) {
+                        StreamEventKind::ResearchPlan
+                    } else {
+                        StreamEventKind::ResearchProgress
+                    };
+                    let v = serde_json::from_str::<serde_json::Value>(&ev.metadata_json)
+                        .unwrap_or_default();
+                    upd.progress_message = if ev.text.is_empty() {
+                        v.get("message").and_then(|x| x.as_str()).map(str::to_owned)
+                    } else {
+                        Some(ev.text)
+                    };
+                    upd.research = Some(ResearchRecord {
+                        status: v
+                            .get("status")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or(if matches!(ev.kind, WpKind::ResearchPlanReady) {
+                                "waiting_for_approval"
+                            } else {
+                                "running"
+                            })
+                            .into(),
+                        session_id: v
+                            .get("session_id")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_owned),
+                        plan_id: v.get("plan_id").and_then(|x| x.as_str()).map(str::to_owned),
+                        plan_title: v
+                            .get("plan_title")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_owned),
+                        plan_steps: v
+                            .get("plan_steps")
+                            .or_else(|| v.get("steps"))
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|s| s.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        countdown_seconds: v
+                            .get("countdown_seconds")
+                            .and_then(|x| x.as_i64())
+                            .map(|n| n as i32),
+                        conversation_id: remote_chat_id.clone(),
+                        message_id: if message_id.is_empty() {
+                            None
+                        } else {
+                            Some(message_id.clone())
+                        },
+                    });
+                }
                 WpKind::GenerationEnd | WpKind::StatusTerminal => {
                     upd.kind = StreamEventKind::GenerationEnd;
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.metadata_json) {
@@ -1067,6 +1254,53 @@ impl ProviderSession for WebAiSession {
         call_worker(&self.tx, |r| SessionCmd::MoveChat(rid, pid, r)).await
     }
 
+    async fn download_resource(
+        &self,
+        remote_chat_id: &str,
+        resource_uri: &str,
+    ) -> Result<(Vec<u8>, String), RpcError> {
+        let rid = remote_chat_id.to_owned();
+        let uri = resource_uri.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::DownloadResource(rid, uri, r)).await
+    }
+
+    async fn research_start(
+        &self,
+        prompt: &str,
+        remote_chat_id: &str,
+        model_id: &str,
+    ) -> Result<ResearchRecord, RpcError> {
+        let p = prompt.to_owned();
+        let rid = remote_chat_id.to_owned();
+        let m = model_id.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::ResearchStart(p, rid, m, r)).await
+    }
+
+    async fn research_approve(
+        &self,
+        session_id: &str,
+        remote_chat_id: &str,
+    ) -> Result<ResearchRecord, RpcError> {
+        let sid = session_id.to_owned();
+        let rid = remote_chat_id.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::ResearchApprove(sid, rid, r)).await
+    }
+
+    async fn research_poll(
+        &self,
+        session_id: &str,
+        remote_chat_id: &str,
+    ) -> Result<ResearchRecord, RpcError> {
+        let sid = session_id.to_owned();
+        let rid = remote_chat_id.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::ResearchPoll(sid, rid, r)).await
+    }
+
+    async fn research_cancel(&self, session_id: &str) -> Result<(), RpcError> {
+        let sid = session_id.to_owned();
+        call_worker(&self.tx, |r| SessionCmd::ResearchCancel(sid, r)).await
+    }
+
     async fn send_stream(
         &self,
         req: ProviderSendRequest,
@@ -1167,7 +1401,7 @@ impl ProviderSession for WebAiSession {
         &self,
         file_path: &str,
         language: Option<&str>,
-    ) -> Result<String, RpcError> {
+    ) -> Result<TranscriptionResult, RpcError> {
         let fp = file_path.to_owned();
         let lang = language.map(str::to_owned);
         call_worker(&self.tx, |r| SessionCmd::TranscribeFile(fp, lang, r)).await

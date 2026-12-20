@@ -108,12 +108,18 @@ impl SiopeEngine {
         let downloads = Arc::new(DownloadsService::new(
             db.clone(),
             paths.clone(),
+            Arc::clone(&accounts),
             Arc::clone(&chats),
+            events.clone(),
         ));
         let search = Arc::new(SearchService::new(db.clone()));
         let tags = Arc::new(TagsService::new(db.clone()));
         let scheduler = Arc::new(SchedulerService::new(db.clone(), events.clone()));
-        let updater = Arc::new(UpdaterService::new(VERSION));
+        let updater = Arc::new(UpdaterService::with_runtime(
+            VERSION,
+            &paths,
+            events.clone(),
+        ));
 
         Ok(Arc::new(Self {
             paths,
