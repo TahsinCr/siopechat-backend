@@ -31,7 +31,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: TahsinCr/webai-provider
-          ref: v3.2.6
+          ref: v3.2.7
           path: webapi-provider
 
       - name: Cache webai-provider static build (Linux)
@@ -39,7 +39,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: webapi-provider/build/release
-          key: wp-static-linux-v3.2.6-v1
+          key: wp-static-linux-v3.2.7-v1
 
       - name: Install native dependencies and build core (Linux)
         if: runner.os == 'Linux'
@@ -59,7 +59,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: webapi-provider/build/release
-          key: wp-static-macos-v3.2.6-v1
+          key: wp-static-macos-v3.2.7-v1
 
       - name: Install native dependencies and build core (macOS)
         if: runner.os == 'macOS'
@@ -81,7 +81,6 @@ jobs:
           echo "WP_CORE_LIB_DIR=$PWD/build/release" >> "$GITHUB_ENV"
           echo "WP_EXTRA_INCLUDE_DIRS=${OPENSSL_PREFIX}/include:${LZ4_PREFIX}/include:${SQLITE_PREFIX}/include" >> "$GITHUB_ENV"
           echo "WP_EXTRA_LIB_DIRS=${OPENSSL_PREFIX}/lib:${LZ4_PREFIX}/lib:${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=-L native=${OPENSSL_PREFIX}/lib -L native=${LZ4_PREFIX}/lib -L native=${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
           echo "WP_ALLOW_FETCH_DEPS=1" >> "$GITHUB_ENV"
 
       - name: Cache Windows vcpkg packages
@@ -98,7 +97,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: webapi-provider/build/release
-          key: wp-static-windows-v3.2.6-v1
+          key: wp-static-windows-v3.2.7-v1
 
       - name: Install native dependencies and build core (Windows)
         if: runner.os == 'Windows'
@@ -113,12 +112,6 @@ jobs:
           if (!(Test-Path "$inst\include\zlib.h")) {
             & "$vcpkg\vcpkg.exe" install zlib:x64-windows-static-md
           }
-          $zlibLib = Get-ChildItem "$inst\lib" -Filter "*.lib" | Where-Object { $_.BaseName -in @("libzs", "zlib", "zs", "zlibstatic") } | Select-Object -First 1
-          if (-not $zlibLib) {
-            Get-ChildItem "$inst\lib" -Filter "*z*.lib" | ForEach-Object { Write-Host $_.Name }
-            throw "Could not find static zlib library in $inst\lib"
-          }
-          $zlibName = $zlibLib.BaseName
           if (!(Test-Path "build\release\Release\webaiprovider.lib") -or !(Test-Path "build\release\Release\webaiprovider_browser_auth.lib")) {
             cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$vcpkg\scripts\buildsystems\vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DWP_BUILD_STATIC=ON -DWP_BUILD_ADDONS=ON -DWP_ALLOW_FETCH_DEPS=ON
             cmake --build build/release --config Release --target webaiprovider_static webaiprovider_browser_auth_static --parallel
@@ -129,7 +122,6 @@ jobs:
           "WP_CORE_LIB_DIR=$coreDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "WP_EXTRA_INCLUDE_DIRS=$incDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "WP_EXTRA_LIB_DIRS=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RUSTFLAGS=-L native=$libDir -l $zlibName -l secur32 -l iphlpapi -l user32" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "WP_ALLOW_FETCH_DEPS=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - uses: dtolnay/rust-toolchain@stable
@@ -181,7 +173,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: TahsinCr/webai-provider
-          ref: v3.2.6
+          ref: v3.2.7
           path: webapi-provider
 
       - name: Cache webai-provider static build (Linux)
@@ -189,7 +181,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: webapi-provider/build/release
-          key: wp-static-linux-v3.2.6-v1
+          key: wp-static-linux-v3.2.7-v1
 
       - name: Install native dependencies and build core (Linux)
         if: runner.os == 'Linux'
@@ -209,7 +201,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: webapi-provider/build/release
-          key: wp-static-macos-v3.2.6-v1
+          key: wp-static-macos-v3.2.7-v1
 
       - name: Install native dependencies and build core (macOS)
         if: runner.os == 'macOS'
@@ -231,7 +223,6 @@ jobs:
           echo "WP_CORE_LIB_DIR=$PWD/build/release" >> "$GITHUB_ENV"
           echo "WP_EXTRA_INCLUDE_DIRS=${OPENSSL_PREFIX}/include:${LZ4_PREFIX}/include:${SQLITE_PREFIX}/include" >> "$GITHUB_ENV"
           echo "WP_EXTRA_LIB_DIRS=${OPENSSL_PREFIX}/lib:${LZ4_PREFIX}/lib:${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=-L native=${OPENSSL_PREFIX}/lib -L native=${LZ4_PREFIX}/lib -L native=${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
           echo "WP_ALLOW_FETCH_DEPS=1" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable

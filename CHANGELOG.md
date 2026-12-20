@@ -31,7 +31,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Prevented audio `finish` vs `drop(tx)` races in `MockSession::open_audio_stream` and WebAI `OpenAudioStream` by prioritizing `biased;` `select!`, checking `finish_rx.try_recv()` on channel close, and draining queued PCM chunks before finalizing.
 - Closed the two-lock registration gap between `early_streams`/`streams` and `early_audio`/`audio_events` in `siopechat-client`, guaranteeing atomic FIFO delivery of early stream and audio events.
-- Fixed GitHub Actions workflows (`ci.yml`, `release.yml`, `crates.yml`): passed required `toolchain: stable` to `dtolnay/rust-toolchain`, enabled `-DWP_BUILD_ADDONS=ON -DWP_BUILD_STATIC=ON` when building static `webaiprovider_static` and `webaiprovider_browser_auth_static` targets across Linux/macOS/Windows, exported `RUSTFLAGS` native library search paths for macOS Homebrew (`openssl@3`, `lz4`, `sqlite`) and Windows `vcpkg`, scoped `cargo fmt` check to workspace crates, cached compiled static builds (`actions/cache`), and built `siopechat-daemon` before running Python contract tests.
+- Fixed GitHub Actions workflows (`ci.yml`, `release.yml`, `crates.yml`): passed required `toolchain: stable` to `dtolnay/rust-toolchain`, enabled `-DWP_BUILD_ADDONS=ON -DWP_BUILD_STATIC=ON` when building static `webaiprovider_static` and `webaiprovider_browser_auth_static` targets across Linux/macOS/Windows, bumped companion `webai-provider` dependency to `v3.2.7` (removing manual `RUSTFLAGS` and Windows `zlib`/`libzs` lookup workarounds), scoped `cargo fmt` check to workspace crates, cached compiled static builds (`actions/cache`) on all three OSes, and built `siopechat-daemon` before running Python contract tests.
 
 ## [1.4.3] - 2026-12-20
 
