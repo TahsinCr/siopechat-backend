@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use siopechat_backend::concurrency::now_unix;
-use siopechat_backend::paths::{set_private_file_perms, AppPaths};
+#[cfg(unix)]
+use siopechat_backend::paths::set_private_file_perms;
+use siopechat_backend::paths::AppPaths;
 use siopechat_backend::provider::{extract_browser_cookies, login_interactive_desktop};
 use siopechat_backend::SiopeEngine;
 use siopechat_protocol::{DaemonState, VERSION};
@@ -295,6 +297,7 @@ async fn run_serve(args: CliArgs) {
     let accept_engine = Arc::clone(&engine);
     let accept_lc = Arc::clone(&lifecycle);
     let accept_shutdown = Arc::clone(&shutdown);
+    #[cfg(unix)]
     let sock_path = paths.socket_path.clone();
     #[cfg(windows)]
     let pipe_name = paths.windows_pipe_name();
