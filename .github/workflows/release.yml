@@ -19,26 +19,141 @@ jobs:
       pull-requests: read
       security-events: write
 
-  verify:
-    name: Verify release distributions
+  wheels:
+    name: Build maturin wheels (${{ matrix.os }})
     needs: [ci, codeql]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: siopechat-backend
 
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
 
-      - name: Build distributions
+      - name: Install native dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
-          python -m pip install --disable-pip-version-check build packaging twine
-          python -m build --sdist --wheel
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev liblz4-dev libyyjson-dev libssl-dev libsqlite3-dev cmake pkg-config patchelf
 
-      - name: Verify tag, package names, and versions
+      - name: Install native dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install curl lz4 yyjson openssl@3 sqlite cmake pkg-config
+
+      - name: Check out webai-provider companion source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TahsinCr/webai-provider
+          ref: v3.2.6
+          path: webapi-provider
+
+      - name: Build native libwebaiprovider
+        working-directory: webapi-provider
+        run: |
+          cmake --preset release -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF
+          cmake --build --preset release --parallel
+
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: siopechat-backend
+
+      - name: Build wheel with maturin
+        working-directory: siopechat-backend
+        run: |
+          python -m pip install --disable-pip-version-check maturin
+          maturin build --release --strip --out dist
+
+      - name: Repair native library dependencies (Linux)
+        if: runner.os == 'Linux'
+        working-directory: siopechat-backend
+        run: |
+          python -m pip install --disable-pip-version-check auditwheel
+          auditwheel repair dist/*.whl -w dist-repaired && rm -f dist/*.whl && mv dist-repaired/*.whl dist/
+
+      - name: Repair native library dependencies (macOS)
+        if: runner.os == 'macOS'
+        working-directory: siopechat-backend
+        run: |
+          python -m pip install --disable-pip-version-check delocate
+          delocate-wheel -v -w dist-repaired dist/*.whl && rm -f dist/*.whl && mv dist-repaired/*.whl dist/
+
+      - name: Repair native library dependencies (Windows)
+        if: runner.os == 'Windows'
+        working-directory: siopechat-backend
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check delvewheel
+          Get-ChildItem dist/*.whl | ForEach-Object {
+            delvewheel repair $_.FullName -w dist-repaired
+          }
+          Remove-Item dist/*.whl
+          Move-Item dist-repaired/*.whl dist/
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.os }}
+          path: siopechat-backend/dist/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+  sdist:
+    name: Build and verify sdist
+    needs: [ci, codeql]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - uses: dtolnay/rust-toolchain@master
+
+      - name: Build sdist
+        run: |
+          python -m pip install --disable-pip-version-check maturin twine packaging
+          maturin sdist --out dist
+          python -m twine check --strict dist/*
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish to PyPI
+    needs: [wheels, sdist]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download verified distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download sdist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdist
+          path: dist
+
+      - name: Verify tag matches package version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
@@ -53,64 +168,25 @@ jobs:
           tag = os.environ["RELEASE_TAG"]
           if not re.fullmatch(r"v[0-9][A-Za-z0-9.!+_-]*", tag):
               raise SystemExit(f"Invalid release tag: {tag}")
-          try:
-              expected = Version(tag[1:])
-          except Exception as exc:
-              raise SystemExit(f"Release tag is not a valid package version: {tag}") from exc
-
+          expected = Version(tag[1:])
           distributions = sorted(Path("dist").iterdir())
           if not distributions:
               raise SystemExit("No release distributions were produced")
-
-          wheels = 0
-          sdists = 0
           for path in distributions:
               if path.name.endswith(".whl"):
                   name, version, _, _ = parse_wheel_filename(path.name)
-                  wheels += 1
               elif path.name.endswith(".tar.gz"):
                   name, version = parse_sdist_filename(path.name)
-                  sdists += 1
               else:
                   raise SystemExit(f"Unexpected artifact in dist/: {path.name}")
               if canonicalize_name(name) != canonicalize_name("siopechat-backend"):
                   raise SystemExit(f"Unexpected distribution name: {path.name}")
               if version != expected:
-                  raise SystemExit(
-                      f"Distribution version does not match tag {tag}: {path.name}"
-                  )
-
-          if wheels != 1 or sdists != 1:
-              raise SystemExit(
-                  f"Expected exactly 1 wheel and 1 sdist; got {wheels} wheels, {sdists} sdists"
-              )
+                  raise SystemExit(f"Version mismatch for {tag}: {path.name}")
           PY
 
       - name: Check distribution metadata
         run: python -m twine check --strict dist/*
-
-      - name: Save verified distributions
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: verified-dist
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 1
-
-  publish:
-    name: Publish to PyPI
-    needs: verify
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
-    steps:
-      - name: Download verified distributions
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: verified-dist
-          path: dist
 
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

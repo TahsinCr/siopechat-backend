@@ -7,93 +7,132 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
-  checks:
-    env:
-      PYTHONUTF8: '1'
-      PYTHONIOENCODING: utf-8
+  rust:
+    name: Rust (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: siopechat-backend
+
+      - name: Install native dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev liblz4-dev libyyjson-dev libssl-dev libsqlite3-dev cmake pkg-config
+
+      - name: Install native dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install curl lz4 yyjson openssl@3 sqlite cmake pkg-config
+
+      - name: Check out webai-provider companion source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TahsinCr/webai-provider
+          ref: v3.2.6
+          path: webapi-provider
+
+      - name: Build native libwebaiprovider
+        working-directory: webapi-provider
+        run: |
+          cmake --preset release -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF
+          cmake --build --preset release --parallel
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: siopechat-backend
+
+      - name: Check formatting
+        working-directory: siopechat-backend
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        working-directory: siopechat-backend
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build siopechat-daemon
+        working-directory: siopechat-backend
+        run: cargo build --bin siopechat-daemon
+
+      - name: Run Rust test suite
+        working-directory: siopechat-backend
+        run: cargo test --workspace
+
+  python:
+    name: Python SDK & Lint (${{ matrix.os }} / ${{ matrix.python }})
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
         python: ['3.10', '3.14']
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          save-cache: true
-      - run: uv sync --locked --all-groups
-      - run: uv run --locked python -m ruff check .
-      - run: uv run --locked python -m ruff format --check .
-      - run: uv run --locked python run_tests.py
-      - run: uv run --locked python -m build --sdist --wheel
-      - run: uv run --locked python -m twine check --strict dist/*
+          path: siopechat-backend
 
-  package:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ['3.10', '3.14']
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install --upgrade pip build twine
-      - run: python -m build --sdist --wheel
-      - run: python -m twine check --strict dist/*
-      - run: python -m pip install --force-reinstall dist/*.whl
-      - run: python -m pip check
-      - name: Run Pyright type contract check against installed wheel
-        if: matrix.python == '3.14'
-        run: npx --yes pyright tests/typing_contracts.py
-      - name: Prepare isolated test sources
+
+      - name: Install native dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
-          mkdir -p "$RUNNER_TEMP/package-tests"
-          cp -R tests "$RUNNER_TEMP/package-tests/tests"
-          cp run_tests.py "$RUNNER_TEMP/package-tests/"
-      - name: Test installed wheel
-        working-directory: ${{ runner.temp }}/package-tests
-        run: python -m unittest discover -s tests -t . -p 'test_*.py' -v
-      - name: Run Pyright type contract check against installed wheel
-        if: matrix.python == '3.14'
-        run: npx --yes pyright tests/typing_contracts.py
-      - name: Verify installed wheel metadata and typing marker
-        run: >-
-          python -I -c
-          "import importlib.metadata as m, importlib.resources as r, siopechat_backend;
-          assert m.version('siopechat-backend') == siopechat_backend.__version__;
-          assert r.files('siopechat_backend').joinpath('py.typed').is_file()"
-      - run: python -m pip install --force-reinstall --no-deps dist/*.tar.gz
-      - name: Verify installed source distribution metadata and typing marker
-        run: >-
-          python -I -c
-          "import importlib.metadata as m, importlib.resources as r, siopechat_backend;
-          assert m.version('siopechat-backend') == siopechat_backend.__version__;
-          assert r.files('siopechat_backend').joinpath('py.typed').is_file()"
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev liblz4-dev libyyjson-dev libssl-dev libsqlite3-dev cmake pkg-config
 
-  latest-dependencies:
-    runs-on: ubuntu-latest
-    env:
-      PYTHONUTF8: '1'
-      PYTHONIOENCODING: utf-8
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Install native dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install curl lz4 yyjson openssl@3 sqlite cmake pkg-config
+
+      - name: Check out webai-provider companion source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: '3.14'
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+          repository: TahsinCr/webai-provider
+          ref: v3.2.6
+          path: webapi-provider
+
+      - name: Build native libwebaiprovider
+        working-directory: webapi-provider
+        run: |
+          cmake --preset release -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF
+          cmake --build --preset release --parallel
+
+      - uses: dtolnay/rust-toolchain@master
+      - uses: Swatinem/rust-cache@v2
         with:
-          cache-suffix: latest-dependencies
-      - run: uv lock --upgrade
-      - run: uv sync --locked --all-groups
-      - run: uv run --locked python -m ruff check .
-      - run: uv run --locked python run_tests.py
+          workspaces: siopechat-backend
+
+      - name: Install lint and test tooling
+        run: python -m pip install --upgrade pip ruff maturin
+
+      - name: Ruff lint
+        working-directory: siopechat-backend
+        run: python -m ruff check bindings/python tests/test_daemon_v2.py
+
+      - name: Ruff format check
+        working-directory: siopechat-backend
+        run: python -m ruff format --check bindings/python tests/test_daemon_v2.py
+
+      - name: Run v2 daemon Python contract tests
+        working-directory: siopechat-backend
+        run: python -m unittest tests/test_daemon_v2.py -v
