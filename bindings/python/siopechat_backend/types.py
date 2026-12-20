@@ -634,9 +634,9 @@ class AppSettings:
 class UpdateInfo:
     package_name: str
     current_version: str
-    latest_version: str | None
     update_available: bool
     install_method: str
+    latest_version: str | None = None
     upgrade_command: str | None = None
     release_url: str | None = None
     error: str | None = None
