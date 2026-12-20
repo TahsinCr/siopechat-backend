@@ -16,7 +16,7 @@
 
 **Single-instance Rust local daemon and thin async SDKs (Rust & Python) for ChatGPT, Gemini, Claude, and Grok web sessions.**
 
-Rebuilt from scratch in **v2.0.0** as a lightweight Rust workspace powered by [WebAI Provider][webai-provider] (`v3.2.6`). Instead of embedding duplicate database and provider engines inside every app, a single shared `siopechat-daemon` process coordinates storage, encrypted credentials, streaming, binary PCM16 audio dictation, and a zero-polling cron scheduler across [SiopeChat][siopechat], [SiopeChat MCP][siopechat-mcp], and future server, bridge, or mobile clients.
+Rebuilt from scratch in **v2.0.0** as a lightweight Rust workspace powered by [WebAI Provider][webai-provider] (`v3`). Instead of embedding duplicate database and provider engines inside every app, a single shared `siopechat-daemon` process coordinates storage, encrypted credentials, streaming, binary PCM16 audio dictation, and a zero-polling cron scheduler across [SiopeChat][siopechat], [SiopeChat MCP][siopechat-mcp], and future desktop, mobile, bridge, and server clients.
 
 > **Scope note:** SiopeChat Backend is an independent engine for web chat sessions. It uses your existing browser sessions via [WebAI Provider][webai-provider] and requires **no official developer API keys**. Available models, features, and usage limits depend on your web AI subscription and account tier. Provider web protocols can change without notice; this project is not affiliated with OpenAI, Anthropic, Google, or xAI.
 
@@ -65,11 +65,15 @@ Starts with `daemon_start_on_boot = false` by default. After an idle grace perio
 
 SiopeChat Backend is the shared core of a modular family using the same local daemon, encrypted session store, and wire protocol:
 
-| Component | Role | When to Use It |
+| Component | Role | Status / When to Use It |
 | --- | --- | --- |
+| **SiopeChat Desktop** | Native desktop application | *Future* — graphical desktop client powered by the shared daemon |
+| **SiopeChat Mobile** | Mobile application (iOS / Android) | *Future* — on-device client with optional remote server sync |
 | **[SiopeChat][siopechat]** | Split-pane Textual terminal workspace | Daily multi-model chatting, side-by-side comparisons, project work, and research |
-| **[SiopeChat Backend][repository]** *(this repo)* | Single-instance Rust daemon + thin Rust & Python SDKs | Building your own interface, automation scripts, or bots on top of SiopeChat |
 | **[SiopeChat MCP][siopechat-mcp]** | Standard, token-efficient Model Context Protocol (MCP) server | Connecting coding agents like Antigravity, Claude Code, Cursor, Codex, or Gemini CLI directly to your local SiopeChat accounts, chat histories, projects, and Deep Research workflows |
+| **SiopeChat Bridge** | External messaging integrations (Telegram, Discord, `ntfy`) | *Future* — optional bridge for remote chat and scheduled notifications |
+| **SiopeChat Server** | Self-hosted multi-device wrapper (Docker / HTTP + WebSocket) | *Future* — secure remote access and multi-device synchronization |
+| **[SiopeChat Backend][repository]** *(this repo)* | Single-instance Rust daemon + thin Rust & Python SDKs | Building your own interface, automation scripts, or bots on top of SiopeChat |
 
 ---
 
@@ -88,7 +92,9 @@ python -m pip install -U siopechat-backend
 ```
 
 <details>
-<summary><strong>Build from source (requires Rust + sibling <code>webapi-provider</code>)</strong></summary>
+<summary><strong>Build from source (requires Rust and local <code>webai-provider</code> checkout)</strong></summary>
+
+Normal `uv` / `pip` users do **not** need this step. While `siopechat-backend` crates are not yet published on crates.io, building from source expects a local copy of `webai-provider` in a sibling directory named `webapi-provider` next to `siopechat-backend`:
 
 ```sh
 git clone https://github.com/TahsinCr/webai-provider.git webapi-provider

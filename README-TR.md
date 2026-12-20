@@ -16,7 +16,7 @@
 
 **ChatGPT, Gemini, Claude ve Grok web oturumları için tekil yerel Rust daemon ve ince asenkron SDK’lar (Rust & Python).**
 
-**v2.0.0** ile [WebAI Provider][webai-provider] (`v3.2.6`) üzerine sıfırdan hafif bir Rust workspace olarak yeniden inşa edildi. Her uygulamaya ayrı veritabanı ve sağlayıcı motoru gömmek yerine tek bir ortak `siopechat-daemon` süreci; depolamayı, şifreli kimlik bilgilerini, canlı akışı, ikili PCM16 ses diktesini ve sıfır polling zamanlayıcıyı [SiopeChat][siopechat], [SiopeChat MCP][siopechat-mcp] ve gelecekteki sunucu/bridge/mobil istemciler için eşgüdümler.
+**v2.0.0** ile [WebAI Provider][webai-provider] (`v3`) üzerine sıfırdan hafif bir Rust workspace olarak yeniden inşa edildi. Her uygulamaya ayrı veritabanı ve sağlayıcı motoru gömmek yerine tek bir ortak `siopechat-daemon` süreci; depolamayı, şifreli kimlik bilgilerini, canlı akışı, ikili PCM16 ses diktesini ve sıfır polling zamanlayıcıyı [SiopeChat][siopechat], [SiopeChat MCP][siopechat-mcp] ve gelecekteki masaüstü, mobil, bridge ve sunucu istemcileri için eşgüdümler.
 
 > **Kapsam notu:** SiopeChat Backend, web sohbet oturumları için bağımsız bir motordur. [WebAI Provider][webai-provider] aracılığıyla mevcut tarayıcı oturumlarınızı kullanır; **resmî geliştirici API anahtarı gerektirmez**. Kullanılabilen modeller, özellikler ve kullanım sınırları ilgili web AI aboneliğinize ve hesap düzeyinize göre değişiklik gösterir. Sağlayıcı web protokolleri önceden haber verilmeksizin değişebilir; bu proje OpenAI, Anthropic, Google veya xAI ile ilişkili değildir.
 
@@ -65,11 +65,15 @@ Varsayılan olarak `daemon_start_on_boot = false` ile başlar. Boşta bekleme s�
 
 SiopeChat Backend, aynı yerel daemon’ı, şifreli oturum deposunu ve tel protokolünü kullanan modüler ekosistemin ortak çekirdeğidir:
 
-| Bileşen | Rolü | Ne Zaman Kullanılır? |
+| Bileşen | Rolü | Durum / Ne Zaman Kullanılır? |
 | --- | --- | --- |
+| **SiopeChat Desktop** | Yerel masaüstü uygulaması | *Gelecekte* — ortak daemon ile çalışan grafik arayüz |
+| **SiopeChat Mobile** | Mobil uygulama (iOS / Android) | *Gelecekte* — isteğe bağlı sunucu eşitlemeli mobil istemci |
 | **[SiopeChat][siopechat]** | Bölünmüş panelli Textual terminal çalışma alanı | Günlük çoklu model sohbeti, karşılaştırma, proje yönetimi ve araştırma için |
-| **[SiopeChat Backend][repository]** *(bu depo)* | Tekil Rust daemon + ince Rust & Python SDK’ları | Kendi arayüzünü, otomasyonunu veya botunu SiopeChat altyapısıyla geliştirmek için |
 | **[SiopeChat MCP][siopechat-mcp]** | Standart, token verimli Model Context Protocol (MCP) sunucusu | Antigravity, Claude Code, Cursor, Codex veya Gemini CLI gibi kodlama ajanlarını yerel SiopeChat hesaplarınıza, geçmişinize, projelerinize ve Deep Research iş akışlarınıza doğrudan bağlamak için |
+| **SiopeChat Bridge** | Dış mesajlaşma entegrasyonları (Telegram, Discord, `ntfy`) | *Gelecekte* — uzaktan sohbet ve zamanlanmış bildirim köprüsü |
+| **SiopeChat Server** | Çok cihazlı sunucu sarmalayıcı (Docker / HTTP + WebSocket) | *Gelecekte* — güvenli uzak erişim ve cihazlar arası eşitleme |
+| **[SiopeChat Backend][repository]** *(bu depo)* | Tekil Rust daemon + ince Rust & Python SDK’ları | Kendi arayüzünü, otomasyonunu veya botunu SiopeChat altyapısıyla geliştirmek için |
 
 ---
 
@@ -88,7 +92,9 @@ python -m pip install -U siopechat-backend
 ```
 
 <details>
-<summary><strong>Kaynaktan derleme (Rust + kardeş <code>webapi-provider</code> dizini gerekir)</strong></summary>
+<summary><strong>Kaynaktan derleme (Rust ve yerel <code>webai-provider</code> deposu gerekir)</strong></summary>
+
+Normal `uv` / `pip` kullanıcılarının bu adıma ihtiyacı **yoktur**. Crate’ler henüz crates.io üzerinde yayınlanmadığı için yalnızca kaynaktan derleyenlerin, `siopechat-backend` ile aynı üst dizinde `webapi-provider` adlı bir kopyaya ihtiyacı vardır:
 
 ```sh
 git clone https://github.com/TahsinCr/webai-provider.git webapi-provider
