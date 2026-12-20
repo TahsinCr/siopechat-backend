@@ -1,7 +1,5 @@
 //! Zero-polling local scheduler (`sleep_until` + `croner` + `misfire_policy`).
 
-use std::str::FromStr;
-
 use chrono::{DateTime, Utc};
 use croner::Cron;
 use rusqlite::{params, Row};
@@ -52,12 +50,15 @@ impl SchedulerService {
                 Ok(dt.with_timezone(&Utc).timestamp_millis() as f64 / 1000.0)
             }
             ScheduleKind::Cron => {
-                let cron = Cron::from_str(expr.trim()).map_err(|e| {
-                    RpcError::new(
-                        ErrorCode::ValidationError,
-                        format!("Invalid cron expression '{expr}': {e}"),
-                    )
-                })?;
+                let cron = Cron::new(expr.trim())
+                    .with_seconds_optional()
+                    .parse()
+                    .map_err(|e| {
+                        RpcError::new(
+                            ErrorCode::ValidationError,
+                            format!("Invalid cron expression '{expr}': {e}"),
+                        )
+                    })?;
                 let base =
                     DateTime::<Utc>::from_timestamp(after_unix as i64, 0).unwrap_or_else(Utc::now);
                 let next = cron.find_next_occurrence(&base, false).map_err(|e| {
@@ -605,5 +606,21 @@ mod tests {
             Some("skipped_misfire")
         );
         db.shutdown().await;
+    }
+
+    #[test]
+    fn cron_expressions_compute_future_occurrences() {
+        let now = Utc::now().timestamp() as f64;
+        for expr in ["0 8 * * *", "*/5 * * * *", "0 9 * * 1-5", "0 0 8 * * *"] {
+            let next = SchedulerService::compute_next_run_utc(ScheduleKind::Cron, expr, now)
+                .unwrap_or_else(|e| panic!("cron '{expr}' failed: {e}"));
+            assert!(
+                next > now,
+                "cron '{expr}' next={next} should be > now={now}"
+            );
+        }
+        assert!(
+            SchedulerService::compute_next_run_utc(ScheduleKind::Cron, "not a cron", now).is_err()
+        );
     }
 }
