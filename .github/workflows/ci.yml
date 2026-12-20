@@ -113,7 +113,7 @@ jobs:
           if (!(Test-Path "$inst\include\zlib.h")) {
             & "$vcpkg\vcpkg.exe" install zlib:x64-windows-static-md
           }
-          $zlibLib = Get-ChildItem "$inst\lib" -Filter "*.lib" | Where-Object { $_.BaseName -in @("zlib", "zs", "zlibstatic") } | Select-Object -First 1
+          $zlibLib = Get-ChildItem "$inst\lib" -Filter "*.lib" | Where-Object { $_.BaseName -in @("libzs", "zlib", "zs", "zlibstatic") } | Select-Object -First 1
           if (-not $zlibLib) {
             Get-ChildItem "$inst\lib" -Filter "*z*.lib" | ForEach-Object { Write-Host $_.Name }
             throw "Could not find static zlib library in $inst\lib"
