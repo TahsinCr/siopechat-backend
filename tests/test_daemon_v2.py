@@ -95,6 +95,15 @@ class DaemonV2ContractTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(any(s.id == sch.id for s in listed))
                 self.assertTrue(await b1.schedules.delete(sch.id))
 
+    async def test_windows_pipe_name_matches_rust_derivation(self) -> None:
+        import hashlib
+
+        from siopechat_backend._transport import windows_pipe_name
+
+        sample = Path("/home/user/.siopechat")
+        expected = hashlib.sha256(str(sample).encode("utf-8")).hexdigest()[:16]
+        self.assertEqual(windows_pipe_name(sample), rf"\\.\pipe\siopechat-daemon-{expected}")
+
 
 if __name__ == "__main__":
     unittest.main()

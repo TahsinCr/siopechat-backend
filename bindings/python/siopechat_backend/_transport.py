@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import struct
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,90 @@ from .types import PROTOCOL_VERSION, AppPaths, BackendError, raise_rpc_error
 FRAME_JSON = 0x01
 FRAME_AUDIO = 0x02
 MAX_FRAME_LEN = 16 * 1024 * 1024
+
+
+def windows_pipe_name(home_dir: Path) -> str:
+    """Match `AppPaths::windows_pipe_name` in Rust (`src/backend/src/paths.rs`)."""
+    digest = hashlib.sha256(str(home_dir).encode("utf-8")).hexdigest()[:16]
+    return rf"\\.\pipe\siopechat-daemon-{digest}"
+
+
+class _WindowsNamedPipe:
+    """Zero-dependency Windows Named Pipe handle backed by `CreateFileW`/`ReadFile`/`WriteFile`."""
+
+    def __init__(self, pipe_name: str) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        generic_rw = 0x80000000 | 0x40000000
+        open_existing = 3
+        invalid_handle = wintypes.HANDLE(-1).value
+
+        handle = self._kernel32.CreateFileW(
+            pipe_name,
+            generic_rw,
+            0,
+            None,
+            open_existing,
+            0,
+            None,
+        )
+        if handle == invalid_handle or handle == 0:
+            err = ctypes.get_last_error()
+            raise OSError(err, f"Failed to open named pipe {pipe_name}: winerror {err}")
+        self._handle = handle
+        self._closed = False
+        self._write_lock = threading.Lock()
+
+    def read_exact(self, n: int) -> bytes:
+        if self._closed:
+            return b""
+        buf = bytearray()
+        while len(buf) < n:
+            remaining = n - len(buf)
+            chunk = self._ctypes.create_string_buffer(remaining)
+            read = self._ctypes.c_uint32(0)
+            ok = self._kernel32.ReadFile(
+                self._handle,
+                chunk,
+                remaining,
+                self._ctypes.byref(read),
+                None,
+            )
+            if not ok or read.value == 0:
+                if not buf:
+                    return b""
+                raise OSError(self._ctypes.get_last_error(), "Incomplete read from named pipe")
+            buf.extend(chunk.raw[: read.value])
+        return bytes(buf)
+
+    def write_all(self, data: bytes) -> None:
+        with self._write_lock:
+            if self._closed:
+                raise OSError("Named pipe is closed")
+            view = memoryview(data)
+            offset = 0
+            while offset < len(view):
+                written = self._ctypes.c_uint32(0)
+                part = view[offset:].tobytes()
+                ok = self._kernel32.WriteFile(
+                    self._handle,
+                    part,
+                    len(part),
+                    self._ctypes.byref(written),
+                    None,
+                )
+                if not ok:
+                    err = self._ctypes.get_last_error()
+                    raise OSError(err, f"Failed to write to named pipe: winerror {err}")
+                offset += written.value
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._kernel32.CloseHandle(self._handle)
 
 
 class DaemonTransport:
@@ -42,6 +128,7 @@ class DaemonTransport:
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        self._pipe: _WindowsNamedPipe | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
@@ -58,13 +145,12 @@ class DaemonTransport:
         while True:
             try:
                 if os.name == "nt":
-                    raise BackendError(
-                        "Windows Named Pipe Python transport adapter pending; use siopechat-client.",
-                        code="unsupported_feature",
-                    )
-                reader, writer = await asyncio.open_unix_connection(str(self.paths.socket_path))
-                self._reader = reader
-                self._writer = writer
+                    pipe_name = windows_pipe_name(self.paths.home_dir)
+                    self._pipe = await asyncio.to_thread(_WindowsNamedPipe, pipe_name)
+                else:
+                    reader, writer = await asyncio.open_unix_connection(str(self.paths.socket_path))
+                    self._reader = reader
+                    self._writer = writer
                 await self._handshake()
                 self._reader_task = asyncio.create_task(self._read_loop())
                 return
@@ -86,21 +172,30 @@ class DaemonTransport:
         cmd = [self.daemon_bin, "--root", str(self.paths.home_dir)]
         if self.mock:
             cmd.append("--mock")
-        subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            detached = 0x00000008  # DETACHED_PROCESS
+            new_group = 0x00000200  # CREATE_NEW_PROCESS_GROUP
+            kwargs["creationflags"] = detached | new_group
+        else:
+            kwargs["start_new_session"] = True
+        subprocess.Popen(cmd, **kwargs)
 
     async def _send_raw_frame(self, kind: int, payload: bytes) -> None:
-        if self._writer is None:
-            raise BackendError("Not connected to siopechat-daemon", code="daemon_unavailable")
         total = len(payload) + 1
         if total > MAX_FRAME_LEN:
             raise BackendError("Frame exceeds maximum size", code="validation_error")
-        self._writer.write(struct.pack("<IB", total, kind) + payload)
+        frame = struct.pack("<IB", total, kind) + payload
+        if self._pipe is not None:
+            await asyncio.to_thread(self._pipe.write_all, frame)
+            return
+        if self._writer is None:
+            raise BackendError("Not connected to siopechat-daemon", code="daemon_unavailable")
+        self._writer.write(frame)
         await self._writer.drain()
 
     async def _send_json(self, obj: dict[str, Any]) -> None:
@@ -108,6 +203,21 @@ class DaemonTransport:
         await self._send_raw_frame(FRAME_JSON, raw)
 
     async def _read_frame(self) -> tuple[int, bytes] | None:
+        if self._pipe is not None:
+            try:
+                hdr = await asyncio.to_thread(self._pipe.read_exact, 5)
+            except OSError:
+                return None
+            if not hdr:
+                return None
+            declared_len, kind = struct.unpack("<IB", hdr)
+            if declared_len < 1 or declared_len > MAX_FRAME_LEN:
+                raise BackendError(f"Invalid frame length: {declared_len}", code="protocol_error")
+            try:
+                payload = await asyncio.to_thread(self._pipe.read_exact, declared_len - 1)
+            except OSError:
+                return None
+            return kind, payload
         assert self._reader is not None
         try:
             hdr = await self._reader.readexactly(5)
@@ -280,6 +390,9 @@ class DaemonTransport:
             except asyncio.CancelledError:
                 pass
             self._reader_task = None
+        if self._pipe is not None:
+            self._pipe.close()
+            self._pipe = None
         if self._writer is not None:
             self._writer.close()
             try:

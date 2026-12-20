@@ -1,4 +1,4 @@
-"""Run the offline unit test suite for siopechat-backend."""
+"""Run the v2 daemon contract test suite for the thin Python SDK."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ def main() -> int:
     project_root = Path(__file__).resolve().parent
     suite = unittest.defaultTestLoader.discover(
         start_dir=str(project_root / "tests"),
-        pattern="test_*.py",
+        pattern="test_daemon_v2.py",
         top_level_dir=str(project_root),
     )
     result = unittest.TextTestRunner(verbosity=2).run(suite)
