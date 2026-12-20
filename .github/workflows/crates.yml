@@ -37,7 +37,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libcurl4-openssl-dev liblz4-dev libyyjson-dev libssl-dev libsqlite3-dev cmake pkg-config
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Verify crate packaging metadata (dry-run)
@@ -64,7 +66,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libcurl4-openssl-dev liblz4-dev libyyjson-dev libssl-dev libsqlite3-dev cmake pkg-config
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Authenticate with crates.io (OIDC Trusted Publishing)
