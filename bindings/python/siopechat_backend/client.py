@@ -429,11 +429,22 @@ class _MessagesClient:
         return bool(res.get("cancelled"))
 
 
-class _AudioSession:
+class ManagedAudioSession:
     def __init__(self, t: DaemonTransport, stream_id: int, q: Any) -> None:
         self._t = t
         self.stream_id = stream_id
         self._q = q
+
+    async def __aenter__(self) -> ManagedAudioSession:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc, tb
 
     async def send(self, pcm: bytes) -> None:
         await self._t.push_audio_pcm(self.stream_id, pcm)
@@ -488,7 +499,7 @@ class _AudioClient:
         sample_rate_hz: int = 16000,
         channels: int = 1,
         language: str | None = None,
-    ) -> _AudioSession:
+    ) -> ManagedAudioSession:
         sid, q = await self._t.open_audio_stream(
             {
                 "account_key": account_key,
@@ -497,7 +508,7 @@ class _AudioClient:
                 "language": language,
             }
         )
-        return _AudioSession(self._t, sid, q)
+        return ManagedAudioSession(self._t, sid, q)
 
 
 class _ProjectsClient:

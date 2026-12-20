@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ._daemon_bin import auth_extract, find_daemon_binary
-from .client import SiopeBackend
+from .client import ManagedAudioSession, SiopeBackend
 from .types import (
     PROTOCOL_VERSION,
     AccountAuthError,
@@ -81,6 +81,7 @@ __all__ = [
     "EventNames",
     "FilePreview",
     "ImageGenerationTool",
+    "ManagedAudioSession",
     "MessageMetrics",
     "MessageRecord",
     "ModelInfo",
