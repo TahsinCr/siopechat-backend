@@ -1,25 +1,20 @@
 # siopechat-backend Documentation (English)
 
-`siopechat-backend` is the standalone `asyncio`-native storage, caching, streaming, and service engine extracted from [SiopeChat](https://github.com/TahsinCr/siopechat) and built directly on [WebAI Provider](https://github.com/TahsinCr/webai-provider).
+`siopechat-backend` v2.0.0 is a single-instance local Rust daemon (`siopechat-daemon`) paired with thin async SDKs for Rust (`siopechat-client`) and Python (`siopechat-backend`), built on [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`v3.2.6`).
 
 ## Documentation Map
 
-- [API & Event Reference](./api-reference.md) — `SiopeBackend` services, typed records, `flowevent` subscriptions, and tool/Deep Research APIs.
-- [Root README](../../README.md) — installation, architecture pillars, and quick start.
-- [Changelog](../../CHANGELOG.md) — extraction notes and unreleased milestones.
+- [API & Protocol Reference](./api-reference.md) — 5-byte framed wire protocol, `SiopeBackend` services, typed records, events, and audio streaming.
+- [Root README](../../README.md) — badges, crate layout, installation, and quick start.
+- [Changelog](../../CHANGELOG.md) — v2.0.0 milestones and historical v1.x releases.
 - [Türkçe Dokümantasyon](../tr/README.md)
 
 ## Architectural Summary
 
-1. **Zero UI / CLI coupling:** Never imports `textual`, `prompt_toolkit`, or `rich`. Clients subscribe to metadata-only events and consume typed `StreamUpdate` items.
-2. **Bounded L1 RAM + L2 SQLite (`WAL`):** Inactive chats stay out of memory. Only up to `max_open_chats` live chat handles reside in `BoundedLRUCache`, and message histories load in chronological slices (`limit=40`).
-3. **Single-Worker `AsyncSQLite`:** All SQLite reads/writes run on one dedicated background thread with `WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`, and owner-only permissions.
-4. **No `webaiprovider` duplication:** Relies directly on `webaiprovider`'s `AsyncSingleFlight` session/model caching, rate-limit handling, and SSRF-safe `AsyncChat.download()`.
-5. **Inline Payload Offloading & Previews:** Large inline artifacts write atomically to `data/artifacts/`, while `downloads.read_preview()` inspects code, JSON, Markdown, and plain text files safely within a 512 KiB bound.
-6. **Hardware-Free Speech-to-Text (`backend.audio`):** Exposes `transcribe()`, `transcribe_stream()`, and lifecycle-tracked `ManagedAudioSession` sessions over `provider.audio` without audio/microphone hardware dependencies, keeping the backend OS-independent.
-
-## Sharing a data directory
-
-Backend processes can open the same data directory on one machine using a local filesystem. Run the same backend version in every process and keep the lock files beside the database and settings in place while any process is using them. SQLite recovers uncommitted transactions after a process exits, and the operating system releases its locks.
-
-The archive is shared. Events, temporary chats, and live provider sessions are scoped to each backend instance. Use `await backend.settings.load()` to read settings changed by another process. After replacing credentials in one process, reopen the other backend instances to refresh their provider sessions.
+1. **Single-Instance Local Daemon:** `siopechat-daemon` holds `daemon.lock` and listens on an owner-only Unix Domain Socket (`0600`) or Windows Named Pipe (`\\.\pipe\siopechat-daemon-<sha256[:16]>`).
+2. **Zero-Dependency Thin Clients:** Rust (`siopechat-client`) depends only on `siopechat-protocol`; Python (`bindings/python/siopechat_backend`) has zero runtime dependencies and bundles `siopechat-daemon` via `maturin` (`bindings = "bin"`).
+3. **Single-Writer SQLite Actor:** All reads/writes pass through one dedicated actor with `v6`→`v7` migrations and Turkish Unicode case folding.
+4. **Encrypted Credentials & Sanitized Events:** `SecretBox` (ChaCha20-Poly1305) protects stored cookies/secrets, and broadcast events strip sensitive fields before leaving the daemon.
+5. **5-Byte Framed IPC (`0x01` / `0x02`):** JSON control/stream frames (`0x01`) share the wire with raw PCM16 binary audio frames (`0x02`).
+6. **Zero-Polling Scheduler & Lifecycle:** `croner` sleeps until the exact next due job (`sleep_until`) with misfire policies. Default `daemon_start_on_boot = false`; after `IdleGrace` the daemon enters `Sleep` if enabled schedules exist, or exits cleanly.
+7. **Daemon-Owned Forward-Only Upgrades:** Clients send candidate hints inside `ClientHello`; only the daemon coordinates safe upgrades.

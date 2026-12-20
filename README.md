@@ -1,8 +1,12 @@
 [![CI][ci-shield]][ci-url]
-[![PyPI][pypi-shield]][pypi-url]
+[![Rust 2021][rust-shield]][rust-url]
 [![Python 3.10+][python-shield]][python-url]
+[![PyPI][pypi-shield]][pypi-url]
 [![GPL-3.0-only][license-shield]][license]
 [![Sponsor][sponsor-shield]][sponsor-url]
+<!-- Enable after first manual crates.io publish:
+[![Cargo][cargo-shield]][cargo-url]
+-->
 
 **English** | [Türkçe][readme-tr] | [Русский][readme-ru]
 
@@ -10,55 +14,70 @@
 
 [Repository][repository] · [Changelog][changelog] · [Latest release][releases] · [SiopeChat][siopechat] · [SiopeChat MCP][siopechat-mcp] · [Documentation][docs] · [GPL-3.0 License][license]
 
-**Pure-`asyncio`, UI-agnostic Python core for ChatGPT, Gemini, Claude, and Grok web sessions.**
+**Single-instance Rust local daemon and thin async SDKs (Rust & Python) for ChatGPT, Gemini, Claude, and Grok web sessions.**
 
-Extracted from [SiopeChat][siopechat] into an independent, embeddable library powered by [WebAI Provider][webai-provider] (`>=2.3.0,<3`). Build terminal workspaces, MCP servers, desktop clients, or automation workflows on top of a shared SQLite `WAL` archive, strict L1 memory bounds, multi-account authentication, streaming with tools, Deep Research, and speech-to-text audio transcription, and cross-process storage coordination.
+Rebuilt from scratch in **v2.0.0** as a lightweight Rust workspace powered by [WebAI Provider][webai-provider] (`v3.2.6`). Instead of embedding duplicate database and provider engines inside every app, a single shared `siopechat-daemon` process coordinates storage, encrypted credentials, streaming, binary PCM16 audio dictation, and a zero-polling cron scheduler across [SiopeChat][siopechat], [SiopeChat MCP][siopechat-mcp], and future server, bridge, or mobile clients.
 
-> **Scope note:** SiopeChat Backend is an independent library for web chat sessions. It uses your existing browser sessions via [WebAI Provider][webai-provider] and requires **no official developer API keys**. Available models, features, and usage limits depend on your web AI subscription and account tier. Provider web protocols can change without notice; this project is not affiliated with OpenAI, Anthropic, Google, or xAI.
+> **Scope note:** SiopeChat Backend is an independent engine for web chat sessions. It uses your existing browser sessions via [WebAI Provider][webai-provider] and requires **no official developer API keys**. Available models, features, and usage limits depend on your web AI subscription and account tier. Provider web protocols can change without notice; this project is not affiliated with OpenAI, Anthropic, Google, or xAI.
 
-[Highlights][features] · [SiopeChat Ecosystem][ecosystem] · [Installation][install] · [Quick Start][quickstart] · [Core Architecture][architecture] · [Development][development] · [Dependencies][dependencies]
+[Highlights][features] · [Workspace Crates][crates] · [SiopeChat Ecosystem][ecosystem] · [Installation][install] · [Quick Start][quickstart] · [Core Architecture][architecture] · [Development][development] · [Dependencies][dependencies]
 
 ---
 
 ## Highlights
 
-### Pure `asyncio` & Zero UI Coupling
+### Shared Single-Instance Daemon & Zero Duplication
 
-Built directly over `AsyncWebAIProvider` facades without thread bridges or duplicate provider policies. Contains no `textual`, `prompt_toolkit`, `rich`, or HTTP server code—making it equally ready for [SiopeChat][siopechat], [SiopeChat MCP][siopechat-mcp], custom bots, and desktop applications.
+One `siopechat-daemon` process (`daemon.lock`, owner-only Unix Domain Socket `0600` or Windows Named Pipe) serves every connected CLI, TUI, MCP server, or desktop client at once. Multiple clients never fight over SQLite locks or duplicate live provider sessions.
 
-### Unlimited Multi-Account & Provenance-Aware Auth
+### Thin Rust & Zero-Dependency Python SDKs
 
-Connect as many accounts as you need across ChatGPT, Gemini, Claude, and Grok—including multiple accounts on the same provider. Supports automatic OS browser cookie import (`add_from_browser()`), interactive temporary-profile CDP login (`auth_with_login()` for Windows `v20` / App-Bound encryption), manual JSON cookies, session-fingerprint deduplication, and automatic session refresh via `verify()`.
+- **Rust (`siopechat-client`):** Async socket SDK depending only on `siopechat-protocol` with atomic FIFO stream and audio framing.
+- **Python (`siopechat-backend`):** Pure-`asyncio` zero-dependency client packaged via `maturin` (`bindings = "bin"`) bundling the stripped `siopechat-daemon` binary—no SQLite, `orjson`, or `webaiprovider` runtime dependencies required in Python.
 
-### Local-First SQLite `WAL` & Multi-Process Coordination
+### Single-Writer SQLite Actor & Encrypted Credentials
 
-Runs SQLite on a dedicated single-writer worker thread (`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`) so database I/O never blocks your event loop. Cross-process file locking coordinates startup and writes cleanly when multiple [SiopeChat][siopechat] and [SiopeChat MCP][siopechat-mcp] processes share `~/.siopechat/data/siopechat.sqlite3`.
+Runs `rusqlite` on a dedicated single-writer actor (`v6`→`v7` migrations, Turkish Unicode case folding) so database I/O never blocks async clients. Session cookies and secrets are encrypted at rest with ChaCha20-Poly1305 (`SecretBox`), and broadcast events are strictly sanitized to strip sensitive fields.
 
-### Streaming, Deep Research, Projects & Safe Previews
+### Streaming, Binary Audio (`0x02`) & Zero-Polling Scheduler
 
-Stream responses with web search, image generation, and Deep Research lifecycle controls; manage unified project instructions and attachments; query SQLite-windowed histories (`get_messages()`) and cross-scope search; and handle SSRF-safe atomic downloads plus UTF-8-safe bounded file previews (`read_preview()`).
+Five-byte framed IPC (`0x01` JSON / `0x02` raw PCM16 binary audio) delivers token streams, tools, Deep Research, and real-time dictation with zero base64 overhead. The built-in `croner` scheduler sleeps until the exact next due job (`sleep_until`) with configurable misfire policies—zero background polling.
+
+### Safe Lifecycle & Forward-Only Self-Upgrade
+
+Starts with `daemon_start_on_boot = false` by default. After an idle grace period, `siopechat-daemon` enters low-memory `Sleep` (dropping sessions and SQLite handles) if enabled schedules exist, or exits cleanly otherwise. Clients send version hints in `ClientHello`; only the daemon manages forward-only verified upgrades.
+
+---
+
+## Workspace Crates
+
+| Crate / Package | Path | Role |
+| --- | --- | --- |
+| **`siopechat-protocol`** | `src/protocol` | Zero-I/O wire contract, 5-byte `0x01`/`0x02` framing, handshake, RPC errors, and sanitized events |
+| **`siopechat-backend`** | `src/backend` | Pure Rust engine: SQLite actor, `SecretBox`, `webai-provider` bridge, unified `browser-auth`, streaming, and scheduler |
+| **`siopechat-daemon`** | `src/daemon` | Single-instance local background service, IPC router, lifecycle, autostart, notifications, and `auth-extract` CLI |
+| **`siopechat-client`** | `src/client` | Thin async Rust socket SDK depending only on `siopechat-protocol` |
+| **`siopechat-backend`** *(PyPI)* | `bindings/python` | Zero-dependency thin Python `asyncio` SDK bundling `siopechat-daemon` via `maturin` |
 
 ---
 
 ## The SiopeChat Ecosystem
 
-SiopeChat Backend is the shared core of a modular family using the same local database, browser sessions, and project structure:
+SiopeChat Backend is the shared core of a modular family using the same local daemon, encrypted session store, and wire protocol:
 
 | Component | Role | When to Use It |
 | --- | --- | --- |
 | **[SiopeChat][siopechat]** | Split-pane Textual terminal workspace | Daily multi-model chatting, side-by-side comparisons, project work, and research |
-| **[SiopeChat Backend][repository]** *(this repo)* | UI-agnostic, pure-`asyncio` Python core library | Building your own interface, automation scripts, or bots on top of SiopeChat |
+| **[SiopeChat Backend][repository]** *(this repo)* | Single-instance Rust daemon + thin Rust & Python SDKs | Building your own interface, automation scripts, or bots on top of SiopeChat |
 | **[SiopeChat MCP][siopechat-mcp]** | Standard, token-efficient Model Context Protocol (MCP) server | Connecting coding agents like Antigravity, Claude Code, Cursor, Codex, or Gemini CLI directly to your local SiopeChat accounts, chat histories, projects, and Deep Research workflows |
-
-All three share the same `siopechat.sqlite3` store and session configuration—accounts, chats, and projects stay seamlessly synchronized across every interface.
 
 ---
 
 ## Installation
 
-Requires **Python 3.10+**.
+### Python (`uv` or `pip`) — Linux / macOS / Windows
 
-### PyPI (`uv` or `pip`) — Linux / macOS / Windows
+Requires **Python 3.10+**.
 
 ```sh
 # with uv:
@@ -69,13 +88,14 @@ python -m pip install -U siopechat-backend
 ```
 
 <details>
-<summary><strong>Install from source</strong></summary>
+<summary><strong>Build from source (requires Rust + sibling <code>webapi-provider</code>)</strong></summary>
 
 ```sh
+git clone https://github.com/TahsinCr/webai-provider.git webapi-provider
 git clone https://github.com/TahsinCr/siopechat-backend.git
 cd siopechat-backend
-uv sync
-uv run python run_tests.py
+cargo build --bin siopechat-daemon
+cargo test --workspace
 ```
 
 </details>
@@ -84,81 +104,81 @@ uv run python run_tests.py
 
 ## Quick Start
 
+### Python (`asyncio`)
+
 ```python
 import asyncio
 
-from webaiprovider import WebAIProviderType, WebSearchTool
 from siopechat_backend import SiopeBackend
 
 
 async def main() -> None:
     async with SiopeBackend.open() as backend:
-        account = await backend.accounts.add_from_browser(
-            WebAIProviderType.CHATGPT, label="personal"
-        )
-        chat = await backend.chats.create(account.key, title="Quick start", temporary=True)
+        accounts = await backend.accounts.list()
+        chat = await backend.chats.create(accounts[0].key, title="Quick start", temporary=True)
 
-        async for update in backend.messages.send(
-            chat.id, "Summarize Python 3.14 highlights.", tool=WebSearchTool()
-        ):
+        async for update in backend.messages.send(chat.id, "Summarize Python 3.14 highlights."):
             if update.kind == "text_delta":
                 print(update.delta, end="", flush=True)
             elif update.kind == "completed" and update.message is not None:
-                print("\nSources:", len(update.message.sources))
+                print("\nDone:", len(update.message.text), "chars")
 
 
 asyncio.run(main())
 ```
 
-> See the [Architecture Guide][docs] and [`SiopeBackend` Async API Reference][api-docs] for the full service surface (`accounts`, `chats`, `messages`, `audio`, `projects`, `downloads`, `search`, `tags`, `settings`, `updater`).
+> See the [Architecture Guide][docs] and [API & Protocol Reference][api-docs] for the full service surface (`accounts`, `models`, `chats`, `messages`, `audio`, `projects`, `downloads`, `search`, `tags`, `schedules`, `settings`, `updater`).
 
 ---
 
 ## Core Architecture
 
-- **Pure `asyncio` without thread bridges:** Built directly over `AsyncWebAIProvider` facades from `webai-provider>=2.3.0,<3` without duplicating provider single-flight, rate-limit cooldown, audio limits, or HTTP download policies.
-- **Dedicated Single-Writer `AsyncSQLite`:** Runs SQLite on one dedicated worker thread (`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`) with cross-process lock coordination so database I/O never blocks the caller's event loop and shared data directories stay consistent.
-- **Strict L1 Memory Bounds:** Inactive chats are never kept in RAM (`BoundedLRUCache` + explicit `backend.chats.evict(chat_id)`), and large inline artifacts are offloaded atomically to disk under `data/artifacts/`.
-- **Targeted `flow*` Coordination:** Uses `flowevent` (`AsyncEventBus`), `flowcoord` (`AsyncLatestTaskCoordinator`, `AsyncKeyedConcurrencyLimiter`, `AsyncTaskScope`), and `flowpipeline` (`AsyncPipeline`).
-- **Downloads & Terminal Preview:** Reuses `chat.download(artifact)` for remote files and atomic disk storage for inline artifacts, plus safe UTF-8/binary `read_preview()` for code, JSON, Markdown, and text files.
-- **Hardware-Free Speech-to-Text (`backend.audio`):** Provides `transcribe()`, `transcribe_stream()`, and lifecycle-managed `ManagedAudioSession` sessions without microphone hardware dependencies so the library stays pure-`asyncio` and OS-independent.
-- **Install-Aware Update Checks:** Detects install method (`SIOPECHAT_INSTALL_METHOD` or runtime heuristics) and exposes non-blocking PyPI version checks for downstream apps.
+- **Zero UI / CLI coupling:** Clients connect over framed local IPC (`0x01` JSON / `0x02` binary PCM16) and consume typed events and stream updates.
+- **Dedicated `LocalSet` provider isolation:** `webai-provider` runs on a per-session `current_thread` + `LocalSet` worker thread with zero `unsafe` in `siopechat-backend`.
+- **Single-Writer SQLite Actor:** All reads/writes execute through one actor with `v6`→`v7` migrations and Turkish Unicode case folding.
+- **Unified `browser-auth` design:** Desktop backends (`linux`/`macos`/`windows`) and mobile `WebViewHost` trait share one clean interface without feature-flag sprawl.
+- **Remote-ready protocol:** One-shot `siopechat-daemon auth-extract` and `client_req_id` idempotency prepare the wire protocol for future `siopechat-server` and `siopechat-bridge` layers.
 
 ---
 
 ## Development
 
 ```sh
-uv lock --check
-ruff check .
-ruff format --check .
-python run_tests.py
-python -m build --sdist --wheel
-twine check --strict dist/*
+# Rust workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --bin siopechat-daemon
+cargo test --workspace
+
+# Python thin SDK
+ruff check bindings/python tests/test_daemon_v2.py
+ruff format --check bindings/python tests/test_daemon_v2.py
+python -m unittest tests/test_daemon_v2.py -v
 ```
 
 ---
 
 ## Dependencies
 
-SiopeChat Backend is built as a clean layered stack:
+- **[WebAI Provider][webai-provider]** — Native C99/C++20 core & Rust bindings for ChatGPT, Gemini, Claude, and Grok web sessions, tools, audio transcription, and browser cookie/CDP auth
+- **`tokio`**, **`rusqlite`**, **`chacha20poly1305`**, **`croner`**, **`serde` / `serde_json`** — Async runtime, embedded SQLite, authenticated encryption, cron scheduling, and wire serialization
+- **`maturin`** — Packages `siopechat-daemon` alongside the zero-dependency Python SDK (`bindings = "bin"`)
 
-- **[WebAI Provider][webai-provider]** — Independent async Python clients for ChatGPT, Gemini, Claude, and Grok web sessions, streaming, tools, browser cookie/CDP auth, and SSRF-safe downloads
-- **Flow Family** — [FlowCoord][flowcoord-repo] *(latest-task coordination, keyed concurrency limits, and task scopes)*, [FlowEvent][flowevent-repo] *(async event bus between backend services and frontends)*, and [FlowPipeline][flowpipeline-repo] *(staged async message preparation pipelines)*
-- **[orjson][orjson-repo]** — Fast JSON serialization for SQLite columns and configuration
-- **[platformdirs][platformdirs-repo]** — Cross-platform application configuration, data, cache, and runtime directories
-
-Licensed under GPL-3.0-only. See [LICENSE][license] and [COPYRIGHT][copyright].
+Licensed under **GPL-3.0-only**. See [LICENSE][license] and [COPYRIGHT][copyright].
 
 [ci-shield]: https://img.shields.io/github/actions/workflow/status/TahsinCr/siopechat-backend/ci.yml?branch=main&event=push&label=CI&style=for-the-badge&logo=github&logoColor=white
-[pypi-shield]: https://img.shields.io/pypi/v/siopechat-backend?label=PyPI&style=for-the-badge&logo=pypi&logoColor=white
-[python-shield]: https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?style=for-the-badge&logo=python&logoColor=white
-[license-shield]: https://img.shields.io/badge/license-GPL--3.0--only-blue.svg?style=for-the-badge
+[rust-shield]: https://img.shields.io/badge/Rust-2021-CE422B?style=for-the-badge&logo=rust&logoColor=white
+[python-shield]: https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white
+[pypi-shield]: https://img.shields.io/pypi/v/siopechat-backend?label=PyPI&style=for-the-badge&logo=pypi&logoColor=white&color=3776AB
+[cargo-shield]: https://img.shields.io/crates/v/siopechat-backend?label=Cargo&style=for-the-badge&logo=rust&logoColor=white&color=CE422B
+[license-shield]: https://img.shields.io/badge/License-GPL--3.0--only-007EC6?style=for-the-badge
 [sponsor-shield]: https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white
 [sponsor-url]: https://github.com/sponsors/TahsinCr
 [ci-url]: https://github.com/TahsinCr/siopechat-backend/actions/workflows/ci.yml
-[pypi-url]: https://pypi.org/project/siopechat-backend/
+[rust-url]: https://www.rust-lang.org/
 [python-url]: https://www.python.org/downloads/
+[pypi-url]: https://pypi.org/project/siopechat-backend/
+[cargo-url]: https://crates.io/crates/siopechat-backend
 [readme-tr]: README-TR.md
 [readme-ru]: README-RU.md
 [docs]: docs/en/README.md
@@ -171,12 +191,8 @@ Licensed under GPL-3.0-only. See [LICENSE][license] and [COPYRIGHT][copyright].
 [webai-provider]: https://github.com/TahsinCr/webai-provider
 [license]: LICENSE
 [copyright]: COPYRIGHT
-[flowevent-repo]: https://github.com/TahsinCr/python-flowevent
-[flowcoord-repo]: https://github.com/TahsinCr/python-flowcoord
-[flowpipeline-repo]: https://github.com/TahsinCr/python-flowpipeline
-[orjson-repo]: https://github.com/ijl/orjson
-[platformdirs-repo]: https://github.com/tox-dev/platformdirs
 [features]: #highlights
+[crates]: #workspace-crates
 [ecosystem]: #the-siopechat-ecosystem
 [install]: #installation
 [quickstart]: #quick-start

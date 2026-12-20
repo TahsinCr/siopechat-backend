@@ -1,53 +1,36 @@
-# `siopechat-backend` API & Event Reference
+# API & Protocol Reference (English)
 
-## Opening & Closing `SiopeBackend`
+## Wire Protocol (`siopechat-protocol`)
 
-```python
-from siopechat_backend import SiopeBackend
+Every message on Unix Domain Socket (`0600`) or Windows Named Pipe (`\\.\pipe\siopechat-daemon-<sha256[:16]>`) uses a 5-byte little-endian header:
 
-async with SiopeBackend.open(root=None, prepare_accounts=False) as backend:
-    ...
-```
-
-`SiopeBackend.open()` also supports direct awaiting:
-
-```python
-backend = await SiopeBackend.open(root="/custom/home")
-try:
-    ...
-finally:
-    await backend.close()
-```
-
-## Service Namespaces
-
-| Service | Primary Methods | Notes |
+| Field | Size | Description |
 | --- | --- | --- |
-| `backend.settings` | `load()`, `get()`, `update(**changes)` | Atomic `config.json` via `orjson`, emits `settings.changed`. |
-| `backend.accounts` | `list()`, `get()`, `add_from_browser()`, `auth_from_browser()`, `auth_with_login()`, `add_from_cookies()`, `rename()`, `verify()`, `get_cached_browser_profiles()`, `sync_browser_profiles()`, `set_enabled()`, `set_preferences()`, `authenticate()`, `session_status()`, `forget_session()`, `remove()`, `prepare_enabled()` | Uses `FileCredentialStore` with `0o600` files in `sessions_dir`. |
-| `backend.models` | `list(account_key, force_refresh=False)`, `resolve(account_key, model, effort=None)` | TTL cache over `webaiprovider` catalog (`AsyncSingleFlight`). |
-| `backend.chats` | `list()`, `open()`, `create()`, `rename()`, `delete()`, `branch()`, `move_to_project()`, `evict()`, `sync_account()` | `BoundedLRUCache` (`max_open_chats`), windowed L2 SQLite reads, `AsyncLatestTaskCoordinator` sync protection. |
-| `backend.messages` | `send()`, `edit()`, `retry()`, `cancel()`, `start_research()`, `pause_research()`, `cancel_research()`, `wait_research()` | `AsyncPipeline` prep + `AsyncKeyedConcurrencyLimiter(1)` per `chat_id`. |
-| `backend.projects` | `list()`, `create()`, `rename()`, `delete()`, `get_instructions()`, `set_instructions()`, `list_attachments()`, `add_attachment()`, `delete_attachment()` | Enforces provider `Capability` flags cleanly. |
-| `backend.downloads` | `download_artifact()`, `list_downloads()`, `remove_download()`, `read_preview()`, `export_chat()` | Remote downloads via `AsyncChat.download()`, atomic writes, traversal/symlink checks, code/text preview. |
-| `backend.audio` | `supports_transcription()`, `get_limits()`, `inspect()`, `validate()`, `transcribe()`, `transcribe_stream()`, `session()`, `active_count()`, `cancel_active()` | Pure-asyncio speech-to-text facade over `provider.audio` (`Capability.TRANSCRIBE`); microphone capture stays client-side. Raises `AudioError` on provider/rate-limit failures. |
-| `backend.updater` | `detect_install_method()`, `upgrade_command_for()`, `check_update()` | Non-blocking version inspection across `uv_tool`, `pipx`, `pip`, `pacman`, `git`. |
+| `length` | 4 bytes (`u32 LE`) | `1 + len(payload)` (bounded by `MAX_FRAME_LEN = 16 MiB`) |
+| `kind` | 1 byte | `0x01` = UTF-8 JSON control/stream frame, `0x02` = binary PCM16 audio frame (`u32 stream_id` + raw PCM bytes) |
 
-## Audio Transcription (`backend.audio`)
+### Handshake
 
-`backend.audio` exposes one-shot transcription (`transcribe()`), streaming byte transcription (`transcribe_stream()`), and interactive `ManagedAudioSession` sessions (`async with backend.audio.session(...) as sess`). It does not bundle OS audio/microphone drivers; callers pass recorded files, buffers, or PCM16 byte chunks from their own client layer.
+Clients send `ClientHello` with `protocol_version`, `min_protocol_version`, `max_protocol_version`, `client_name`, `client_version`, and optional `candidate_daemon_version` / `candidate_daemon_path`. The daemon replies with `ServerHello` (PID, state, capabilities, update notice) or `HelloError` (`ClientUpgradeRequired` / `DaemonUpgradeRequired`).
 
-- `chat_id` is optional: when provided on a provider where `limits.supports_conversation_context` is `True`, `backend.audio` verifies account ownership and forwards the chat's `remote_id` as `conversation_id`.
-- `backend.close()` cancels any active `ManagedAudioSession` instances before closing provider sessions.
+## Services Surface
 
-## Domain Events (`backend.events`)
+Both `SiopeClient` (Rust) and `SiopeBackend` (Python `asyncio`) expose the same RPC surface:
 
-Subscribe with `flowevent`:
+- `accounts` — list, verify, import cookies (with `client_req_id` idempotency), remove
+- `models` — list/refresh provider catalogs with `temporary` and `project_only` context filtering
+- `chats` — create, list, rename, delete, branch, move, get windowed messages
+- `messages` — stream sends/edits/retries (`StreamChunk` with FIFO ordering and `StreamAccumulator` preserving text on empty `OutputEnd`/`ThinkingEnd`), cancel active streams
+- `audio` — limits, transcribe file, live binary `0x02` PCM16 dictation (`start`/`push`/`finish`/`cancel`)
+- `projects` — list, create, rename, instructions, attachments, memory scope (`project_only`)
+- `downloads` — list downloads, bounded UTF-8-safe `read_preview()`
+- `search` — cross-scope search with Turkish Unicode case folding
+- `tags` — manage chat tags
+- `schedules` — zero-polling `croner` schedules with misfire policies
+- `settings` — load/save settings including `daemon_start_on_boot`
+- `updater` — passive daily update notice check (never auto-downloads binaries)
 
-```python
-async with backend.events.scope() as scope:
-    scope.add(await backend.events.subscribe(on_event, event_type="chat.synced"))
-```
+## CLI Subcommands (`siopechat-daemon`)
 
-Published event types (`EventNames`): `settings.changed`, `account.added`, `account.updated`, `account.removed`, `account.auth_changed`, `models.refreshed`, `chat.created`, `chat.updated`, `chat.deleted`, `chat.synced`, `chat.evicted`, `message.saved`, `research.updated`, `project.updated`, `download.completed`, `download.failed`, `audio.started`, `audio.completed`, `audio.cancelled`, `audio.failed`.
-Sensitive fields (`cookie`, `token`, `secret`, `prompt`, `raw_body`, `transcript`, `audio_bytes`, `audio_data`, `pcm`) are stripped automatically.
+- `siopechat-daemon --root <dir> [--mock]` — start or attach to the single-instance local daemon
+- `siopechat-daemon auth-extract <provider> [options]` — one-shot local browser cookie extraction outputting JSON for remote-server import flows

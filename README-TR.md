@@ -1,8 +1,12 @@
 [![CI][ci-shield]][ci-url]
-[![PyPI][pypi-shield]][pypi-url]
+[![Rust 2021][rust-shield]][rust-url]
 [![Python 3.10+][python-shield]][python-url]
+[![PyPI][pypi-shield]][pypi-url]
 [![GPL-3.0-only][license-shield]][license]
 [![Sponsor][sponsor-shield]][sponsor-url]
+<!-- İlk manuel crates.io yayınından sonra açın:
+[![Cargo][cargo-shield]][cargo-url]
+-->
 
 [English][readme-en] | **Türkçe** | [Русский][readme-ru]
 
@@ -10,55 +14,70 @@
 
 [Depo][repository] · [Değişiklikler][changelog] · [Son sürüm][releases] · [SiopeChat][siopechat] · [SiopeChat MCP][siopechat-mcp] · [Dokümantasyon][docs] · [GPL-3.0 Lisansı][license]
 
-**ChatGPT, Gemini, Claude ve Grok web oturumları için saf `asyncio`, arayüzden bağımsız Python çekirdek kütüphanesi.**
+**ChatGPT, Gemini, Claude ve Grok web oturumları için tekil yerel Rust daemon ve ince asenkron SDK’lar (Rust & Python).**
 
-[SiopeChat][siopechat]’ten ayrıştırılarak [WebAI Provider][webai-provider] (`>=2.3.0,<3`) üzerine kurulmuş bağımsız ve gömülebilir uygulama çekirdeğidir. Ortak SQLite `WAL` arşivi, sınırlı L1 bellek yönetimi, çoklu hesap kimlik doğrulaması, araçlar, Deep Research ve konuşmadan metne (STT) destekli canlı akış ile süreçler arası depolama eşgüdümü üzerinde kendi terminal istemcinizi, MCP sunucunuzu, masaüstü uygulamanızı veya otomasyon akışlarınızı geliştirin.
+**v2.0.0** ile [WebAI Provider][webai-provider] (`v3.2.6`) üzerine sıfırdan hafif bir Rust workspace olarak yeniden inşa edildi. Her uygulamaya ayrı veritabanı ve sağlayıcı motoru gömmek yerine tek bir ortak `siopechat-daemon` süreci; depolamayı, şifreli kimlik bilgilerini, canlı akışı, ikili PCM16 ses diktesini ve sıfır polling zamanlayıcıyı [SiopeChat][siopechat], [SiopeChat MCP][siopechat-mcp] ve gelecekteki sunucu/bridge/mobil istemciler için eşgüdümler.
 
-> **Kapsam notu:** SiopeChat Backend, web sohbet oturumları için bağımsız bir kütüphanedir. [WebAI Provider][webai-provider] aracılığıyla mevcut tarayıcı oturumlarınızı kullanır; **resmî geliştirici API anahtarı gerektirmez**. Kullanılabilen modeller, özellikler ve kullanım sınırları ilgili web AI aboneliğinize ve hesap düzeyinize göre değişiklik gösterir. Sağlayıcı web protokolleri önceden haber verilmeksizin değişebilir; bu proje OpenAI, Anthropic, Google veya xAI ile ilişkili değildir.
+> **Kapsam notu:** SiopeChat Backend, web sohbet oturumları için bağımsız bir motordur. [WebAI Provider][webai-provider] aracılığıyla mevcut tarayıcı oturumlarınızı kullanır; **resmî geliştirici API anahtarı gerektirmez**. Kullanılabilen modeller, özellikler ve kullanım sınırları ilgili web AI aboneliğinize ve hesap düzeyinize göre değişiklik gösterir. Sağlayıcı web protokolleri önceden haber verilmeksizin değişebilir; bu proje OpenAI, Anthropic, Google veya xAI ile ilişkili değildir.
 
-[Öne Çıkan Özellikler][features] · [SiopeChat Ailesi][ecosystem] · [Kurulum][install] · [Hızlı Başlangıç][quickstart] · [Çekirdek Mimari][architecture] · [Geliştirme][development] · [Bağımlılıklar][dependencies]
+[Öne Çıkan Özellikler][features] · [Workspace Crate’leri][crates] · [SiopeChat Ailesi][ecosystem] · [Kurulum][install] · [Hızlı Başlangıç][quickstart] · [Çekirdek Mimari][architecture] · [Geliştirme][development] · [Bağımlılıklar][dependencies]
 
 ---
 
 ## Öne Çıkan Özellikler
 
-### Saf `asyncio` ve Sıfır Arayüz Bağımlılığı
+### Tekil Ortak Daemon ve Sıfır Tekrar
 
-İş parçacığı köprüleri kurmadan ve sağlayıcı politikalarını tekrarlamadan doğrudan `AsyncWebAIProvider` cephesi üzerine kuruludur. İçinde `textual`, `prompt_toolkit`, `rich` veya HTTP sunucu kodu bulunmaz — [SiopeChat][siopechat], [SiopeChat MCP][siopechat-mcp], özel botlar ve masaüstü istemciler için aynı ölçüde hazırdır.
+Tek bir `siopechat-daemon` süreci (`daemon.lock`, yalnızca sahibine açık Unix Domain Socket `0600` veya Windows Named Pipe) bağlı tüm CLI, TUI, MCP ve masaüstü istemcilere aynı anda hizmet verir. Birden fazla istemci SQLite kilitleriyle çakışmaz veya sağlayıcı oturumlarını çoğaltmaz.
 
-### Sınırsız Çoklu Hesap ve Kaynak Takipli Kimlik Doğrulama
+### İnce Rust ve Sıfır Bağımlılıklı Python SDK’ları
 
-ChatGPT, Gemini, Claude ve Grok genelinde (aynı sağlayıcıdan birden fazla hesap dâhil) dilediğiniz kadar hesabı yönetin. İşletim sistemi tarayıcısından otomatik çerez aktarımı (`add_from_browser()`), Windows `v20` / App-Bound şifrelemesi için geçici profille etkileşimli CDP girişi (`auth_with_login()`), manuel JSON çerezleri, oturum parmak izi tekilleştirmesi ve `verify()` ile otomatik oturum yenileme desteklenir.
+- **Rust (`siopechat-client`):** Yalnızca `siopechat-protocol` bağımlılığı olan, atomik FIFO akış ve ses çerçevelemeli async soket SDK’sı.
+- **Python (`siopechat-backend`):** `maturin` (`bindings = "bin"`) ile `siopechat-daemon` ikilisini paketleyen sıfır harici bağımlılıklı saf `asyncio` istemci; Python ortamında SQLite, `orjson` veya `webaiprovider` gerektirmez.
 
-### Yerel Öncelikli SQLite `WAL` ve Çoklu Süreç Eşgüdümü
+### Tek Yazıcılı SQLite Aktörü ve Şifreli Kimlik Bilgileri
 
-SQLite işlemlerini tek bir adanmış yazıcı iş parçacığında (`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`) çalıştırır; böylece veritabanı G/Ç’si çağıran olay döngüsünü asla bloklamaz. Süreçler arası dosya kilitlemesi sayesinde birden fazla [SiopeChat][siopechat] ve [SiopeChat MCP][siopechat-mcp] süreci `~/.siopechat/data/siopechat.sqlite3` dosyasını güvenle paylaşır.
+`rusqlite`, adanmış tek yazıcılı bir aktörde çalışır (`v6`→`v7` migrasyonları, Türkçe Unicode büyük/küçük harf katlama); veritabanı G/Ç’si asenkron istemcileri asla bloklamaz. Oturum çerezleri ve gizli veriler ChaCha20-Poly1305 (`SecretBox`) ile şifrelenir ve broadcast olayları hassas alanlardan arındırılır.
 
-### Canlı Akış, Deep Research, Projeler ve Güvenli Önizleme
+### Canlı Akış, İkili Ses (`0x02`) ve Sıfır Polling Zamanlayıcı
 
-Web araması, görsel üretimi ve Deep Research yaşam döngüsü kontrolleriyle asenkron yanıt akışı yürütün; birleşik proje talimatlarını ve ek dosyalarını yönetin; SQLite pencereli geçmiş okumaları (`get_messages()`) ve çoklu kapsam aramaları yapın; SSRF-güvenli atomik indirmeler ve UTF-8 güvenli sınırlı dosya önizlemeleri (`read_preview()`) kullanın.
+Beş baytlık çerçeveli IPC (`0x01` JSON / `0x02` ham PCM16 ikili ses), base64 yükü olmadan metin akışı, araçlar, Deep Research ve anlık dikte taşır. Yerleşik `croner` zamanlayıcı bir sonraki işin tam zamanına kadar uyur (`sleep_until`) ve kaçırılan iş politikalarını destekler.
+
+### Güvenli Yaşam Döngüsü ve İleri Yönlü Güncelleme
+
+Varsayılan olarak `daemon_start_on_boot = false` ile başlar. Boşta bekleme süresinden sonra etkin zamanlayıcı varsa düşük bellekli `Sleep` moduna geçer (oturum ve SQLite bağlantılarını bırakır), yoksa temizce kapanır. İstemciler `ClientHello` içinde sürüm ipucu iletir; ileri yönlü doğrulanmış güncellemeyi yalnızca daemon yönetir.
+
+---
+
+## Workspace Crate’leri
+
+| Crate / Paket | Yol | Rolü |
+| --- | --- | --- |
+| **`siopechat-protocol`** | `src/protocol` | Sıfır I/O tel protokolü, 5 baytlı `0x01`/`0x02` çerçeveleme, handshake, RPC hataları ve sanitize olaylar |
+| **`siopechat-backend`** | `src/backend` | Saf Rust motor: SQLite aktörü, `SecretBox`, `webai-provider` köprüsü, birleşik `browser-auth`, akış ve zamanlayıcı |
+| **`siopechat-daemon`** | `src/daemon` | Tekil yerel arka plan servisi, IPC yönlendirici, yaşam döngüsü, autostart, bildirimler ve `auth-extract` CLI |
+| **`siopechat-client`** | `src/client` | Yalnızca `siopechat-protocol` bağımlılığı olan ince async Rust soket SDK’sı |
+| **`siopechat-backend`** *(PyPI)* | `bindings/python` | `maturin` ile `siopechat-daemon` paketleyen sıfır bağımlılıklı ince Python `asyncio` SDK’sı |
 
 ---
 
 ## SiopeChat Ailesi
 
-SiopeChat Backend, aynı yerel veritabanını, tarayıcı oturumlarını ve proje yapısını kullanan modüler ekosistemin ortak çekirdeğidir:
+SiopeChat Backend, aynı yerel daemon’ı, şifreli oturum deposunu ve tel protokolünü kullanan modüler ekosistemin ortak çekirdeğidir:
 
 | Bileşen | Rolü | Ne Zaman Kullanılır? |
 | --- | --- | --- |
 | **[SiopeChat][siopechat]** | Bölünmüş panelli Textual terminal çalışma alanı | Günlük çoklu model sohbeti, karşılaştırma, proje yönetimi ve araştırma için |
-| **[SiopeChat Backend][repository]** *(bu depo)* | UI’dan bağımsız, saf `asyncio` Python çekirdek kütüphanesi | Kendi arayüzünü, otomasyonunu veya botunu SiopeChat altyapısıyla geliştirmek için |
-| **[SiopeChat MCP][siopechat-mcp]** | Standart, token-verimli Model Context Protocol (MCP) sunucusu | Antigravity, Claude Code, Cursor, Codex veya Gemini CLI gibi kodlama ajanlarına yerel SiopeChat hesaplarınızı, sohbet geçmişinizi, projelerinizi ve Deep Research akışlarınızı bağlamak için |
-
-Üç bileşen de ortak `siopechat.sqlite3` deposunu ve oturum yapılandırmasını kullanır; hesaplar, sohbetler ve projeler tüm arayüzler arasında kesintisiz biçimde eşzamanlı kalır.
+| **[SiopeChat Backend][repository]** *(bu depo)* | Tekil Rust daemon + ince Rust & Python SDK’ları | Kendi arayüzünü, otomasyonunu veya botunu SiopeChat altyapısıyla geliştirmek için |
+| **[SiopeChat MCP][siopechat-mcp]** | Standart, token verimli Model Context Protocol (MCP) sunucusu | Antigravity, Claude Code, Cursor, Codex veya Gemini CLI gibi kodlama ajanlarını yerel SiopeChat hesaplarınıza, geçmişinize, projelerinize ve Deep Research iş akışlarınıza doğrudan bağlamak için |
 
 ---
 
 ## Kurulum
 
-**Python 3.10+** gerekir.
+### Python (`uv` veya `pip`) — Linux / macOS / Windows
 
-### PyPI (`uv` veya `pip`) — Linux / macOS / Windows
+**Python 3.10+** gerektirir.
 
 ```sh
 # uv ile:
@@ -69,13 +88,14 @@ python -m pip install -U siopechat-backend
 ```
 
 <details>
-<summary><strong>Kaynak koddan kurulum</strong></summary>
+<summary><strong>Kaynaktan derleme (Rust + kardeş <code>webapi-provider</code> dizini gerekir)</strong></summary>
 
 ```sh
+git clone https://github.com/TahsinCr/webai-provider.git webapi-provider
 git clone https://github.com/TahsinCr/siopechat-backend.git
 cd siopechat-backend
-uv sync
-uv run python run_tests.py
+cargo build --bin siopechat-daemon
+cargo test --workspace
 ```
 
 </details>
@@ -84,81 +104,81 @@ uv run python run_tests.py
 
 ## Hızlı Başlangıç
 
+### Python (`asyncio`)
+
 ```python
 import asyncio
 
-from webaiprovider import WebAIProviderType, WebSearchTool
 from siopechat_backend import SiopeBackend
 
 
 async def main() -> None:
     async with SiopeBackend.open() as backend:
-        account = await backend.accounts.add_from_browser(
-            WebAIProviderType.CHATGPT, label="personal"
-        )
-        chat = await backend.chats.create(account.key, title="Quick start", temporary=True)
+        accounts = await backend.accounts.list()
+        chat = await backend.chats.create(accounts[0].key, title="Hızlı başlangıç", temporary=True)
 
-        async for update in backend.messages.send(
-            chat.id, "Summarize Python 3.14 highlights.", tool=WebSearchTool()
-        ):
+        async for update in backend.messages.send(chat.id, "Python 3.14 yeniliklerini özetle."):
             if update.kind == "text_delta":
                 print(update.delta, end="", flush=True)
             elif update.kind == "completed" and update.message is not None:
-                print("\nSources:", len(update.message.sources))
+                print("\nTamamlandı:", len(update.message.text), "karakter")
 
 
 asyncio.run(main())
 ```
 
-> Tüm servis yüzeyi (`accounts`, `chats`, `messages`, `audio`, `projects`, `downloads`, `search`, `tags`, `settings`, `updater`) için [Mimari Rehberi][docs] ve [`SiopeBackend` Asenkron API Başvurusu][api-docs] belgelerine bakın.
+> Tüm servis yüzeyi (`accounts`, `models`, `chats`, `messages`, `audio`, `projects`, `downloads`, `search`, `tags`, `schedules`, `settings`, `updater`) için [Mimari Rehber][docs] ve [API & Protokol Referansı][api-docs] belgelerine bakın.
 
 ---
 
 ## Çekirdek Mimari
 
-- **İş parçacığı köprüsüz saf `asyncio`:** Sağlayıcı tekil-istek (single-flight), hız sınırı bekleme, ses sınırları veya HTTP indirme politikalarını tekrarlamadan doğrudan `webai-provider>=2.3.0,<3` içindeki `AsyncWebAIProvider` cepheleri üzerine kuruludur.
-- **Adanmış Tek-Yazıcı `AsyncSQLite`:** SQLite’ı tek bir adanmış iş parçacığında (`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-8000`, `orjson`) ve süreçler arası kilit eşgüdümüyle çalıştırarak olay döngüsünü bloklamadan paylaşımlı veri dizinlerinde tutarlılık sağlar.
-- **Sıkı L1 Bellek Sınırları:** Etkin olmayan sohbetler RAM’de tutulmaz (`BoundedLRUCache` + açık `backend.chats.evict(chat_id)`); büyük satır içi artifact’lar `data/artifacts/` altına atomik olarak diske aktarılır.
-- **Odaklı `flow*` Eşgüdümü:** `flowevent` (`AsyncEventBus`), `flowcoord` (`AsyncLatestTaskCoordinator`, `AsyncKeyedConcurrencyLimiter`, `AsyncTaskScope`) ve `flowpipeline` (`AsyncPipeline`) bileşenlerini kullanır.
-- **İndirmeler ve Terminal Önizleme:** Uzak dosyalar için `chat.download(artifact)`, satır içi artifact’lar için atomik disk yazımı ve kod, JSON, Markdown ile metin dosyaları için güvenli UTF-8/ikili `read_preview()` sunar.
-- **Donanımsız Konuşmadan Metne (`backend.audio`):** Mikrofon/ses sürücüsü bağımlılığı olmadan `transcribe()`, `transcribe_stream()` ve yaşam döngüsü yönetilen `ManagedAudioSession` oturumları sunarak kütüphaneyi saf `asyncio` ve işletim sisteminden bağımsız tutar.
-- **Kurulum Duyarlı Güncelleme Kontrolü:** Kurulum yöntemini (`SIOPECHAT_INSTALL_METHOD` veya çalışma zamanı sezgileri) algılar ve üst uygulamalar için bloklamayan PyPI sürüm kontrolü sağlar.
+- **Sıfır UI / CLI bağımlılığı:** İstemciler çerçeveli yerel IPC (`0x01` JSON / `0x02` ikili PCM16) üzerinden bağlanıp tiplenmiş olay ve akış güncellemeleri tüketir.
+- **Adanmış `LocalSet` sağlayıcı izolasyonu:** `webai-provider`, `siopechat-backend` içinde sıfır `unsafe` ile oturum başına ayrı bir `current_thread` + `LocalSet` iş parçacığında çalışır.
+- **Tek Yazıcılı SQLite Aktörü:** Tüm okuma/yazmalar `v6`→`v7` migrasyonları ve Türkçe Unicode büyük/küçük harf katlama desteğiyle tek aktörden geçer.
+- **Birleşik `browser-auth` tasarımı:** Masaüstü (`linux`/`macos`/`windows`) ve mobil `WebViewHost` trait tek temiz arayüz altında toplanır.
+- **Uzak moda hazır protokol:** Tek seferlik `siopechat-daemon auth-extract` ve `client_req_id` idempotency, gelecekteki `siopechat-server` ve `siopechat-bridge` katmanlarına hazırdır.
 
 ---
 
 ## Geliştirme
 
 ```sh
-uv lock --check
-ruff check .
-ruff format --check .
-python run_tests.py
-python -m build --sdist --wheel
-twine check --strict dist/*
+# Rust workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --bin siopechat-daemon
+cargo test --workspace
+
+# Python ince SDK
+ruff check bindings/python tests/test_daemon_v2.py
+ruff format --check bindings/python tests/test_daemon_v2.py
+python -m unittest tests/test_daemon_v2.py -v
 ```
 
 ---
 
 ## Bağımlılıklar
 
-SiopeChat Backend katmanlı bir mimariyle geliştirilmiştir:
+- **[WebAI Provider][webai-provider]** — ChatGPT, Gemini, Claude ve Grok web oturumları, araçlar, ses transkripsiyonu ve tarayıcı çerez/CDP kimlik doğrulaması için yerel C99/C++20 çekirdek ve Rust bağlayıcıları
+- **`tokio`**, **`rusqlite`**, **`chacha20poly1305`**, **`croner`**, **`serde` / `serde_json`** — Async çalışma zamanı, gömülü SQLite, kimlik doğrulamalı şifreleme, cron zamanlama ve serileştirme
+- **`maturin`** — `siopechat-daemon` ikilisini sıfır bağımlılıklı Python SDK’sıyla birlikte paketler (`bindings = "bin"`)
 
-- **[WebAI Provider][webai-provider]** — ChatGPT, Gemini, Claude ve Grok web oturumları için bağımsız asenkron Python istemcileri, akış, araçlar, tarayıcı çerez/CDP kimlik doğrulaması ve SSRF-güvenli indirmeler
-- **Flow Ailesi** — [FlowCoord][flowcoord-repo] *(son-görev eşgüdümü, anahtarlı eşzamanlılık sınırları ve görev kapsamları)*, [FlowEvent][flowevent-repo] *(çekirdek servisleri ile arayüzler arası asenkron olay veriyolu)* ve [FlowPipeline][flowpipeline-repo] *(aşamalı asenkron mesaj hazırlama boru hatları)*
-- **[orjson][orjson-repo]** — SQLite sütunları ve yapılandırma için yüksek hızlı JSON serileştirme
-- **[platformdirs][platformdirs-repo]** — Platformlar arası uygulama yapılandırma, veri, önbellek ve çalışma zamanı dizinleri
-
-GPL-3.0-only lisansı altında yayımlanmıştır. Ayrıntılar için [LICENSE][license] ve [COPYRIGHT][copyright] dosyalarına bakın.
+**GPL-3.0-only** ile lisanslanmıştır. Bkz. [LICENSE][license] ve [COPYRIGHT][copyright].
 
 [ci-shield]: https://img.shields.io/github/actions/workflow/status/TahsinCr/siopechat-backend/ci.yml?branch=main&event=push&label=CI&style=for-the-badge&logo=github&logoColor=white
-[pypi-shield]: https://img.shields.io/pypi/v/siopechat-backend?label=PyPI&style=for-the-badge&logo=pypi&logoColor=white
-[python-shield]: https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?style=for-the-badge&logo=python&logoColor=white
-[license-shield]: https://img.shields.io/badge/license-GPL--3.0--only-blue.svg?style=for-the-badge
+[rust-shield]: https://img.shields.io/badge/Rust-2021-CE422B?style=for-the-badge&logo=rust&logoColor=white
+[python-shield]: https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white
+[pypi-shield]: https://img.shields.io/pypi/v/siopechat-backend?label=PyPI&style=for-the-badge&logo=pypi&logoColor=white&color=3776AB
+[cargo-shield]: https://img.shields.io/crates/v/siopechat-backend?label=Cargo&style=for-the-badge&logo=rust&logoColor=white&color=CE422B
+[license-shield]: https://img.shields.io/badge/License-GPL--3.0--only-007EC6?style=for-the-badge
 [sponsor-shield]: https://img.shields.io/badge/Sponsor-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white
 [sponsor-url]: https://github.com/sponsors/TahsinCr
 [ci-url]: https://github.com/TahsinCr/siopechat-backend/actions/workflows/ci.yml
-[pypi-url]: https://pypi.org/project/siopechat-backend/
+[rust-url]: https://www.rust-lang.org/
 [python-url]: https://www.python.org/downloads/
+[pypi-url]: https://pypi.org/project/siopechat-backend/
+[cargo-url]: https://crates.io/crates/siopechat-backend
 [readme-en]: README.md
 [readme-ru]: README-RU.md
 [docs]: docs/tr/README.md
@@ -171,12 +191,8 @@ GPL-3.0-only lisansı altında yayımlanmıştır. Ayrıntılar için [LICENSE][
 [webai-provider]: https://github.com/TahsinCr/webai-provider
 [license]: LICENSE
 [copyright]: COPYRIGHT
-[flowevent-repo]: https://github.com/TahsinCr/python-flowevent
-[flowcoord-repo]: https://github.com/TahsinCr/python-flowcoord
-[flowpipeline-repo]: https://github.com/TahsinCr/python-flowpipeline
-[orjson-repo]: https://github.com/ijl/orjson
-[platformdirs-repo]: https://github.com/tox-dev/platformdirs
 [features]: #öne-çıkan-özellikler
+[crates]: #workspace-crate’leri
 [ecosystem]: #siopechat-ailesi
 [install]: #kurulum
 [quickstart]: #hızlı-başlangıç

@@ -1,25 +1,20 @@
 # siopechat-backend Dokümantasyonu (Türkçe)
 
-`siopechat-backend`, [SiopeChat](https://github.com/TahsinCr/siopechat) projesinden ayrıştırılarak [WebAI Provider](https://github.com/TahsinCr/webai-provider) üzerinde sıfırdan kurulan saf `asyncio` tabanlı depolama, önbellek, akış ve servis motorudur.
+`siopechat-backend` v2.0.0, [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`v3.2.6`) üzerine kurulu tekil yerel Rust daemon (`siopechat-daemon`) ile ince async Rust (`siopechat-client`) ve Python (`siopechat-backend`) SDK’larından oluşan mimaridir.
 
-## Belge Haritası
+## Dokümantasyon Haritası
 
-- [API ve Olay Referansı](./api-reference.md) — `SiopeBackend` servisleri, tipli kayıt modelleri, `flowevent` abonelikleri ve Deep Research API'leri.
-- [Türkçe README](../../README-TR.md) — kurulum, mimari özet ve hızlı başlangıç.
-- [Değişiklik Günlüğü](../../CHANGELOG.md) — ayrılma notları ve yayın öncesi değişiklikler.
+- [API ve Protokol Referansı](./api-reference.md) — 5 baytlı çerçeveli protokol, `SiopeBackend` servisleri, tiplenmiş kayıtlar, olaylar ve ses akışı.
+- [Kök README](../../README-TR.md) — rozetler, crate düzeni, kurulum ve hızlı başlangıç.
+- [Değişiklik Günlüğü](../../CHANGELOG.md) — v2.0.0 ve v1.x sürüm geçmişi.
 - [English Documentation](../en/README.md)
 
-## Mimari İlkeler
+## Mimari Özet
 
-1. **Sıfır Arayüz Bağımlılığı:** `textual`, `prompt_toolkit` veya `rich` içermez; yalnızca tipli `StreamUpdate` ve `flowevent` olayları üretir.
-2. **Sıkı L1 Bellek + L2 SQLite (`WAL`):** Pasif sohbet geçmişleri RAM'de tutulmaz; yalnızca `max_open_chats` adet açık sohbet `BoundedLRUCache` içinde yaşar, mesajlar pencere bazlı (`limit=40`) okunur.
-3. **Tek-Thread `AsyncSQLite`:** Tüm SQLite işlemleri tek adanmış worker thread üzerinde, `WAL`, `synchronous=NORMAL`, `cache_size=-8000` ve `orjson` ile olay döngüsünü bloklamadan yürütülür.
-4. **Tekrardan Kaçınma:** Oturum/katalog `AsyncSingleFlight` birleştirmesi, rate-limit yönetimi ve SSRF korumalı `AsyncChat.download()` doğrudan `webaiprovider` üzerinden kullanılır.
-5. **Disk Offload ve Güvenli Önizleme:** Inline büyük artifact içerikleri `data/artifacts/` altına atomik yazılır; `downloads.read_preview()` kod, JSON, Markdown ve metin dosyalarını 512 KiB sınırıyla önizler.
-6. **Donanımsız Konuşmadan Metne (`backend.audio`):** Ses/mikrofon donanım bağımlılığı olmadan `provider.audio` üzerinde `transcribe()`, `transcribe_stream()` ve yaşam döngüsü yönetilen `ManagedAudioSession` oturumları sunarak backend'i işletim sisteminden bağımsız tutar.
-
-## Ortak veri dizini kullanımı
-
-Aynı makinedeki backend süreçleri, yerel dosya sistemindeki aynı veri dizinini açabilir. Tüm süreçlerde aynı backend sürümünü çalıştırın. Dizin kullanımdayken veritabanının ve ayar dosyasının yanındaki kilit dosyalarını yerinde bırakın. Bir süreç kapanırsa SQLite tamamlanmamış işlemleri geri alır ve işletim sistemi sürecin kilitlerini serbest bırakır.
-
-Arşiv ortaktır. Olaylar, geçici sohbetler ve açık sağlayıcı oturumları her backend örneğine özeldir. Başka bir sürecin değiştirdiği ayarları okumak için `await backend.settings.load()` çağrısını kullanın. Bir süreçte oturum bilgilerini değiştirdikten sonra diğer backend örneklerini yeniden açarak sağlayıcı oturumlarını yenileyin.
+1. **Tekil Yerel Daemon:** `siopechat-daemon`, `daemon.lock` kilidini tutar ve yalnızca sahibine açık Unix Domain Socket (`0600`) veya Windows Named Pipe (`\\.\pipe\siopechat-daemon-<sha256[:16]>`) üzerinden dinler.
+2. **Sıfır Bağımlılıklı İnce İstemciler:** Rust (`siopechat-client`) yalnızca `siopechat-protocol`’a bağlıdır; Python (`bindings/python/siopechat_backend`) sıfır harici bağımlılığa sahiptir ve `maturin` (`bindings = "bin"`) ile `siopechat-daemon` ikilisini paketler.
+3. **Tek Yazıcılı SQLite Aktörü:** Tüm okuma/yazmalar `v6`→`v7` migrasyonları ve Türkçe Unicode büyük/küçük harf katlama desteğiyle tek aktörden geçer.
+4. **Şifreli Kimlik Bilgileri ve Sanitize Olaylar:** `SecretBox` (ChaCha20-Poly1305) çerez ve gizli verileri şifreler; broadcast olayları hassas alanlardan arındırılır.
+5. **5 Baytlı Çerçeveli IPC (`0x01` / `0x02`):** JSON kontrol/akış çerçeveleri (`0x01`) ve ham PCM16 ikili ses çerçeveleri (`0x02`) aynı bağlantıyı paylaşır.
+6. **Sıfır Polling Zamanlayıcı ve Yaşam Döngüsü:** `croner` bir sonraki işe kadar uyur (`sleep_until`). Varsayılan `daemon_start_on_boot = false`; `IdleGrace` sonrasında etkin zamanlayıcı varsa `Sleep`, yoksa temiz kapanış.
+7. **Daemon Kontrollü İleri Yönlü Güncelleme:** İstemciler `ClientHello` içinde yalnızca sürüm/yol ipucu gönderir; güncellemeyi daemon yönetir.
