@@ -93,6 +93,13 @@ jobs:
             ~\AppData\Local\vcpkg\archives
           key: vcpkg-win-x64-siopechat-v1
 
+      - name: Cache webai-provider static build (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: webapi-provider/build/release
+          key: wp-static-windows-v3.2.6-v1
+
       - name: Install native dependencies and build core (Windows)
         if: runner.os == 'Windows'
         working-directory: webapi-provider
@@ -112,8 +119,10 @@ jobs:
             throw "Could not find static zlib library in $inst\lib"
           }
           $zlibName = $zlibLib.BaseName
-          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$vcpkg\scripts\buildsystems\vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DWP_BUILD_STATIC=ON -DWP_BUILD_ADDONS=ON -DWP_ALLOW_FETCH_DEPS=ON
-          cmake --build build/release --config Release --target webaiprovider_static webaiprovider_browser_auth_static --parallel
+          if (!(Test-Path "build\release\Release\webaiprovider.lib") -or !(Test-Path "build\release\Release\webaiprovider_browser_auth.lib")) {
+            cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$vcpkg\scripts\buildsystems\vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DWP_BUILD_STATIC=ON -DWP_BUILD_ADDONS=ON -DWP_ALLOW_FETCH_DEPS=ON
+            cmake --build build/release --config Release --target webaiprovider_static webaiprovider_browser_auth_static --parallel
+          }
           $coreDir = "$PWD\build\release\Release".Replace("\", "/")
           $incDir = "$inst\include".Replace("\", "/")
           $libDir = "$inst\lib".Replace("\", "/")
