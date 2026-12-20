@@ -292,6 +292,140 @@ impl SchedulerService {
         Ok(rec)
     }
 
+    pub async fn record_status(&self, id: &str, status: &str) -> Result<(), RpcError> {
+        let key = id.to_owned();
+        let st = status.to_owned();
+        let now = now_unix();
+        self.db
+            .query(move |conn| {
+                conn.execute(
+                    "UPDATE schedules SET last_status = ?1, last_run_at = ?2, updated_at = ?2 WHERE id = ?3",
+                    params![st, now, key],
+                )?;
+                Ok(())
+            })
+            .await?;
+        let _ = self.events.send(
+            BroadcastEvent::new(EventNames::SCHEDULE_UPDATED, now).with_data(
+                json!({ "id": id, "status": status })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_full(
+        &self,
+        id: &str,
+        name: Option<String>,
+        kind: Option<ScheduleKind>,
+        expr: Option<String>,
+        timezone: Option<String>,
+        misfire_policy: Option<MisfirePolicy>,
+        enabled: Option<bool>,
+        account_key: Option<Option<String>>,
+        chat_id: Option<Option<String>>,
+        model: Option<Option<String>>,
+        effort: Option<Option<String>>,
+        prompt: Option<String>,
+        notify: Option<bool>,
+    ) -> Result<ScheduleRecord, RpcError> {
+        let mut rec = self.get(id).await?;
+        let now = now_unix();
+        let mut recompute = false;
+        if let Some(v) = name {
+            rec.name = v;
+        }
+        if let Some(v) = kind {
+            rec.kind = v;
+            recompute = true;
+        }
+        if let Some(v) = expr {
+            rec.expr = v;
+            recompute = true;
+        }
+        if let Some(v) = timezone {
+            rec.timezone = v;
+        }
+        if let Some(v) = misfire_policy {
+            rec.misfire_policy = v;
+        }
+        if let Some(v) = enabled {
+            rec.enabled = v;
+        }
+        if let Some(v) = account_key {
+            rec.account_key = v;
+        }
+        if let Some(v) = chat_id {
+            rec.chat_id = v;
+        }
+        if let Some(v) = model {
+            rec.model = v;
+        }
+        if let Some(v) = effort {
+            rec.effort = v;
+        }
+        if let Some(v) = prompt {
+            rec.prompt = v;
+        }
+        if let Some(v) = notify {
+            rec.notify = v;
+        }
+        if recompute {
+            rec.next_run_at_utc = Self::compute_next_run_utc(rec.kind, &rec.expr, now)?;
+        }
+        rec.updated_at = now;
+        let u = rec.clone();
+        self.db
+            .query(move |conn| {
+                conn.execute(
+                    "UPDATE schedules SET
+                        name = ?1, kind = ?2, expr = ?3, timezone = ?4, next_run_at_utc = ?5,
+                        misfire_policy = ?6, enabled = ?7, account_key = ?8, chat_id = ?9,
+                        model = ?10, effort = ?11, prompt = ?12, notify = ?13, updated_at = ?14
+                     WHERE id = ?15",
+                    params![
+                        u.name,
+                        match u.kind {
+                            ScheduleKind::Once => "once",
+                            ScheduleKind::Cron => "cron",
+                        },
+                        u.expr,
+                        u.timezone,
+                        u.next_run_at_utc,
+                        match u.misfire_policy {
+                            MisfirePolicy::Skip => "skip",
+                            MisfirePolicy::RunOnce => "run_once",
+                        },
+                        i64::from(u.enabled),
+                        u.account_key,
+                        u.chat_id,
+                        u.model,
+                        u.effort,
+                        u.prompt,
+                        i64::from(u.notify),
+                        u.updated_at,
+                        u.id,
+                    ],
+                )?;
+                Ok(())
+            })
+            .await?;
+        self.wake.notify_waiters();
+        let _ = self.events.send(
+            BroadcastEvent::new(EventNames::SCHEDULE_UPDATED, now).with_data(
+                json!({ "id": rec.id, "action": "updated" })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        );
+        Ok(rec)
+    }
+
     pub async fn delete(&self, id: &str) -> Result<bool, RpcError> {
         let key = id.to_owned();
         let n = self

@@ -923,11 +923,73 @@ async fn dispatch_rpc(
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
         Method::SCHEDULES_UPDATE => match req_s(p, "id") {
-            Ok(id) => engine
-                .scheduler
-                .set_enabled(&id, b(p, "enabled", true))
-                .await
-                .and_then(to_val),
+            Ok(id) => {
+                let kind = p.get("kind").and_then(Value::as_str).map(|k| {
+                    if k == "cron" {
+                        ScheduleKind::Cron
+                    } else {
+                        ScheduleKind::Once
+                    }
+                });
+                let misfire =
+                    p.get("misfire_policy")
+                        .and_then(Value::as_str)
+                        .and_then(|m| match m {
+                            "run_once" => Some(MisfirePolicy::RunOnce),
+                            "skip" => Some(MisfirePolicy::Skip),
+                            _ => None,
+                        });
+                let opt_str = |key: &str| -> Option<Option<String>> {
+                    p.get(key)
+                        .map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                };
+                engine
+                    .scheduler
+                    .update_full(
+                        &id,
+                        p.get("name").and_then(Value::as_str).map(str::to_owned),
+                        kind,
+                        p.get("expr").and_then(Value::as_str).map(str::to_owned),
+                        p.get("timezone").and_then(Value::as_str).map(str::to_owned),
+                        misfire,
+                        p.get("enabled").and_then(Value::as_bool),
+                        opt_str("account_key"),
+                        opt_str("chat_id"),
+                        opt_str("model"),
+                        opt_str("effort"),
+                        p.get("prompt").and_then(Value::as_str).map(str::to_owned),
+                        p.get("notify").and_then(Value::as_bool),
+                    )
+                    .await
+                    .and_then(to_val)
+            }
+            Err(e) => Err(e),
+        },
+        Method::SYNC_ACCOUNT => match req_s(p, "account_key") {
+            Ok(key) => {
+                let chats = engine.chats.sync_account(&key).await;
+                let projects = engine.projects.sync_account(&key).await;
+                let models = engine.models.sync_account(&key).await;
+                Ok(json!({
+                    "account_key": key,
+                    "chats": chats.unwrap_or(false),
+                    "projects": projects.map(|v| v.len()).unwrap_or(0),
+                    "models": models.map(|v| v.len()).unwrap_or(0),
+                }))
+            }
+            Err(e) => Err(e),
+        },
+        Method::SYNC_ALL => match engine.accounts.list().await {
+            Ok(accounts) => {
+                let mut synced = 0usize;
+                for acc in accounts.into_iter().filter(|a| a.enabled) {
+                    let _ = engine.chats.sync_account(&acc.key).await;
+                    let _ = engine.projects.sync_account(&acc.key).await;
+                    let _ = engine.models.sync_account(&acc.key).await;
+                    synced += 1;
+                }
+                Ok(json!({ "synced_accounts": synced }))
+            }
             Err(e) => Err(e),
         },
         Method::SCHEDULES_DELETE => match req_s(p, "id") {

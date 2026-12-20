@@ -10,6 +10,7 @@ import struct
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -117,6 +118,8 @@ class DaemonTransport:
         daemon_bin: str | None = None,
         auto_spawn: bool = True,
         mock: bool = False,
+        retry_timeout_seconds: float = 10.0,
+        on_state_change: Callable[[str], None] | None = None,
     ) -> None:
         self.paths = paths
         self.client_name = client_name
@@ -124,7 +127,13 @@ class DaemonTransport:
         self.daemon_bin = daemon_bin or find_daemon_binary()
         self.auto_spawn = auto_spawn
         self.mock = mock
+        self.retry_timeout_seconds = max(0.0, float(retry_timeout_seconds))
+        self._on_state_change = on_state_change
         self.server_hello: dict[str, Any] = {}
+        self._conn_state = "disconnected"
+        self._reconnect_lock = asyncio.Lock()
+        self._closing = False
+        self._events_subscribed = False
 
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -138,9 +147,22 @@ class DaemonTransport:
         self._early_audio: dict[int, list[dict[str, Any]]] = {}
         self._events_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
 
-    async def connect(self) -> None:
+    def _emit_state(self, state: str) -> None:
+        if state == self._conn_state:
+            return
+        self._conn_state = state
+        if self._on_state_change is not None:
+            try:
+                self._on_state_change(state)
+            except Exception:
+                pass
+
+    async def connect(self, *, timeout_seconds: float | None = None) -> None:
+        self._closing = False
         spawned = False
-        deadline = time.monotonic() + 5.0
+        wait = self.retry_timeout_seconds if timeout_seconds is None else max(0.0, timeout_seconds)
+        deadline = time.monotonic() + max(wait, 0.5)
+        delay = 0.015
         last_err: Exception | None = None
         while True:
             try:
@@ -153,20 +175,39 @@ class DaemonTransport:
                     self._writer = writer
                 await self._handshake()
                 self._reader_task = asyncio.create_task(self._read_loop())
+                self._emit_state(str(self.server_hello.get("state") or "active"))
+                if self._events_subscribed:
+                    try:
+                        await self._call_once("events.subscribe", {})
+                    except Exception:
+                        pass
                 return
             except BackendError:
+                self._emit_state("disconnected")
                 raise
             except OSError as exc:
                 last_err = exc
+                self._emit_state("waking" if spawned else "updating")
                 if self.auto_spawn and not spawned:
                     spawned = True
                     self._spawn_daemon()
                 if time.monotonic() >= deadline:
+                    self._emit_state("disconnected")
                     raise BackendError(
                         f"Could not connect to siopechat-daemon: {last_err}",
                         code="daemon_unavailable",
                     ) from exc
-                await asyncio.sleep(0.015)
+                await asyncio.sleep(delay)
+                delay = min(delay * 1.5, 0.25)
+
+    async def _ensure_connected(self) -> None:
+        if self._writer is not None or self._pipe is not None:
+            return
+        async with self._reconnect_lock:
+            if self._writer is not None or self._pipe is not None:
+                return
+            self._emit_state("updating")
+            await self.connect(timeout_seconds=self.retry_timeout_seconds)
 
     def _spawn_daemon(self) -> None:
         cmd = [self.daemon_bin, "--root", str(self.paths.home_dir)]
@@ -297,6 +338,10 @@ class DaemonTransport:
                     else:
                         self._early_audio.setdefault(sid, []).append(msg)
                 elif ftype == "event":
+                    if msg.get("event_type") == "daemon.state":
+                        new_state = str((msg.get("data") or {}).get("state") or "")
+                        if new_state:
+                            self._emit_state(new_state)
                     if self._events_queue.full():
                         try:
                             self._events_queue.get_nowait()
@@ -304,6 +349,13 @@ class DaemonTransport:
                             pass
                     await self._events_queue.put(msg)
         finally:
+            self._writer = None
+            self._reader = None
+            if self._pipe is not None:
+                self._pipe.close()
+                self._pipe = None
+            if not self._closing:
+                self._emit_state("updating")
             err = BackendError("Connection to siopechat-daemon closed", code="daemon_unavailable")
             for fut in self._pending.values():
                 if not fut.done():
@@ -316,7 +368,7 @@ class DaemonTransport:
                 await q.put(None)
             self._audio_events.clear()
 
-    async def call(
+    async def _call_once(
         self,
         method: str,
         params: dict[str, Any] | None = None,
@@ -338,6 +390,33 @@ class DaemonTransport:
             req["client_req_id"] = client_req_id
         await self._send_json(req)
         return await fut
+
+    async def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        client_req_id: str | None = None,
+    ) -> Any:
+        if method == "events.subscribe":
+            self._events_subscribed = True
+        elif method == "events.unsubscribe":
+            self._events_subscribed = False
+        deadline = time.monotonic() + self.retry_timeout_seconds
+        delay = 0.05
+        while True:
+            try:
+                await self._ensure_connected()
+                return await self._call_once(method, params, client_req_id=client_req_id)
+            except (BackendError, OSError) as exc:
+                retryable = isinstance(exc, OSError) or (
+                    isinstance(exc, BackendError) and exc.code == "daemon_unavailable"
+                )
+                if not retryable or self._closing or time.monotonic() >= deadline:
+                    raise
+                self._emit_state("updating")
+                await asyncio.sleep(delay)
+                delay = min(delay * 1.5, 0.25)
 
     async def open_stream(
         self, method: str, params: dict[str, Any]
@@ -383,6 +462,8 @@ class DaemonTransport:
         return await self._events_queue.get()
 
     async def close(self) -> None:
+        self._closing = True
+        self._emit_state("disconnected")
         if self._reader_task is not None:
             self._reader_task.cancel()
             try:

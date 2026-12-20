@@ -93,7 +93,45 @@ class DaemonV2ContractTests(unittest.IsolatedAsyncioTestCase):
                 )
                 listed = await b2.schedules.list()
                 self.assertTrue(any(s.id == sch.id for s in listed))
+                updated_sch = await b1.schedules.update(
+                    sch.id,
+                    name="Morning Check v2",
+                    prompt="updated status?",
+                    misfire_policy="skip",
+                    enabled=False,
+                )
+                self.assertEqual(updated_sch.name, "Morning Check v2")
+                self.assertEqual(updated_sch.prompt, "updated status?")
+                self.assertEqual(updated_sch.misfire_policy, "skip")
+                self.assertFalse(updated_sch.enabled)
                 self.assertTrue(await b1.schedules.delete(sch.id))
+
+    async def test_state_callback_and_rpc_error_model(self) -> None:
+        from siopechat_backend import (
+            AudioFormat,
+            EventNames,
+            ProfileError,
+            RateLimitedError,
+            WebSearchTool,
+        )
+        from siopechat_backend.types import raise_rpc_error
+
+        states: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            async with SiopeBackend.open(
+                tmp, client_name="state-test", mock=True, on_state_change=states.append
+            ) as b:
+                self.assertEqual(b.paths.home_dir.name, Path(tmp).name)
+        self.assertIn("active", states)
+        self.assertEqual(states[-1], "disconnected")
+        self.assertEqual(AudioFormat.PCM16, "pcm16")
+        self.assertEqual(EventNames.UPDATE_AVAILABLE, "update.available")
+        self.assertEqual(WebSearchTool().kind, "web")
+        with self.assertRaises(RateLimitedError) as ctx:
+            raise_rpc_error({"code": "rate_limited", "message": "slow down", "retry_after": 12.5})
+        self.assertEqual(ctx.exception.retry_after, 12.5)
+        with self.assertRaises(ProfileError):
+            raise_rpc_error({"code": "profile_error", "message": "locked"})
 
     async def test_windows_pipe_name_matches_rust_derivation(self) -> None:
         import hashlib

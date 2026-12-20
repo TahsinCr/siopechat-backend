@@ -11,85 +11,154 @@ PROTOCOL_VERSION = 2
 
 
 class BackendError(Exception):
-    def __init__(self, message: str, *, code: str = "backend_error") -> None:
-        super().__init__(message)
-        self.code = code
-
-
-class NotFoundError(BackendError):
-    def __init__(self, message: str, *, code: str = "not_found") -> None:
-        super().__init__(message, code=code)
-
-
-class ValidationError(BackendError):
-    def __init__(self, message: str, *, code: str = "validation_error") -> None:
-        super().__init__(message, code=code)
-
-
-class UnsupportedFeatureError(BackendError):
-    def __init__(self, message: str, *, code: str = "unsupported_feature") -> None:
-        super().__init__(message, code=code)
-
-
-class AccountAuthError(BackendError):
-    def __init__(self, message: str, *, code: str = "auth_error") -> None:
-        super().__init__(message, code=code)
-
-
-class DuplicateSessionError(BackendError):
-    def __init__(
-        self, message: str, *, existing_account_key: str, code: str = "duplicate_session"
-    ) -> None:
-        super().__init__(message, code=code)
-        self.existing_account_key = existing_account_key
-
-
-class StorageError(BackendError):
-    def __init__(self, message: str, *, code: str = "storage_error") -> None:
-        super().__init__(message, code=code)
-
-
-class AudioError(BackendError):
     def __init__(
         self,
         message: str,
         *,
-        code: str = "audio_error",
+        code: str = "backend_error",
+        detail_code: str | None = None,
         provider: str | None = None,
         retry_after: float | None = None,
+        message_submitted: bool | None = None,
+        existing_account_key: str | None = None,
     ) -> None:
-        super().__init__(message, code=code)
+        super().__init__(message)
+        self.code = code
+        self.detail_code = detail_code
         self.provider = provider
         self.retry_after = retry_after
+        self.message_submitted = message_submitted
+        self.existing_account_key = existing_account_key
+
+
+class NotFoundError(BackendError):
+    def __init__(self, message: str, **kw: Any) -> None:
+        kw.setdefault("code", "not_found")
+        super().__init__(message, **kw)
+
+
+class ValidationError(BackendError):
+    def __init__(self, message: str, **kw: Any) -> None:
+        kw.setdefault("code", "validation_error")
+        super().__init__(message, **kw)
+
+
+class UnsupportedFeatureError(BackendError):
+    def __init__(self, message: str, **kw: Any) -> None:
+        kw.setdefault("code", "unsupported_feature")
+        super().__init__(message, **kw)
+
+
+class AccountAuthError(BackendError):
+    def __init__(self, message: str, **kw: Any) -> None:
+        kw.setdefault("code", "auth_error")
+        super().__init__(message, **kw)
+
+
+class RateLimitedError(BackendError):
+    def __init__(self, message: str, **kw: Any) -> None:
+        kw.setdefault("code", "rate_limited")
+        super().__init__(message, **kw)
+
+
+class ProfileError(BackendError):
+    def __init__(self, message: str, **kw: Any) -> None:
+        kw.setdefault("code", "profile_error")
+        super().__init__(message, **kw)
+
+
+class DuplicateSessionError(BackendError):
+    def __init__(
+        self, message: str, *, existing_account_key: str, code: str = "duplicate_session", **kw: Any
+    ) -> None:
+        super().__init__(message, code=code, existing_account_key=existing_account_key, **kw)
+
+
+class StorageError(BackendError):
+    def __init__(self, message: str, **kw: Any) -> None:
+        kw.setdefault("code", "storage_error")
+        super().__init__(message, **kw)
+
+
+class AudioError(BackendError):
+    def __init__(self, message: str, **kw: Any) -> None:
+        kw.setdefault("code", "audio_error")
+        super().__init__(message, **kw)
+
+
+class AudioFormat:
+    PCM16 = "pcm16"
+    WAV = "wav"
+    OPUS = "opus"
+    MP3 = "mp3"
+    FLAC = "flac"
+
+
+@dataclass(frozen=True, slots=True)
+class WebSearchTool:
+    kind: str = "web"
+
+
+@dataclass(frozen=True, slots=True)
+class ImageGenerationTool:
+    kind: str = "image"
+
+
+@dataclass(frozen=True, slots=True)
+class DeepResearchTool:
+    kind: str = "research"
+
+
+class EventNames:
+    ACCOUNT_ADDED = "account.added"
+    ACCOUNT_UPDATED = "account.updated"
+    ACCOUNT_REMOVED = "account.removed"
+    MODELS_REFRESHED = "models.refreshed"
+    PROJECT_UPDATED = "project.updated"
+    CHAT_CREATED = "chat.created"
+    CHAT_UPDATED = "chat.updated"
+    CHAT_DELETED = "chat.deleted"
+    CHAT_SYNCED = "chat.synced"
+    MESSAGE_SAVED = "message.saved"
+    SETTINGS_CHANGED = "settings.changed"
+    SCHEDULE_UPDATED = "schedule.updated"
+    UPDATE_AVAILABLE = "update.available"
+    DAEMON_STATE = "daemon.state"
 
 
 def raise_rpc_error(err: dict[str, Any]) -> None:
     code = str(err.get("code") or "backend_error")
     msg = str(err.get("message") or "Backend RPC error")
+    common: dict[str, Any] = {
+        "code": code,
+        "detail_code": err.get("detail_code"),
+        "provider": err.get("provider"),
+        "retry_after": err.get("retry_after"),
+        "message_submitted": err.get("message_submitted"),
+    }
     if code == "not_found":
-        raise NotFoundError(msg, code=code)
+        raise NotFoundError(msg, **common)
     if code == "validation_error":
-        raise ValidationError(msg, code=code)
+        raise ValidationError(msg, **common)
     if code == "unsupported_feature":
-        raise UnsupportedFeatureError(msg, code=code)
+        raise UnsupportedFeatureError(msg, **common)
     if code == "auth_error":
-        raise AccountAuthError(msg, code=code)
+        raise AccountAuthError(msg, **common)
+    if code == "rate_limited":
+        raise RateLimitedError(msg, **common)
+    if code == "profile_error":
+        raise ProfileError(msg, **common)
     if code == "duplicate_session":
         raise DuplicateSessionError(
             msg,
             existing_account_key=str(err.get("existing_account_key") or ""),
-            code=code,
+            **common,
         )
     if code == "storage_error":
-        raise StorageError(msg, code=code)
+        raise StorageError(msg, **common)
     if code == "audio_error":
-        raise AudioError(
-            msg,
-            code=code,
-            provider=err.get("provider"),
-            retry_after=err.get("retry_after"),
-        )
-    raise BackendError(msg, code=code)
+        raise AudioError(msg, **common)
+    raise BackendError(msg, **common)
 
 
 @dataclass(frozen=True, slots=True)

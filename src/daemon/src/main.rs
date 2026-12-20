@@ -1,6 +1,7 @@
 //! `siopechat-daemon` — single-instance, zero-port, ultra-light background service.
 
 mod autostart;
+mod legacy_migrate;
 mod lifecycle;
 mod lock;
 mod notify;
@@ -190,6 +191,7 @@ async fn run_serve(args: CliArgs) {
             std::process::exit(1);
         }
     };
+    let _ = legacy_migrate::run_once(&paths);
 
     let engine = if args.mock {
         SiopeEngine::open_mock(args.root.as_deref()).await
@@ -237,6 +239,11 @@ async fn run_serve(args: CliArgs) {
                         };
                         notify::send("SiopeChat", &body);
                     }
+                    let mut fire_status = if delayed {
+                        "fired_delayed".to_owned()
+                    } else {
+                        "fired".to_owned()
+                    };
                     if let (Some(acc), Some(prompt)) = (
                         rec.account_key.clone(),
                         (!rec.prompt.trim().is_empty()).then_some(rec.prompt.clone()),
@@ -249,23 +256,35 @@ async fn run_serve(args: CliArgs) {
                                 .await
                                 .map(|c| c.id),
                         };
-                        if let Ok(cid) = target_chat {
-                            let _ = sched_engine
-                                .messages
-                                .start_send(
-                                    cid,
-                                    prompt,
-                                    rec.model.clone(),
-                                    rec.effort.clone(),
-                                    None,
-                                    None,
-                                    None,
-                                    Vec::new(),
-                                    None,
-                                )
-                                .await;
+                        match target_chat {
+                            Ok(cid) => {
+                                if let Err(err) = sched_engine
+                                    .messages
+                                    .start_send(
+                                        cid,
+                                        prompt,
+                                        rec.model.clone(),
+                                        rec.effort.clone(),
+                                        None,
+                                        None,
+                                        None,
+                                        Vec::new(),
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    fire_status = format!("failed: {}", err.message);
+                                }
+                            }
+                            Err(err) => {
+                                fire_status = format!("failed: {}", err.message);
+                            }
                         }
                     }
+                    let _ = sched_engine
+                        .scheduler
+                        .record_status(&rec.id, &fire_status)
+                        .await;
                     sched_lc.wake();
                 }
             }

@@ -800,6 +800,7 @@ dependencies = [
  "serde_json",
  "siopechat-backend",
  "siopechat-protocol",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
