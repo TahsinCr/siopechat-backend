@@ -1,12 +1,10 @@
 [![CI][ci-shield]][ci-url]
 [![Rust 2021][rust-shield]][rust-url]
 [![Python 3.10+][python-shield]][python-url]
+[![Cargo][cargo-shield]][cargo-url]
 [![PyPI][pypi-shield]][pypi-url]
 [![GPL-3.0-only][license-shield]][license]
 [![Sponsor][sponsor-shield]][sponsor-url]
-<!-- İlk manuel crates.io yayınından sonra açın:
-[![Cargo][cargo-shield]][cargo-url]
--->
 
 [English][readme-en] | **Türkçe** | [Русский][readme-ru]
 
