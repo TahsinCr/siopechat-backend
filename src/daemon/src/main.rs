@@ -251,8 +251,15 @@ async fn run_serve(args: CliArgs) {
                         rec.account_key.clone(),
                         (!rec.prompt.trim().is_empty()).then_some(rec.prompt.clone()),
                     ) {
-                        let target_chat = match rec.chat_id {
-                            Some(cid) => Ok(cid),
+                        let is_temp = rec.chat_id.as_deref() == Some("__temp__");
+                        let was_new = rec.chat_id.is_none();
+                        let target_chat = match rec.chat_id.as_deref() {
+                            Some("__temp__") => sched_engine
+                                .chats
+                                .create(&acc, Some(&rec.name), None, true)
+                                .await
+                                .map(|c| c.id),
+                            Some(cid) => Ok(cid.to_owned()),
                             None => sched_engine
                                 .chats
                                 .create(&acc, Some(&rec.name), None, false)
@@ -261,6 +268,26 @@ async fn run_serve(args: CliArgs) {
                         };
                         match target_chat {
                             Ok(cid) => {
+                                if was_new && !is_temp {
+                                    let _ = sched_engine
+                                        .scheduler
+                                        .update_full(
+                                            &rec.id,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            Some(Some(cid.clone())),
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                        )
+                                        .await;
+                                }
                                 if let Err(err) = sched_engine
                                     .messages
                                     .start_send(
