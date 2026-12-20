@@ -31,7 +31,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 - Prevented audio `finish` vs `drop(tx)` races in `MockSession::open_audio_stream` and WebAI `OpenAudioStream` by prioritizing `biased;` `select!`, checking `finish_rx.try_recv()` on channel close, and draining queued PCM chunks before finalizing.
 - Closed the two-lock registration gap between `early_streams`/`streams` and `early_audio`/`audio_events` in `siopechat-client`, guaranteeing atomic FIFO delivery of early stream and audio events.
-- Fixed GitHub Actions workflows (`ci.yml`, `release.yml`, `crates.yml`): passed required `toolchain: stable` to `dtolnay/rust-toolchain`, built static `webaiprovider_static` and `webaiprovider_browser_auth_static` targets across Linux/macOS/Windows, configured macOS Homebrew prefixes and Windows `vcpkg` (`curl`, `lz4`, `openssl`, `sqlite3`) with caching, and built `siopechat-daemon` before running Python contract tests.
+- Fixed GitHub Actions workflows (`ci.yml`, `release.yml`, `crates.yml`): passed required `toolchain: stable` to `dtolnay/rust-toolchain`, enabled `-DWP_BUILD_ADDONS=ON -DWP_BUILD_STATIC=ON` when building static `webaiprovider_static` and `webaiprovider_browser_auth_static` targets across Linux/macOS/Windows, cached compiled static builds (`actions/cache`), configured macOS Homebrew prefixes and Windows `vcpkg` (`curl`, `lz4`, `openssl`, `sqlite3`) with caching, and built `siopechat-daemon` before running Python contract tests.
 
 ## [1.4.3] - 2026-12-20
 

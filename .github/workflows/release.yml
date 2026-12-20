@@ -49,7 +49,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libcurl4-openssl-dev liblz4-dev libyyjson-dev libssl-dev libsqlite3-dev cmake pkg-config ninja-build patchelf
-          cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DWP_ALLOW_FETCH_DEPS=ON
+          cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DWP_BUILD_STATIC=ON -DWP_BUILD_ADDONS=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DWP_ALLOW_FETCH_DEPS=ON
           cmake --build build/release --target webaiprovider_static webaiprovider_browser_auth_static --parallel
           echo "WP_CORE_LIB_DIR=$PWD/build/release" >> "$GITHUB_ENV"
           echo "WP_ALLOW_FETCH_DEPS=1" >> "$GITHUB_ENV"
@@ -66,7 +66,7 @@ jobs:
           LZ4_PREFIX="$(brew --prefix lz4)"
           SQLITE_PREFIX="$(brew --prefix sqlite)"
           export MACOSX_DEPLOYMENT_TARGET=15.0
-          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DWP_ALLOW_FETCH_DEPS=ON -DCMAKE_PREFIX_PATH="${OPENSSL_PREFIX};${LZ4_PREFIX};${SQLITE_PREFIX}"
+          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DWP_BUILD_STATIC=ON -DWP_BUILD_ADDONS=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DWP_ALLOW_FETCH_DEPS=ON -DCMAKE_PREFIX_PATH="${OPENSSL_PREFIX};${LZ4_PREFIX};${SQLITE_PREFIX}"
           cmake --build build/release --target webaiprovider_static webaiprovider_browser_auth_static --parallel
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
           echo "WP_CORE_LIB_DIR=$PWD/build/release" >> "$GITHUB_ENV"
@@ -93,7 +93,7 @@ jobs:
           if (!(Test-Path "$inst\include\curl\curl.h") -or !(Test-Path "$inst\include\sqlite3.h")) {
             & "$vcpkg\vcpkg.exe" install curl:x64-windows-static-md lz4:x64-windows-static-md openssl:x64-windows-static-md sqlite3:x64-windows-static-md
           }
-          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$vcpkg\scripts\buildsystems\vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DWP_ALLOW_FETCH_DEPS=ON
+          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$vcpkg\scripts\buildsystems\vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DWP_BUILD_STATIC=ON -DWP_BUILD_ADDONS=ON -DWP_ALLOW_FETCH_DEPS=ON
           cmake --build build/release --config Release --target webaiprovider_static webaiprovider_browser_auth_static --parallel
           $coreDir = "$PWD\build\release\Release".Replace("\", "/")
           $incDir = "$inst\include".Replace("\", "/")
