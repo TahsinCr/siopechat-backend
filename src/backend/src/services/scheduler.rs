@@ -1,6 +1,6 @@
 //! Zero-polling local scheduler (`sleep_until` + `croner` + `misfire_policy`).
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use croner::Cron;
 use rusqlite::{params, Row};
 use serde_json::json;
@@ -59,15 +59,16 @@ impl SchedulerService {
                             format!("Invalid cron expression '{expr}': {e}"),
                         )
                     })?;
-                let base =
+                let base_utc =
                     DateTime::<Utc>::from_timestamp(after_unix as i64, 0).unwrap_or_else(Utc::now);
-                let next = cron.find_next_occurrence(&base, false).map_err(|e| {
+                let base_local = base_utc.with_timezone(&Local);
+                let next = cron.find_next_occurrence(&base_local, false).map_err(|e| {
                     RpcError::new(
                         ErrorCode::ValidationError,
                         format!("No future occurrence for cron '{expr}': {e}"),
                     )
                 })?;
-                Ok(next.timestamp_millis() as f64 / 1000.0)
+                Ok(next.with_timezone(&Utc).timestamp_millis() as f64 / 1000.0)
             }
         }
     }
