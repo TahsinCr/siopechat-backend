@@ -704,43 +704,24 @@ impl ProviderBackend for WebAiProviderBackend {
                                 let _ = reply.send(res);
                             }
                             SessionCmd::ListProjectAttachments(rid, reply) => {
-                                let res = if prov == "chatgpt" {
-                                    // Match Python SDK: ChatGPT embeds project files in project
-                                    // metadata (`/gizmos/<id>`), while `/files` returns 404.
-                                    client
-                                        .projects()
-                                        .get(&rid)
-                                        .await
-                                        .map(|info| info.resources())
-                                } else {
-                                    match client.projects().project(&rid).list_attachments().await {
-                                        Ok(atts) => Ok(atts),
-                                        Err(err)
-                                            if map_wp_error(err.clone(), &prov).code
-                                                == ErrorCode::NotFound =>
-                                        {
-                                            client
-                                                .projects()
-                                                .get(&rid)
-                                                .await
-                                                .map(|info| info.resources())
-                                        }
-                                        Err(err) => Err(err),
-                                    }
-                                }
-                                .map(|atts| {
-                                    atts.into_iter()
-                                        .map(|a| ProjectAttachmentRecord {
-                                            id: a.id,
-                                            project_id: rid.clone(),
-                                            name: a.name,
-                                            mime_type: a.mime_type,
-                                            size_bytes: None,
-                                            resource_type: None,
-                                        })
-                                        .collect()
-                                })
-                                .map_err(|e| map_wp_error(e, &prov));
+                                let res = client
+                                    .projects()
+                                    .project(&rid)
+                                    .list_attachments()
+                                    .await
+                                    .map(|atts| {
+                                        atts.into_iter()
+                                            .map(|a| ProjectAttachmentRecord {
+                                                id: a.id,
+                                                project_id: rid.clone(),
+                                                name: a.name,
+                                                mime_type: a.mime_type,
+                                                size_bytes: None,
+                                                resource_type: None,
+                                            })
+                                            .collect()
+                                    })
+                                    .map_err(|e| map_wp_error(e, &prov));
                                 let _ = reply.send(res);
                             }
                             SessionCmd::UploadProjectAttachment(rid, file_path, reply) => {
