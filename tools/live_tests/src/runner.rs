@@ -264,7 +264,53 @@ pub async fn run_suite(layout: &LiveLayout, opts: &RunOptions) -> Result<LiveRep
         }
     }
 
-    // 3. Per-account end-to-end provider suites.
+    // 3. Single consolidated sync.all (or sync.account when filtered to 1 account)
+    // to avoid 3x redundant per-account syncs across models, chats, and projects.
+    let needs_sync = opts.includes_phase("models")
+        || opts.includes_phase("chats")
+        || opts.includes_phase("projects");
+    let did_full_sync = if needs_sync && !account_targets.is_empty() {
+        let t = Instant::now();
+        if account_targets.len() == 1 {
+            let acc_key = &account_targets[0].1;
+            record_result(
+                &mut report,
+                "sync",
+                &account_targets[0].0,
+                "sync.account",
+                t,
+                client
+                    .call_raw(Method::SYNC_ACCOUNT, json!({ "account_key": acc_key }))
+                    .await
+                    .map(|v| {
+                        Some(format!(
+                            "chats={} projs={} models={}",
+                            v.get("chats_changed").unwrap_or(&Value::Null),
+                            v.get("projects_synced").unwrap_or(&Value::Null),
+                            v.get("models_synced").unwrap_or(&Value::Null),
+                        ))
+                    }),
+            )
+        } else {
+            record_result(
+                &mut report,
+                "sync",
+                "system",
+                "sync.all",
+                t,
+                client.call_raw(Method::SYNC_ALL, json!({})).await.map(|v| {
+                    Some(format!(
+                        "accounts={}",
+                        v.as_object().map(|m| m.len()).unwrap_or(0)
+                    ))
+                }),
+            )
+        }
+    } else {
+        false
+    };
+
+    // 4. Per-account end-to-end provider suites.
     let mut first_chat_id: Option<String> = None;
     for (provider, acc_key) in &account_targets {
         if opts.includes_phase("accounts") {
@@ -284,6 +330,7 @@ pub async fn run_suite(layout: &LiveLayout, opts: &RunOptions) -> Result<LiveRep
                 provider,
                 acc_key,
                 opts.all_models,
+                did_full_sync,
                 &mut gate,
                 &mut report,
             )
@@ -295,6 +342,7 @@ pub async fn run_suite(layout: &LiveLayout, opts: &RunOptions) -> Result<LiveRep
                 provider,
                 acc_key,
                 &run_marker,
+                did_full_sync,
                 &mut journal,
                 &mut gate,
                 &mut report,
@@ -306,8 +354,9 @@ pub async fn run_suite(layout: &LiveLayout, opts: &RunOptions) -> Result<LiveRep
         if first_chat_id.is_none() {
             first_chat_id = chat_sample.clone();
         }
+        let mut msg_chat = None;
         if opts.includes_phase("messages") {
-            let msg_chat = run_messages_phase(
+            msg_chat = run_messages_phase(
                 &client,
                 provider,
                 acc_key,
@@ -317,8 +366,8 @@ pub async fn run_suite(layout: &LiveLayout, opts: &RunOptions) -> Result<LiveRep
                 &mut report,
             )
             .await;
-            if first_chat_id.is_none() {
-                first_chat_id = msg_chat;
+            if msg_chat.is_some() {
+                first_chat_id = msg_chat.clone();
             }
         }
         if opts.includes_phase("projects") {
@@ -328,6 +377,8 @@ pub async fn run_suite(layout: &LiveLayout, opts: &RunOptions) -> Result<LiveRep
                 provider,
                 acc_key,
                 &run_marker,
+                did_full_sync,
+                msg_chat.as_deref().or(chat_sample.as_deref()),
                 &mut journal,
                 &mut gate,
                 &mut report,
@@ -376,6 +427,7 @@ pub async fn run_suite(layout: &LiveLayout, opts: &RunOptions) -> Result<LiveRep
                 provider,
                 acc_key,
                 &run_marker,
+                first_chat_id.as_deref(),
                 &mut journal,
                 &mut report,
             )
@@ -758,21 +810,42 @@ async fn run_accounts_phase(
                 .await;
             let _ = std::fs::remove_file(&tmp_dir);
             let info = imp?;
+            let dummy = [siopechat_protocol::RawCookie {
+                name: "session".into(),
+                value: "mock2".into(),
+                domain: ".claude.ai".into(),
+                path: "/".into(),
+                expires_unix: 0,
+                secure: true,
+            }];
+            client
+                .call_raw(
+                    Method::ACCOUNTS_UPDATE_CREDENTIALS,
+                    json!({ "account_key": info.key, "cookies": dummy }),
+                )
+                .await?;
             client
                 .call_raw(Method::ACCOUNTS_REMOVE, json!({ "account_key": info.key }))
                 .await?;
-            Ok(Some("import_file+remove".to_owned()))
+            Ok(Some("import_file+update_creds+remove".to_owned()))
         }
         .await;
         record_result(
             report,
             "accounts",
             provider,
-            "accounts.import_cookie_file+remove",
+            "accounts.import_cookie_file+update+remove",
             t,
             res,
         );
     }
+    record_skip(
+        report,
+        "accounts",
+        provider,
+        "accounts.browser_auth",
+        "interactive (add_from_browser / auth_from_browser / auth_login)",
+    );
 }
 
 async fn run_models_phase(
@@ -780,10 +853,11 @@ async fn run_models_phase(
     provider: &str,
     acc_key: &str,
     all_models: bool,
+    already_synced: bool,
     gate: &mut PacingGate,
     report: &mut LiveReport,
 ) {
-    if gate.tick("models.sync").await.is_ok() {
+    if !already_synced && gate.tick("models.sync").await.is_ok() {
         let t = Instant::now();
         record_result(
             report,
@@ -872,16 +946,18 @@ async fn run_models_phase(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_chats_phase(
     client: &Arc<SiopeClient>,
     provider: &str,
     acc_key: &str,
     marker: &str,
+    already_synced: bool,
     journal: &mut CleanupJournal,
     gate: &mut PacingGate,
     report: &mut LiveReport,
 ) -> Option<String> {
-    if gate.tick("chats.sync_account").await.is_ok() {
+    if !already_synced && gate.tick("chats.sync_account").await.is_ok() {
         let t = Instant::now();
         record_result(
             report,
@@ -1290,9 +1366,47 @@ async fn run_messages_phase(
                 br_res.map(|_| None),
             );
         }
+
+        // Contract check for research_action & chats.open on the active chat.
+        let t = Instant::now();
+        record_result(
+            report,
+            "messages",
+            provider,
+            "chats.open",
+            t,
+            client
+                .call_raw(Method::CHATS_OPEN, json!({ "chat_id": chat.id }))
+                .await
+                .map(|_| None),
+        );
+
+        let t = Instant::now();
+        let ra_ok = match client.research_action(&chat.id, mid, "pause", None).await {
+            Ok(_) => Ok(Some("ok".to_owned())),
+            Err(e)
+                if matches!(
+                    e.code,
+                    ErrorCode::NotFound
+                        | ErrorCode::UnsupportedFeature
+                        | ErrorCode::ValidationError
+                ) =>
+            {
+                Ok(Some(format!("contract={:?}", e.code)))
+            }
+            Err(e) => Err(e),
+        };
+        record_result(
+            report,
+            "messages",
+            provider,
+            "messages.research_action",
+            t,
+            ra_ok,
+        );
     }
 
-    // Keep chat until search/downloads finish; journal guarantees cleanup.
+    // Keep chat until projects/search/downloads finish; journal guarantees cleanup.
     Some(chat.id)
 }
 
@@ -1303,11 +1417,13 @@ async fn run_projects_phase(
     provider: &str,
     acc_key: &str,
     marker: &str,
+    already_synced: bool,
+    sample_chat_id: Option<&str>,
     journal: &mut CleanupJournal,
     gate: &mut PacingGate,
     report: &mut LiveReport,
 ) {
-    if gate.tick("projects.sync").await.is_ok() {
+    if !already_synced && gate.tick("projects.sync").await.is_ok() {
         let t = Instant::now();
         record_result(
             report,
@@ -1479,6 +1595,34 @@ async fn run_projects_phase(
                 )
                 .await
                 .map(|_| None),
+        );
+    }
+
+    if let Some(cid) = sample_chat_id {
+        let t = Instant::now();
+        let mv_res = async {
+            client
+                .call_raw(
+                    Method::CHATS_MOVE_TO_PROJECT,
+                    json!({ "chat_id": cid, "project_id": pid }),
+                )
+                .await?;
+            client
+                .call_raw(
+                    Method::CHATS_MOVE_TO_PROJECT,
+                    json!({ "chat_id": cid, "project_id": null }),
+                )
+                .await?;
+            Ok(Some("moved+restored".to_owned()))
+        }
+        .await;
+        record_result(
+            report,
+            "projects",
+            provider,
+            "chats.move_to_project",
+            t,
+            mv_res,
         );
     }
 
@@ -1728,33 +1872,40 @@ async fn run_downloads_phase(
     provider: &str,
     acc_key: &str,
     marker: &str,
+    existing_chat_id: Option<&str>,
     journal: &mut CleanupJournal,
     report: &mut LiveReport,
 ) {
     let t = Instant::now();
-    let chat = match client
-        .create_chat(acc_key, Some(&format!("{marker}-exp")), None, false)
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            record_result(report, "downloads", provider, "downloads.export", t, Err(e));
-            return;
+    let chat_id = if let Some(cid) = existing_chat_id {
+        cid.to_owned()
+    } else {
+        match client
+            .create_chat(acc_key, Some(&format!("{marker}-exp")), None, false)
+            .await
+        {
+            Ok(c) => {
+                let _ = journal.record(
+                    ResourceKind::Chat,
+                    &c.id,
+                    marker,
+                    Some(acc_key.to_owned()),
+                    None,
+                );
+                c.id
+            }
+            Err(e) => {
+                record_result(report, "downloads", provider, "downloads.export", t, Err(e));
+                return;
+            }
         }
     };
-    let _ = journal.record(
-        ResourceKind::Chat,
-        &chat.id,
-        marker,
-        Some(acc_key.to_owned()),
-        None,
-    );
 
     let exp_res = async {
         let exp = client
             .call_raw(
                 Method::DOWNLOADS_EXPORT_CHAT,
-                json!({ "chat_id": chat.id, "format": "markdown" }),
+                json!({ "chat_id": chat_id, "format": "markdown" }),
             )
             .await?;
         let dl_id = exp
@@ -1781,12 +1932,33 @@ async fn run_downloads_phase(
                 "downloads.preview allowed path outside downloads root!",
             ));
         }
-        let _ = client.list_chat_attachments(&chat.id).await?;
+        let _ = client.list_chat_attachments(&chat_id).await?;
+        // Contract checks for missing artifact/attachment refs (must return typed error, not crash).
+        if let Err(e) = client
+            .download_artifact(&chat_id, "nonexistent_ref", None)
+            .await
+        {
+            if e.code == ErrorCode::InternalError {
+                return Err(e);
+            }
+        }
+        if let Err(e) = client
+            .download_user_attachment(&chat_id, "nonexistent_ref", None)
+            .await
+        {
+            if e.code == ErrorCode::InternalError {
+                return Err(e);
+            }
+        }
         if !dl_id.is_empty() {
             let _ = client.remove_download(&dl_id, true).await?;
             let _ = journal.remove(&ResourceKind::Download, &dl_id);
         }
-        Ok(Some(format!("listed={} confinement=ok", listed.len())))
+        Ok(Some(format!(
+            "listed={} confinement=ok reused_chat={}",
+            listed.len(),
+            existing_chat_id.is_some()
+        )))
     }
     .await;
     record_result(

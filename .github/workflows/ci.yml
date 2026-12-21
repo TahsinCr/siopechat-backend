@@ -238,11 +238,11 @@ jobs:
 
       - name: Ruff lint
         working-directory: siopechat-backend
-        run: python -m ruff check bindings/python run_tests.py
+        run: python -m ruff check bindings/python
 
       - name: Ruff format check
         working-directory: siopechat-backend
-        run: python -m ruff format --check bindings/python run_tests.py
+        run: python -m ruff format --check bindings/python
 
       - name: Build siopechat-daemon for Python contract tests
         working-directory: siopechat-backend
@@ -250,4 +250,4 @@ jobs:
 
       - name: Run v2 daemon Python contract tests
         working-directory: siopechat-backend
-        run: python run_tests.py
+        run: python bindings/python/tests/run_tests.py

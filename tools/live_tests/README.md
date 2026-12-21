@@ -27,22 +27,18 @@ Edit `./.config/credentials.json` locally and keep permissions at `0700` / `0600
 ## Usage
 
 ```sh
-# 1. Build daemon binary
-cargo build -p siopechat-daemon
+# Offline suites (Rust workspace + Python SDK boundary tests)
+./run_tests.sh
+./run_tests.sh --rust
+./run_tests.sh --python
 
-# 2. Full offline pipeline verification (no provider network calls)
-cargo run -p siopechat-live-tests -- --mock
-
-# 3. Full live run across all configured accounts in ./.config/credentials.json
-cargo run -p siopechat-live-tests
-
-# 4. Single provider or specific phase
-cargo run -p siopechat-live-tests -- --provider gemini
-cargo run -p siopechat-live-tests -- --provider chatgpt --phase chats --phase messages
-
-# 5. List available phases or recover interrupted cleanup
-cargo run -p siopechat-live-tests -- --list-phases
-cargo run -p siopechat-live-tests -- --recover
+# Live end-to-end Rust suite (builds siopechat-daemon, cleans up daemon on exit)
+./run_live_tests.sh --mock
+./run_live_tests.sh
+./run_live_tests.sh --provider gemini
+./run_live_tests.sh --provider chatgpt --phase chats --phase messages
+./run_live_tests.sh --list-phases
+./run_live_tests.sh --recover
 ```
 
 ## Phases

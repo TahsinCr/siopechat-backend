@@ -8,11 +8,11 @@ from pathlib import Path
 
 
 def main() -> int:
-    project_root = Path(__file__).resolve().parent
-    py_root = project_root / "bindings" / "python"
+    tests_dir = Path(__file__).resolve().parent
+    py_root = tests_dir.parent
     sys.path.insert(0, str(py_root))
     suite = unittest.defaultTestLoader.discover(
-        start_dir=str(py_root / "tests"),
+        start_dir=str(tests_dir),
         pattern="test_*.py",
         top_level_dir=str(py_root),
     )
