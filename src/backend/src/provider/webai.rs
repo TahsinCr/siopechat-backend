@@ -603,42 +603,34 @@ impl ProviderBackend for WebAiProviderBackend {
                                     .list_page("", 100)
                                     .await
                                     .map(|page| {
-                                        let val = serde_json::from_str::<serde_json::Value>(&page.raw_json)
-                                            .unwrap_or_default();
-                                        let items = val
-                                            .get("items")
-                                            .or_else(|| val.get("projects"))
-                                            .and_then(|v| v.as_array())
-                                            .cloned()
-                                            .unwrap_or_default();
-                                        items
+                                        page.items
                                             .into_iter()
-                                            .filter_map(|pr| {
-                                                let rid = pr.get("id").and_then(|v| v.as_str())?.to_owned();
-                                                Some(ProjectRecord {
+                                            .filter(|info| !info.id.is_empty())
+                                            .map(|info| {
+                                                let v = serde_json::from_str::<serde_json::Value>(
+                                                    &info.raw_json,
+                                                )
+                                                .unwrap_or_default();
+                                                let rid = info.id;
+                                                ProjectRecord {
                                                     id: format!("{acc_key}::proj::{rid}"),
                                                     account_key: acc_key.clone(),
                                                     remote_id: Some(rid.clone()),
-                                                    name: pr
-                                                        .get("name")
-                                                        .or_else(|| pr.get("title"))
-                                                        .and_then(|v| v.as_str())
-                                                        .unwrap_or(&rid)
-                                                        .to_owned(),
-                                                    instructions: pr
-                                                        .get("instructions")
-                                                        .and_then(|v| v.as_str())
-                                                        .unwrap_or("")
-                                                        .to_owned(),
-                                                    updated_at: pr
+                                                    name: if info.name.is_empty() {
+                                                        rid
+                                                    } else {
+                                                        info.name
+                                                    },
+                                                    instructions: info.instructions,
+                                                    updated_at: v
                                                         .get("updated_at")
-                                                        .and_then(|v| v.as_f64())
+                                                        .and_then(|x| x.as_f64())
                                                         .unwrap_or(0.0),
-                                                    memory_scope: pr
+                                                    memory_scope: v
                                                         .get("memory_scope")
-                                                        .and_then(|v| v.as_str())
+                                                        .and_then(|x| x.as_str())
                                                         .map(str::to_owned),
-                                                })
+                                                }
                                             })
                                             .collect()
                                     })
@@ -650,27 +642,38 @@ impl ProviderBackend for WebAiProviderBackend {
                                     .projects()
                                     .create_with_memory_share(&name, &instructions, mem_share)
                                     .await
-                                    .map(|info| {
-                                        let v = serde_json::from_str::<serde_json::Value>(&info.raw_json)
-                                            .unwrap_or_default();
-                                        let rid = v
-                                            .get("id")
-                                            .and_then(|x| x.as_str())
-                                            .unwrap_or("unknown")
-                                            .to_owned();
-                                        ProjectRecord {
+                                    .map_err(|e| map_wp_error(e, &prov))
+                                    .and_then(|info| {
+                                        if info.id.is_empty() {
+                                            return Err(RpcError::new(
+                                                ErrorCode::BackendError,
+                                                format!(
+                                                    "{prov} create_project returned empty project id"
+                                                ),
+                                            ));
+                                        }
+                                        let rid = info.id;
+                                        Ok(ProjectRecord {
                                             id: format!("{acc_key}::proj::{rid}"),
                                             account_key: acc_key.clone(),
                                             remote_id: Some(rid),
-                                            name,
-                                            instructions,
+                                            name: if info.name.is_empty() {
+                                                name
+                                            } else {
+                                                info.name
+                                            },
+                                            instructions: if info.instructions.is_empty() {
+                                                instructions
+                                            } else {
+                                                info.instructions
+                                            },
                                             updated_at: crate::concurrency::now_unix(),
                                             memory_scope: Some(
-                                                if mem_share { "global" } else { "project_only" }.into(),
+                                                if mem_share { "global" } else { "project_only" }
+                                                    .into(),
                                             ),
-                                        }
-                                    })
-                                    .map_err(|e| map_wp_error(e, &prov));
+                                        })
+                                    });
                                 let _ = reply.send(res);
                             }
                             SessionCmd::UpdateProject(rid, name, instructions, reply) => {
@@ -737,13 +740,32 @@ impl ProviderBackend for WebAiProviderBackend {
                                                 &bytes,
                                             )
                                             .await
-                                            .map(|a| ProjectAttachmentRecord {
-                                                id: a.id,
-                                                project_id: rid,
-                                                name: a.name,
-                                                mime_type: a.mime_type,
-                                                size_bytes: Some(bytes.len() as u64),
-                                                resource_type: None,
+                                            .map(|a| {
+                                                let id = if !a.id.is_empty() {
+                                                    a.id
+                                                } else {
+                                                    let v = serde_json::from_str::<serde_json::Value>(
+                                                        &a.raw_json,
+                                                    )
+                                                    .unwrap_or_default();
+                                                    v.get("id")
+                                                        .or_else(|| v.get("file_id"))
+                                                        .or_else(|| v.get("uuid"))
+                                                        .or_else(|| v.get("file_uuid"))
+                                                        .or_else(|| v.get("assetId"))
+                                                        .or_else(|| v.get("file_metadata_id"))
+                                                        .and_then(|x| x.as_str())
+                                                        .unwrap_or("")
+                                                        .to_owned()
+                                                };
+                                                ProjectAttachmentRecord {
+                                                    id,
+                                                    project_id: rid,
+                                                    name: a.name,
+                                                    mime_type: a.mime_type,
+                                                    size_bytes: Some(bytes.len() as u64),
+                                                    resource_type: None,
+                                                }
                                             })
                                             .map_err(|e| map_wp_error(e, &prov))
                                     }

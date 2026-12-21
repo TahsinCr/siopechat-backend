@@ -724,21 +724,22 @@ impl ChatsService {
         project_id: Option<&str>,
     ) -> Result<ChatSummary, RpcError> {
         let chat = self.get_summary(chat_id).await?;
+        let mut remote_project_id: Option<String> = None;
         if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
             let pid_owned = pid.to_owned();
-            let proj_acc: Option<String> = self
+            let proj_row: Option<(String, Option<String>)> = self
                 .db
                 .query(move |conn| {
                     Ok(conn
                         .query_row(
-                            "SELECT account_key FROM projects WHERE id = ?1",
+                            "SELECT account_key, remote_id FROM projects WHERE id = ?1",
                             params![pid_owned],
-                            |r| r.get(0),
+                            |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .ok())
                 })
                 .await?;
-            if let Some(owner) = proj_acc {
+            if let Some((owner, remote_opt)) = proj_row {
                 if owner != chat.account_key {
                     return Err(RpcError::new(
                         ErrorCode::ValidationError,
@@ -748,11 +749,16 @@ impl ChatsService {
                         ),
                     ));
                 }
+                remote_project_id = remote_opt;
+            } else {
+                // Fallback if caller passed a raw remote project ID directly.
+                remote_project_id = Some(pid.to_owned());
             }
         }
         if let Some(rid) = &chat.remote_id {
             let sess = self.accounts.session_for(&chat.account_key).await?;
-            sess.move_chat_to_project(rid, project_id).await?;
+            sess.move_chat_to_project(rid, remote_project_id.as_deref())
+                .await?;
         }
         let cid = chat_id.to_owned();
         let pid = project_id.map(str::to_owned);

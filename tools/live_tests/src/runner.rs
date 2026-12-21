@@ -1244,7 +1244,11 @@ async fn run_messages_phase(
                 )
                 .await?;
             let mut got_done = false;
+            let mut stream_err: Option<String> = None;
             while let Some(chunk) = rx.recv().await {
+                if chunk.update.kind == StreamEventKind::Error {
+                    stream_err = chunk.update.error.clone();
+                }
                 if chunk.update.kind == StreamEventKind::Completed {
                     if let Some(m) = chunk.update.message {
                         ords.push(m.ordinal);
@@ -1260,10 +1264,9 @@ async fn run_messages_phase(
                     .call_raw(Method::CHATS_DELETE, json!({ "chat_id": tc.id }))
                     .await;
                 let _ = journal.remove(&ResourceKind::Chat, &tc.id);
-                return Err(RpcError::new(
-                    ErrorCode::InternalError,
-                    format!("turn {turn} did not emit Completed"),
-                ));
+                let detail =
+                    stream_err.unwrap_or_else(|| format!("turn {turn} did not emit Completed"));
+                return Err(RpcError::new(ErrorCode::BackendError, detail));
             }
         }
         let win = client.get_messages(&tc.id).await?;
@@ -1324,12 +1327,16 @@ async fn run_messages_phase(
             .await?;
         let mut deltas = 0usize;
         let mut done_id: Option<String> = None;
+        let mut stream_err: Option<String> = None;
         while let Some(chunk) = rx.recv().await {
             if matches!(
                 chunk.update.kind,
                 StreamEventKind::TextDelta | StreamEventKind::ThinkingDelta
             ) {
                 deltas += 1;
+            }
+            if chunk.update.kind == StreamEventKind::Error {
+                stream_err = chunk.update.error.clone();
             }
             if chunk.update.kind == StreamEventKind::Completed {
                 done_id = chunk.update.message_id.clone();
@@ -1340,8 +1347,8 @@ async fn run_messages_phase(
         }
         let mid = done_id.ok_or_else(|| {
             RpcError::new(
-                ErrorCode::InternalError,
-                "messages.send missing Completed event",
+                ErrorCode::BackendError,
+                stream_err.unwrap_or_else(|| "messages.send missing Completed event".to_owned()),
             )
         })?;
         Ok(Some((deltas, mid)))
@@ -1641,10 +1648,12 @@ async fn run_projects_phase(
         )
         .await;
     let _ = std::fs::remove_file(&att_file);
-    let att_id = add_att
+    let mut att_id = add_att
         .as_ref()
         .ok()
-        .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_owned));
+        .and_then(|v| v.get("id").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     record_result(
         report,
         "projects",
@@ -1655,24 +1664,42 @@ async fn run_projects_phase(
     );
 
     let t = Instant::now();
+    let list_att = client
+        .call_raw(
+            Method::PROJECTS_LIST_ATTACHMENTS,
+            json!({ "project_id": pid }),
+        )
+        .await;
+    if att_id.is_none() {
+        att_id = list_att
+            .as_ref()
+            .ok()
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|item| {
+                        item.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.contains(marker))
+                    })
+                    .or_else(|| arr.first())
+            })
+            .and_then(|item| item.get("id").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
     record_result(
         report,
         "projects",
         provider,
         "projects.list_attachments",
         t,
-        client
-            .call_raw(
-                Method::PROJECTS_LIST_ATTACHMENTS,
-                json!({ "project_id": pid }),
-            )
-            .await
-            .map(|v| {
-                Some(format!(
-                    "count={}",
-                    v.as_array().map(|a| a.len()).unwrap_or(0)
-                ))
-            }),
+        list_att.map(|v| {
+            Some(format!(
+                "count={}",
+                v.as_array().map(|a| a.len()).unwrap_or(0)
+            ))
+        }),
     );
 
     if let Some(aid) = att_id {
