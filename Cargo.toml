@@ -6,7 +6,6 @@ members = [
     "src/daemon",
     "src/client",
     "tests",
-    "tools/live_tests",
 ]
 
 [workspace.package]

@@ -22,7 +22,7 @@ Runs offline test suites across Rust and Python.
 With no language flags, runs both suites in order.
 
 Options:
-  --rust     Run Rust workspace tests (protocol, backend, daemon, client, tests, live_tests unit tests)
+  --rust     Run Rust workspace tests (protocol, backend, daemon, client, tests)
   --python   Run Python SDK boundary tests (bindings/python/tests/run_tests.py)
   -h, --help Show this help message
 EOF

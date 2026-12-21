@@ -807,19 +807,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "siopechat-live-tests"
-version = "2.0.0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "siopechat-client",
- "siopechat-protocol",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "siopechat-protocol"
 version = "2.0.0"
 dependencies = [

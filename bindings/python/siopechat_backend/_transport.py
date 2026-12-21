@@ -390,6 +390,15 @@ class DaemonTransport:
         if client_req_id is not None:
             req["client_req_id"] = client_req_id
         await self._send_json(req)
+        if self.retry_timeout_seconds > 0:
+            try:
+                return await asyncio.wait_for(fut, timeout=self.retry_timeout_seconds)
+            except TimeoutError as exc:
+                self._pending.pop(rid, None)
+                raise BackendError(
+                    f"Request '{method}' timed out after {self.retry_timeout_seconds:.2f}s",
+                    code="timeout",
+                ) from exc
         return await fut
 
     async def call(

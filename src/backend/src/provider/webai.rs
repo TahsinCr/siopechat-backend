@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
 use webaiprovider::{
     Account, AccountOptions, AsyncWebAIProvider, AttachmentInput, AudioConfig, AudioFormat,
-    Capability, ErrorKind, Generic, MessageAction, ModelSelection, ProviderType,
+    Capability, ErrorKind, Generic, MessageAction, ModelSelection, ProviderOptions, ProviderType,
     ResearchSession as WpResearchSession, Runtime, SendOptions, StreamEventKind as WpKind,
     ToolKind, WebAIError,
 };
@@ -81,11 +81,33 @@ fn map_research_session(s: WpResearchSession, remote_chat_id: &str) -> ResearchR
     }
 }
 
-pub struct WebAiProviderBackend;
+pub struct WebAiProviderBackend {
+    origin_override: Option<String>,
+}
 
 impl WebAiProviderBackend {
     pub fn new() -> Self {
-        Self
+        Self {
+            origin_override: None,
+        }
+    }
+
+    /// Loopback-only constructor for offline bridge tests against `127.0.0.1` / `localhost` / `[::1]`.
+    pub fn with_loopback_origin(origin: impl Into<String>) -> Result<Self, RpcError> {
+        let origin = origin.into();
+        let trimmed = origin.trim();
+        let ok = trimmed.starts_with("http://127.0.0.1:")
+            || trimmed.starts_with("http://localhost:")
+            || trimmed.starts_with("http://[::1]:");
+        if !ok {
+            return Err(RpcError::new(
+                ErrorCode::ValidationError,
+                "with_loopback_origin only accepts loopback http:// origins",
+            ));
+        }
+        Ok(Self {
+            origin_override: Some(trimmed.to_owned()),
+        })
     }
 }
 
@@ -362,6 +384,7 @@ impl ProviderBackend for WebAiProviderBackend {
         let acc_key = account_key.to_owned();
         let prov = provider.to_owned();
         let cookie_vec = cookies.to_vec();
+        let origin_override = self.origin_override.clone();
         let (tx, mut rx) = mpsc::channel::<SessionCmd>(64);
         let (init_tx, init_rx) =
             oneshot::channel::<Result<(Vec<String>, Option<AudioLimits>), RpcError>>();
@@ -403,7 +426,19 @@ impl ProviderBackend for WebAiProviderBackend {
                             return;
                         }
                     };
-                    let client = match AsyncWebAIProvider::<Generic>::create(&wp_rt, &acc) {
+                    let client = match origin_override {
+                        Some(origin) => {
+                            let opts = ProviderOptions {
+                                origin_override: origin,
+                                allow_private_ips: true,
+                                verify_tls: false,
+                                ..ProviderOptions::default()
+                            };
+                            AsyncWebAIProvider::<Generic>::create_with_options(&wp_rt, &acc, &opts)
+                        }
+                        None => AsyncWebAIProvider::<Generic>::create(&wp_rt, &acc),
+                    };
+                    let client = match client {
                         Ok(c) => c,
                         Err(e) => {
                             let _ = init_tx.send(Err(map_wp_error(e, &prov)));

@@ -63,3 +63,7 @@ path = "storage_paths.rs"
 [[test]]
 name = "daemon_ipc"
 path = "daemon_ipc.rs"
+
+[[test]]
+name = "webai_bridge"
+path = "webai_bridge.rs"

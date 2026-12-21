@@ -1,0 +1,361 @@
+"""Transport/protocol-only boundary tests for the thin Python SDK.
+
+Uses an in-process fake framed Unix socket server (`<IB` little-endian 5-byte
+header, `0x01` JSON / `0x02` raw binary audio) so zero backend business logic
+is duplicated here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+from siopechat_backend import (
+    BackendError,
+    DuplicateSessionError,
+    RateLimitedError,
+    SiopeBackend,
+)
+from siopechat_backend._transport import FRAME_AUDIO, FRAME_JSON, DaemonTransport
+from siopechat_backend.types import AppPaths, PROTOCOL_VERSION
+
+
+async def _read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+    hdr = await reader.readexactly(5)
+    total, kind = struct.unpack("<IB", hdr)
+    payload = await reader.readexactly(total - 1)
+    return kind, payload
+
+
+async def _write_json(
+    writer: asyncio.StreamWriter,
+    obj: dict[str, Any],
+    *,
+    chunk_size: int = 0,
+) -> None:
+    raw = json.dumps(obj).encode("utf-8")
+    frame = struct.pack("<IB", len(raw) + 1, FRAME_JSON) + raw
+    if chunk_size > 0:
+        for idx in range(0, len(frame), chunk_size):
+            writer.write(frame[idx : idx + chunk_size])
+            await writer.drain()
+            await asyncio.sleep(0)
+    else:
+        writer.write(frame)
+        await writer.drain()
+
+
+@unittest.skipUnless(hasattr(socket, "AF_UNIX"), "AF_UNIX not available on this platform")
+class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def _start_server(
+        self,
+        handler: Any,
+    ) -> tuple[Path, asyncio.AbstractServer]:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        paths = AppPaths.resolve(root)
+        paths.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        server = await asyncio.start_unix_server(handler, path=str(paths.socket_path))
+
+        async def _close_server() -> None:
+            server.close()
+            await server.wait_closed()
+
+        self.addAsyncCleanup(_close_server)
+        return root, server
+
+    async def _hello_handshake(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        kind, payload = await _read_frame(reader)
+        self.assertEqual(kind, FRAME_JSON)
+        hello = json.loads(payload.decode("utf-8"))
+        self.assertEqual(hello["frame"], "hello")
+        await _write_json(
+            writer,
+            {
+                "frame": "hello_ok",
+                "protocol_version": PROTOCOL_VERSION,
+                "daemon_version": "2.0.0",
+                "daemon_pid": 4242,
+                "mock": True,
+            },
+        )
+
+    async def test_concurrent_multiplexing_out_of_order_replies(self) -> None:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self._hello_handshake(reader, writer)
+            pending: list[tuple[int, int]] = []
+            for _ in range(6):
+                _, raw = await _read_frame(reader)
+                req = json.loads(raw.decode("utf-8"))
+                pending.append((req["id"], req["params"]["seq"]))
+            for rid, seq in reversed(pending):
+                await _write_json(
+                    writer,
+                    {"frame": "response", "id": rid, "ok": True, "result": {"seq": seq}},
+                )
+            writer.close()
+
+        root, _ = await self._start_server(handle)
+        tr = DaemonTransport(
+            paths=AppPaths.resolve(root),
+            client_name="mux-test",
+            client_version="2.0.0",
+            auto_spawn=False,
+        )
+        await tr.connect()
+        try:
+            results = await asyncio.gather(
+                *(tr.call("ping", {"seq": i}) for i in range(6))
+            )
+            self.assertEqual([r["seq"] for r in results], [0, 1, 2, 3, 4, 5])
+        finally:
+            await tr.close()
+
+    async def test_large_and_fragmented_frame_reads(self) -> None:
+        blob = "x" * (256 * 1024)
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self._hello_handshake(reader, writer)
+            _, raw = await _read_frame(reader)
+            req = json.loads(raw.decode("utf-8"))
+            await _write_json(
+                writer,
+                {"frame": "response", "id": req["id"], "ok": True, "result": {"blob": blob}},
+                chunk_size=512,
+            )
+            writer.close()
+
+        root, _ = await self._start_server(handle)
+        tr = DaemonTransport(
+            paths=AppPaths.resolve(root),
+            client_name="frag-test",
+            client_version="2.0.0",
+            auto_spawn=False,
+        )
+        await tr.connect()
+        try:
+            res = await tr.call("daemon.status")
+            self.assertEqual(len(res["blob"]), len(blob))
+            self.assertEqual(res["blob"], blob)
+        finally:
+            await tr.close()
+
+    async def test_request_timeout_isolates_stalled_call(self) -> None:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self._hello_handshake(reader, writer)
+            for _ in range(2):
+                _, raw = await _read_frame(reader)
+                req = json.loads(raw.decode("utf-8"))
+                if req["method"] == "fast":
+                    await _write_json(
+                        writer,
+                        {"frame": "response", "id": req["id"], "ok": True, "result": {"ok": 1}},
+                    )
+            await asyncio.sleep(1.0)
+            writer.close()
+
+        root, _ = await self._start_server(handle)
+        tr = DaemonTransport(
+            paths=AppPaths.resolve(root),
+            client_name="timeout-test",
+            client_version="2.0.0",
+            auto_spawn=False,
+            retry_timeout_seconds=0.15,
+        )
+        await tr.connect()
+        try:
+            stalled = asyncio.create_task(tr.call("slow"))
+            fast = await tr.call("fast")
+            self.assertEqual(fast, {"ok": 1})
+            with self.assertRaises(BackendError) as ctx:
+                await stalled
+            self.assertEqual(ctx.exception.code, "timeout")
+        finally:
+            await tr.close()
+
+    async def test_push_events_and_unsubscribe_do_not_stall_rpcs(self) -> None:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self._hello_handshake(reader, writer)
+            while True:
+                try:
+                    _, raw = await _read_frame(reader)
+                except asyncio.IncompleteReadError:
+                    break
+                req = json.loads(raw.decode("utf-8"))
+                if req["method"] == "events.subscribe":
+                    await _write_json(
+                        writer,
+                        {"frame": "response", "id": req["id"], "ok": True, "result": {}},
+                    )
+                    await _write_json(
+                        writer,
+                        {"frame": "event", "event_type": "chat.created", "data": {"n": 1}},
+                    )
+                elif req["method"] == "daemon.status":
+                    await _write_json(
+                        writer,
+                        {"frame": "event", "event_type": "chat.created", "data": {"n": 2}},
+                    )
+                    await _write_json(
+                        writer,
+                        {"frame": "response", "id": req["id"], "ok": True, "result": {"ok": True}},
+                    )
+                else:
+                    await _write_json(
+                        writer,
+                        {"frame": "response", "id": req["id"], "ok": True, "result": {}},
+                    )
+            writer.close()
+
+        root, _ = await self._start_server(handle)
+        async with SiopeBackend.open(root, client_name="ev-test", auto_spawn=False) as backend:
+            seen: list[int] = []
+            got_two = asyncio.Event()
+
+            def on_ev(ev: Any) -> None:
+                seen.append(ev.data["n"])
+                if len(seen) >= 2:
+                    got_two.set()
+
+            sub = await backend.events.subscribe(on_ev)
+            self.assertEqual((await backend.status())["ok"], True)
+            await asyncio.wait_for(got_two.wait(), timeout=2.0)
+            self.assertEqual(seen, [1, 2])
+            await sub.close()
+
+    async def test_binary_audio_frame_wire_format_zero_base64(self) -> None:
+        captured: list[tuple[int, bytes]] = []
+        done = asyncio.Event()
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self._hello_handshake(reader, writer)
+            while True:
+                try:
+                    kind, raw = await _read_frame(reader)
+                except asyncio.IncompleteReadError:
+                    break
+                if kind == FRAME_JSON:
+                    req = json.loads(raw.decode("utf-8"))
+                    if req.get("method") == "audio.session_start":
+                        await _write_json(
+                            writer,
+                            {"frame": "response", "id": req["id"], "ok": True, "result": {"stream_id": 7}},
+                        )
+                    elif req.get("method") == "audio.session_finish":
+                        await _write_json(
+                            writer,
+                            {"frame": "response", "id": req["id"], "ok": True, "result": {}},
+                        )
+                        await _write_json(
+                            writer,
+                            {"frame": "audio_event", "stream_id": 7, "event": {"text": "ok", "is_final": True}, "done": True},
+                        )
+                elif kind == FRAME_AUDIO:
+                    captured.append((kind, raw))
+                    done.set()
+            writer.close()
+
+        pcm = bytes(range(160))
+        root, _ = await self._start_server(handle)
+        async with SiopeBackend.open(root, client_name="audio-wire", auto_spawn=False) as backend:
+            async with await backend.audio.session("chatgpt:main", sample_rate_hz=16000, channels=1) as s:
+                await s.send(pcm)
+                await asyncio.wait_for(done.wait(), timeout=2.0)
+                await s.finish()
+
+        self.assertEqual(len(captured), 1)
+        kind, payload = captured[0]
+        self.assertEqual(kind, FRAME_AUDIO)
+        stream_id = struct.unpack("<I", payload[:4])[0]
+        self.assertEqual(stream_id, 7)
+        self.assertEqual(payload[4:], pcm)
+
+    async def test_error_metadata_roundtrip_and_eof_disconnect(self) -> None:
+        states: list[str] = []
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self._hello_handshake(reader, writer)
+            # 1) rate_limited with retry_after + detail + provider
+            _, raw = await _read_frame(reader)
+            r1 = json.loads(raw.decode("utf-8"))
+            await _write_json(
+                writer,
+                {
+                    "frame": "response",
+                    "id": r1["id"],
+                    "ok": False,
+                    "error": {
+                        "code": "rate_limited",
+                        "message": "slow down",
+                        "retry_after": 4.25,
+                        "detail_code": "http_429",
+                        "provider": "chatgpt",
+                    },
+                },
+            )
+            # 2) duplicate_session with existing_account_key
+            _, raw = await _read_frame(reader)
+            r2 = json.loads(raw.decode("utf-8"))
+            await _write_json(
+                writer,
+                {
+                    "frame": "response",
+                    "id": r2["id"],
+                    "ok": False,
+                    "error": {
+                        "code": "duplicate_session",
+                        "message": "already imported",
+                        "existing_account_key": "chatgpt:main",
+                    },
+                },
+            )
+            # 3) abrupt EOF while third request is pending
+            try:
+                await _read_frame(reader)
+            except asyncio.IncompleteReadError:
+                return
+            writer.close()
+            await writer.wait_closed()
+
+        root, _ = await self._start_server(handle)
+        tr = DaemonTransport(
+            paths=AppPaths.resolve(root),
+            client_name="err-test",
+            client_version="2.0.0",
+            auto_spawn=False,
+            retry_timeout_seconds=0.0,
+            on_state_change=states.append,
+        )
+        await tr.connect()
+        try:
+            with self.assertRaises(RateLimitedError) as rl:
+                await tr.call("op1")
+            self.assertEqual(rl.exception.retry_after, 4.25)
+            self.assertEqual(rl.exception.detail_code, "http_429")
+            self.assertEqual(rl.exception.provider, "chatgpt")
+
+            with self.assertRaises(DuplicateSessionError) as dup:
+                await tr.call("op2")
+            self.assertEqual(dup.exception.existing_account_key, "chatgpt:main")
+
+            with self.assertRaises(BackendError) as eof:
+                await tr.call("op3")
+            self.assertEqual(eof.exception.code, "daemon_unavailable")
+        finally:
+            await tr.close()
+        self.assertEqual(states[-1], "disconnected")
+
+
+if __name__ == "__main__":
+    unittest.main()
