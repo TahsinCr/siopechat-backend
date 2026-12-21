@@ -17,10 +17,13 @@ pub struct CredentialsFile {
     pub accounts: Vec<LiveAccountConfig>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct LiveAccountConfig {
     pub id: String,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default)]
     pub credentials: AccountCredentials,
 }
 
@@ -30,12 +33,13 @@ impl std::fmt::Debug for LiveAccountConfig {
         f.debug_struct("LiveAccountConfig")
             .field("id", &self.id)
             .field("provider", &self.provider)
+            .field("source", &self.source)
             .field("cookie_count", &self.credentials.cookies.len())
             .finish()
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct AccountCredentials {
     #[serde(default)]
     pub cookies: BTreeMap<String, String>,
@@ -143,9 +147,9 @@ impl LiveLayout {
                     acc.id
                 ));
             }
-            if acc.credentials.cookies.is_empty() {
+            if acc.credentials.cookies.is_empty() && acc.source.as_deref() != Some("browser") {
                 return Err(format!(
-                    "Account '{}:{}' has no cookies in credentials.json",
+                    "Account '{}:{}' has no cookies and is not marked \"source\": \"browser\"",
                     prov, acc.id
                 ));
             }
@@ -162,10 +166,34 @@ impl LiveLayout {
             out.push(LiveAccountConfig {
                 id: acc.id,
                 provider: prov,
+                source: acc.source,
                 credentials: acc.credentials,
             });
         }
         Ok(out)
+    }
+
+    pub fn save_browser_accounts(&self, providers: &[(String, String)]) -> Result<(), String> {
+        ensure_private_dir(&self.config_dir)?;
+        require_git_ignored(&self.repo_root, &self.config_dir.join("credentials.json"))?;
+        let accounts: Vec<serde_json::Value> = providers
+            .iter()
+            .map(|(provider, alias)| {
+                serde_json::json!({
+                    "id": alias,
+                    "provider": provider,
+                    "source": "browser",
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "version": 1,
+            "accounts": accounts,
+        });
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("Failed to serialize credentials.json: {e}"))?
+            + "\n";
+        write_private_file(&self.credentials_file, text.as_bytes())
     }
 
     pub fn ensure_sample_credentials_template(&self) -> Result<(), String> {
@@ -339,6 +367,7 @@ mod tests {
         let acc = LiveAccountConfig {
             id: "test".into(),
             provider: "chatgpt".into(),
+            source: None,
             credentials: AccountCredentials { cookies },
         };
         let dbg = format!("{acc:?}");

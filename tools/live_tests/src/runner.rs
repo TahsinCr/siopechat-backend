@@ -176,9 +176,74 @@ pub async fn run_suite(layout: &LiveLayout, opts: &RunOptions) -> Result<LiveRep
     let mode = if opts.mock { "mock" } else { "live" };
     let mut report = LiveReport::new(mode, run_marker.clone());
 
+    let client = connect_client(layout, opts).await?;
+    let mut auto_discovered_browser = false;
     let live_accounts: Vec<LiveAccountConfig> = if opts.mock {
         Vec::new()
+    } else if layout.credentials_file.exists() {
+        layout.load_accounts(
+            opts.provider_filter.as_deref(),
+            opts.account_filter.as_deref(),
+        )?
     } else {
+        auto_discovered_browser = true;
+        println!(
+            "No .config/credentials.json found — importing authenticated accounts from default browser into encrypted ./data/daemon storage..."
+        );
+        let target_prov = opts.provider_filter.as_deref().unwrap_or("all");
+        let _ = client
+            .auth_from_browser(target_prov, None, None)
+            .await
+            .map_err(|e| {
+                format!(
+                    "Could not auto-import browser cookies ({}): {}. You can also create .config/credentials.json manually with --init-config.",
+                    target_prov, e.message
+                )
+            })?;
+        let discovered = client
+            .list_accounts()
+            .await
+            .map_err(|e| format!("Failed to list imported browser accounts: {}", e.message))?;
+        let pairs: Vec<(String, String)> = discovered
+            .iter()
+            .filter(|a| {
+                opts.provider_filter
+                    .as_deref()
+                    .is_none_or(|pf| pf.eq_ignore_ascii_case(&a.provider))
+            })
+            .map(|a| {
+                let raw: String = a
+                    .label
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .take(48)
+                    .collect();
+                let alias = if raw.is_empty() {
+                    format!("{}-browser", a.provider)
+                } else {
+                    raw
+                };
+                (a.provider.clone(), alias)
+            })
+            .collect();
+        if pairs.is_empty() {
+            return Err(
+                "No authenticated browser sessions were found. Log in to a provider in your browser or run --init-config."
+                    .to_owned(),
+            );
+        }
+        layout.save_browser_accounts(&pairs)?;
+        println!(
+            "Saved {} browser-backed account(s) to {} (no plaintext cookies on disk).",
+            pairs.len(),
+            layout.credentials_file.display()
+        );
         layout.load_accounts(
             opts.provider_filter.as_deref(),
             opts.account_filter.as_deref(),
@@ -191,7 +256,6 @@ pub async fn run_suite(layout: &LiveLayout, opts: &RunOptions) -> Result<LiveRep
         );
     }
 
-    let client = connect_client(layout, opts).await?;
     let mut gate = PacingGate::new(
         if opts.mock {
             0
@@ -234,7 +298,38 @@ pub async fn run_suite(layout: &LiveLayout, opts: &RunOptions) -> Result<LiveRep
         )?;
         account_targets.push(("chatgpt".to_owned(), imported.key));
     } else {
+        let existing_accounts = client.list_accounts().await.unwrap_or_default();
         for cfg in &live_accounts {
+            if cfg.source.as_deref() == Some("browser") {
+                if let Some(found) = existing_accounts.iter().find(|a| {
+                    a.provider.eq_ignore_ascii_case(&cfg.provider)
+                        && a.label.eq_ignore_ascii_case(&cfg.id)
+                }) {
+                    account_targets.push((found.provider.clone(), found.key.clone()));
+                    continue;
+                }
+                if !auto_discovered_browser {
+                    let _ = client.auth_from_browser(&cfg.provider, None, None).await;
+                }
+                if let Ok(accs) = client.list_accounts().await {
+                    if let Some(found) = accs
+                        .iter()
+                        .find(|a| a.provider.eq_ignore_ascii_case(&cfg.provider))
+                    {
+                        account_targets.push((found.provider.clone(), found.key.clone()));
+                        continue;
+                    }
+                }
+                report.push(CheckRecord {
+                    phase: "accounts".into(),
+                    name: "browser_account_resolve".into(),
+                    provider: cfg.provider.clone(),
+                    status: CheckStatus::Failed,
+                    elapsed_ms: 0,
+                    note: Some("Could not locate browser-imported account".to_owned()),
+                });
+                continue;
+            }
             let cookies = cfg.to_raw_cookies();
             match client
                 .import_cookies(&cfg.provider, Some(&cfg.id), &cookies, None)
