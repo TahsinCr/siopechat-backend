@@ -4,7 +4,6 @@ mod autostart;
 mod legacy_migrate;
 mod lifecycle;
 mod lock;
-mod notify;
 mod router;
 mod upgrade;
 
@@ -234,14 +233,6 @@ async fn run_serve(args: CliArgs) {
             let now = now_unix();
             if let Ok(due) = sched_engine.scheduler.claim_due(now).await {
                 for (rec, delayed) in due {
-                    if rec.notify {
-                        let body = if delayed {
-                            format!("{} (gecikmeli)", rec.name)
-                        } else {
-                            rec.name.clone()
-                        };
-                        notify::send("SiopeChat", &body);
-                    }
                     let mut fire_status = if delayed {
                         "fired_delayed".to_owned()
                     } else {
