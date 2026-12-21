@@ -51,7 +51,7 @@ fi
 
 if [ "$RUN_RUST" -eq 1 ]; then
     echo "==> [1/2] Rust workspace tests"
-    (cd "$ROOT_DIR" && cargo test --workspace)
+    (cd "$ROOT_DIR" && cargo build --bin siopechat-daemon && cargo test --workspace)
 fi
 
 if [ "$RUN_PYTHON" -eq 1 ]; then
