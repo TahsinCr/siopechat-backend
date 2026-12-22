@@ -564,6 +564,7 @@ impl ProviderSession for MockSession {
             supported_formats: vec!["pcm16".into(), "wav".into()],
             supports_live_stream: true,
             supports_language_hint: true,
+            ..Default::default()
         })
     }
 
@@ -604,6 +605,7 @@ impl ProviderSession for MockSession {
                                     text: format!("bytes:{total_bytes}"),
                                     is_final: false,
                                     error: None,
+                                    ..Default::default()
                                 }).await;
                             }
                             None => break finish_rx.try_recv().unwrap_or(false),
@@ -623,6 +625,7 @@ impl ProviderSession for MockSession {
                             text: format!("bytes:{total_bytes}"),
                             is_final: false,
                             error: None,
+                            ..Default::default()
                         })
                         .await;
                 }
@@ -632,6 +635,7 @@ impl ProviderSession for MockSession {
                         text: format!("mock-dictated:{total_bytes}"),
                         is_final: true,
                         error: None,
+                        ..Default::default()
                     })
                     .await;
             }

@@ -480,6 +480,7 @@ impl ProviderSession for FakeSession {
             supported_formats: vec!["pcm16".into(), "wav".into()],
             supports_live_stream: true,
             supports_language_hint: true,
+            ..Default::default()
         })
     }
 
@@ -525,6 +526,7 @@ impl ProviderSession for FakeSession {
                         text: format!("dictated:{total}"),
                         is_final: true,
                         error: None,
+                        ..Default::default()
                     })
                     .await;
             }

@@ -656,20 +656,50 @@ pub struct AgentRunRecord {
     pub updated_at: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioLimits {
     pub sample_rate_hz: u32,
     pub channels: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_sample_rates: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_channels: Option<Vec<u16>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_languages: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_duration_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_buffer_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_utterance_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silence_timeout_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_sessions: Option<u32>,
     #[serde(default)]
     pub supported_formats: Vec<String>,
     #[serde(default)]
     pub supports_live_stream: bool,
     #[serde(default)]
     pub supports_language_hint: bool,
+    #[serde(default)]
+    pub supports_auto_language: bool,
+    #[serde(default)]
+    pub supports_partial_transcript: bool,
+    #[serde(default)]
+    pub supports_final_transcript: bool,
+    #[serde(default)]
+    pub supports_conversation_context: bool,
+    #[serde(default)]
+    pub supports_audio_context_prompt: bool,
+    #[serde(default)]
+    pub requires_resampling: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub limit_kinds: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -736,7 +766,7 @@ pub struct SyncAccountResult {
     pub models_synced: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioStreamEvent {
     pub kind: String,
     #[serde(default)]
@@ -745,6 +775,14 @@ pub struct AudioStreamEvent {
     pub is_final: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_expires_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

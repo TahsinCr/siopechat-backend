@@ -693,6 +693,21 @@ class AudioLimits:
     supported_formats: tuple[str, ...] = ()
     supports_live_stream: bool = False
     supports_language_hint: bool = False
+    supported_sample_rates: tuple[int, ...] | None = None
+    supported_channels: tuple[int, ...] | None = None
+    supported_languages: tuple[str, ...] | None = None
+    max_buffer_bytes: int | None = None
+    max_utterance_seconds: float | None = None
+    session_ttl_ms: int | None = None
+    silence_timeout_seconds: float | None = None
+    max_concurrent_sessions: int | None = None
+    supports_auto_language: bool = False
+    supports_partial_transcript: bool = False
+    supports_final_transcript: bool = False
+    supports_conversation_context: bool = False
+    supports_audio_context_prompt: bool = False
+    requires_resampling: bool = False
+    limit_kinds: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

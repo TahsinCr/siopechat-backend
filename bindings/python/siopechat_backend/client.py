@@ -585,6 +585,10 @@ class _AudioClient:
 
     async def get_limits(self, account_key: str) -> AudioLimits:
         d = await self._t.call("audio.get_limits", {"account_key": account_key})
+        sr_list = d.get("supported_sample_rates")
+        ch_list = d.get("supported_channels")
+        lang_list = d.get("supported_languages")
+        lk_raw = d.get("limit_kinds")
         return AudioLimits(
             sample_rate_hz=int(d["sample_rate_hz"]),
             channels=int(d["channels"]),
@@ -593,6 +597,21 @@ class _AudioClient:
             supported_formats=tuple(d.get("supported_formats") or ()),
             supports_live_stream=bool(d.get("supports_live_stream", False)),
             supports_language_hint=bool(d.get("supports_language_hint", False)),
+            supported_sample_rates=tuple(int(x) for x in sr_list) if isinstance(sr_list, list) else None,
+            supported_channels=tuple(int(x) for x in ch_list) if isinstance(ch_list, list) else None,
+            supported_languages=tuple(str(x) for x in lang_list) if isinstance(lang_list, list) else None,
+            max_buffer_bytes=d.get("max_buffer_bytes"),
+            max_utterance_seconds=d.get("max_utterance_seconds"),
+            session_ttl_ms=d.get("session_ttl_ms"),
+            silence_timeout_seconds=d.get("silence_timeout_seconds"),
+            max_concurrent_sessions=d.get("max_concurrent_sessions"),
+            supports_auto_language=bool(d.get("supports_auto_language", False)),
+            supports_partial_transcript=bool(d.get("supports_partial_transcript", False)),
+            supports_final_transcript=bool(d.get("supports_final_transcript", False)),
+            supports_conversation_context=bool(d.get("supports_conversation_context", False)),
+            supports_audio_context_prompt=bool(d.get("supports_audio_context_prompt", False)),
+            requires_resampling=bool(d.get("requires_resampling", False)),
+            limit_kinds={str(k): str(v) for k, v in lk_raw.items()} if isinstance(lk_raw, dict) else {},
         )
 
     async def supports_transcription(self, account_key: str) -> bool:

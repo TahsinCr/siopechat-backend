@@ -171,6 +171,7 @@ fn capability_names(client: &AsyncWebAIProvider<Generic>) -> Vec<String> {
         (Capability::ImageGeneration, "image_generation"),
         (Capability::DeepResearch, "deep_research"),
         (Capability::Transcribe, "transcribe"),
+        (Capability::TemporaryMultiTurn, "temporary_multi_turn"),
     ];
     pairs
         .iter()
@@ -453,11 +454,37 @@ impl ProviderBackend for WebAiProviderBackend {
                     let limits = client.audio().limits().ok().map(|l| AudioLimits {
                         sample_rate_hz: l.default_sample_rate,
                         channels: l.default_channels as u16,
-                        max_duration_seconds: None,
-                        max_bytes: None,
+                        supported_sample_rates: l.supported_sample_rates,
+                        supported_channels: l.supported_channels,
+                        supported_languages: l.supported_languages,
+                        max_duration_seconds: l.max_duration_seconds,
+                        max_bytes: l.max_bytes,
+                        max_buffer_bytes: l.max_buffer_bytes,
+                        max_utterance_seconds: l.max_utterance_seconds,
+                        session_ttl_ms: l.session_ttl_ms,
+                        silence_timeout_seconds: l.silence_timeout_seconds,
+                        max_concurrent_sessions: l.max_concurrent_sessions,
                         supported_formats: l.supported_formats,
                         supports_live_stream: l.supports_live_stream,
-                        supports_language_hint: true,
+                        supports_language_hint: l.supports_language_hint,
+                        supports_auto_language: l.supports_auto_language,
+                        supports_partial_transcript: l.supports_partial_transcript,
+                        supports_final_transcript: l.supports_final_transcript,
+                        supports_conversation_context: l.supports_conversation_context,
+                        supports_audio_context_prompt: l.supports_audio_context_prompt,
+                        requires_resampling: l.requires_resampling,
+                        limit_kinds: l
+                            .limit_kinds
+                            .into_iter()
+                            .map(|(k, v)| {
+                                let name = match v {
+                                    webaiprovider::LimitKind::Known => "known",
+                                    webaiprovider::LimitKind::Unlimited => "unlimited",
+                                    webaiprovider::LimitKind::Unknown => "unknown",
+                                };
+                                (k, name.to_owned())
+                            })
+                            .collect(),
                     });
                     let _ = init_tx.send(Ok((caps, limits)));
 
@@ -835,6 +862,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                             channels: 1,
                                             bits_per_sample: 16,
                                             language_hint: language.clone(),
+                                            timeout_ms: None,
                                         };
                                         client
                                             .audio()
@@ -868,6 +896,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                     channels,
                                     bits_per_sample: 16,
                                     language_hint: language,
+                                    timeout_ms: None,
                                 };
                                 let out_cb = out.clone();
                                 match client
@@ -875,16 +904,31 @@ impl ProviderBackend for WebAiProviderBackend {
                                     .open_stream(
                                         &cfg,
                                         move |ev| {
-                                            let is_final = matches!(
-                                                ev.kind,
-                                                webaiprovider::TranscriptionEventKind::Final
-                                                    | webaiprovider::TranscriptionEventKind::Done
-                                            );
+                                            use webaiprovider::TranscriptionEventKind as K;
+                                            let is_final = matches!(ev.kind, K::Final | K::Done);
+                                            let kind = match ev.kind {
+                                                K::Final | K::Done => "final",
+                                                K::ServerStopRequested => "server_stop_requested",
+                                                K::SessionExpired => "session_expired",
+                                                K::Disconnected => "disconnected",
+                                                K::Error => "error",
+                                                K::Warning => "warning",
+                                                _ => "partial",
+                                            };
+                                            let error = if ev.error_message.is_empty() {
+                                                None
+                                            } else {
+                                                Some(ev.error_message)
+                                            };
                                             let _ = out_cb.try_send(AudioStreamEvent {
-                                                kind: if is_final { "final" } else { "partial" }.into(),
+                                                kind: kind.into(),
                                                 text: ev.text,
                                                 is_final,
-                                                error: None,
+                                                error,
+                                                revision: ev.revision,
+                                                audio_start_ms: ev.audio_start_ms,
+                                                audio_duration_ms: ev.audio_duration_ms,
+                                                session_expires_at_ms: ev.session_expires_at_ms,
                                             });
                                         },
                                         None,
@@ -908,6 +952,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                                                         text: String::new(),
                                                                         is_final: true,
                                                                         error: Some(e.message),
+                                                                        ..Default::default()
                                                                     }).await;
                                                                     let _ = stream.cancel().await;
                                                                     return;
@@ -929,6 +974,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                                             text: String::new(),
                                                             is_final: true,
                                                             error: Some(e.message),
+                                                            ..Default::default()
                                                         }).await;
                                                         let _ = stream.cancel().await;
                                                         return;
@@ -941,6 +987,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                                             text: r.text,
                                                             is_final: true,
                                                             error: None,
+                                                            ..Default::default()
                                                         }).await;
                                                     }
                                                     Err(e) => {
@@ -949,6 +996,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                                             text: String::new(),
                                                             is_final: true,
                                                             error: Some(e.message),
+                                                            ..Default::default()
                                                         }).await;
                                                     }
                                                 }
