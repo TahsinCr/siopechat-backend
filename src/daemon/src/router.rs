@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use siopechat_backend::SiopeEngine;
 use siopechat_protocol::{
     check_compatibility, decode_audio_frame, encode_json_frame, ClientFrame, Compatibility,
-    DaemonState, ErrorCode, ExportFormat, FrameKind, Method, MisfirePolicy, RawCookie, RpcError,
+    ErrorCode, ExportFormat, FrameKind, Method, MisfirePolicy, RawCookie, RpcError,
     RpcRequest, RpcResponse, ScheduleKind, SearchScope, ServerFrame, ServerHello, PROTOCOL_VERSION,
     VERSION,
 };
@@ -40,15 +40,7 @@ where
     let mut handshake_done = false;
     let mut event_sub_task: Option<tokio::task::JoinHandle<()>> = None;
 
-    lifecycle.client_connected();
-    let state = lifecycle.state().await;
-    if matches!(
-        state,
-        DaemonState::Sleep | DaemonState::IdleGrace | DaemonState::Starting
-    ) && !lifecycle.has_pending_upgrade().await
-    {
-        lifecycle.set_state(DaemonState::Active).await;
-    }
+    lifecycle.client_connected_and_activate().await;
 
     'read: loop {
         match siopechat_protocol::try_decode_frame(&mut read_buf) {

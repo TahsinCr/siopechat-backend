@@ -48,10 +48,52 @@ impl Lifecycle {
         self.notify.notify_waiters();
     }
 
-    pub fn client_connected(&self) -> usize {
-        let count = self.connected_clients.fetch_add(1, Ordering::Relaxed) + 1;
+    pub async fn client_connected_and_activate(&self) -> usize {
+        let mut guard = self.state.lock().await;
+        let count = self.connected_clients.fetch_add(1, Ordering::SeqCst) + 1;
+        let has_upgrade = self.pending_upgrade.lock().await.is_some();
+        if !has_upgrade
+            && matches!(
+                *guard,
+                DaemonState::Sleep | DaemonState::IdleGrace | DaemonState::Starting
+            )
+            && *guard != DaemonState::Active
+        {
+            *guard = DaemonState::Active;
+            let now = siopechat_backend::concurrency::now_unix();
+            let data = serde_json::json!({ "state": DaemonState::Active })
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let _ = self
+                .events
+                .send(BroadcastEvent::new(EventNames::DAEMON_STATE_CHANGED, now).with_data(data));
+        }
         self.notify.notify_waiters();
         count
+    }
+
+    pub async fn enter_idle_grace_if_idle(&self) -> bool {
+        let mut guard = self.state.lock().await;
+        if self.connected_clients.load(Ordering::SeqCst) != 0 {
+            return false;
+        }
+        if matches!(*guard, DaemonState::Sleep | DaemonState::UpdatePending) {
+            return false;
+        }
+        if *guard != DaemonState::IdleGrace {
+            *guard = DaemonState::IdleGrace;
+            let now = siopechat_backend::concurrency::now_unix();
+            let data = serde_json::json!({ "state": DaemonState::IdleGrace })
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            let _ = self
+                .events
+                .send(BroadcastEvent::new(EventNames::DAEMON_STATE_CHANGED, now).with_data(data));
+            self.notify.notify_waiters();
+        }
+        true
     }
 
     pub fn client_disconnected(&self) -> usize {

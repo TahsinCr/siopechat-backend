@@ -421,8 +421,7 @@ async fn run_serve(args: CliArgs) {
 
         if clients == 0 && jobs == 0 {
             let has_sched = engine.scheduler.has_enabled().await.unwrap_or(false);
-            if lifecycle.state().await != DaemonState::Sleep {
-                lifecycle.set_state(DaemonState::IdleGrace).await;
+            if engine.active_jobs().await == 0 && lifecycle.enter_idle_grace_if_idle().await {
                 let notified = lifecycle.notified();
                 tokio::select! {
                     _ = tokio::time::sleep(idle_grace) => {
