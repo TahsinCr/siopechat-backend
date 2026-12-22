@@ -132,8 +132,17 @@ fn map_wp_error(err: WebAIError, provider: &str) -> RpcError {
         ErrorKind::AudioValidation | ErrorKind::Transcription => ErrorCode::AudioError,
         _ => ErrorCode::BackendError,
     };
+    let semantic_detail = match err.kind {
+        ErrorKind::ChatRateLimit => Some("chat_rate_limit"),
+        ErrorKind::AccountPaused => Some("account_paused"),
+        ErrorKind::PromptTooLong => Some("prompt_too_long"),
+        _ => None,
+    };
+    let detail = semantic_detail
+        .map(str::to_owned)
+        .unwrap_or_else(|| err.code.clone());
     let mut out = RpcError::new(code, err.message)
-        .with_detail(err.code)
+        .with_detail(detail)
         .with_provider(if err.provider.is_empty() {
             provider
         } else {

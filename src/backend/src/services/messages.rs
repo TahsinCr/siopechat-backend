@@ -23,6 +23,56 @@ use crate::services::chats::ChatsService;
 
 const RING_CAPACITY: usize = 256;
 
+fn stream_error_update(chat_id: &str, err: &RpcError) -> StreamUpdate {
+    let detail_lower = err
+        .detail_code
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let msg_lower = err.message.to_ascii_lowercase();
+    let (kind, error_code) = match &err.code {
+        ErrorCode::RateLimited => {
+            if detail_lower == "chat_rate_limit" {
+                (StreamEventKind::RateLimited, "chat_rate_limit")
+            } else {
+                (StreamEventKind::RateLimited, "rate_limited")
+            }
+        }
+        ErrorCode::AuthError => {
+            if detail_lower == "account_paused"
+                || msg_lower.contains("account paused")
+                || msg_lower.contains("quota exceeded")
+            {
+                (StreamEventKind::AccountPaused, "account_paused")
+            } else {
+                (StreamEventKind::Error, "auth_error")
+            }
+        }
+        _ if detail_lower == "prompt_too_long" => (StreamEventKind::Error, "prompt_too_long"),
+        other => (StreamEventKind::Error, other.as_str()),
+    };
+    let mut u = StreamUpdate::simple(kind, chat_id);
+    u.error = Some(err.message.clone());
+    u.metadata
+        .insert("error_code".into(), serde_json::Value::String(error_code.into()));
+    if let Some(ref detail) = err.detail_code {
+        if !detail.is_empty() {
+            u.metadata
+                .insert("detail".into(), serde_json::Value::String(detail.clone()));
+        }
+    }
+    if let Some(ref provider) = err.provider {
+        if !provider.is_empty() {
+            u.metadata
+                .insert("provider".into(), serde_json::Value::String(provider.clone()));
+        }
+    }
+    if let Some(retry_after) = err.retry_after {
+        u.metadata.insert("retry_after".into(), json!(retry_after));
+    }
+    u
+}
+
 /// Accumulates streaming parts while guaranteeing empty `TextEnd`/`ThinkingEnd` never wipes text.
 pub struct StreamAccumulator {
     chat_id: String,
@@ -393,9 +443,7 @@ impl MessagesService {
             let sess = match svc.accounts.session_for(&chat.account_key).await {
                 Ok(s) => s,
                 Err(err) => {
-                    let mut u = StreamUpdate::simple(StreamEventKind::Error, &chat_id);
-                    u.error = Some(err.message);
-                    push_chunk(1, u, true).await;
+                    push_chunk(1, stream_error_update(&chat_id, &err), true).await;
                     svc.finish_stream(stream_id, &chat_id).await;
                     return;
                 }
@@ -478,10 +526,8 @@ impl MessagesService {
                     push_chunk(seq, done_upd, true).await;
                 }
                 Ok(Err(err)) => {
-                    let mut err_upd = StreamUpdate::simple(StreamEventKind::Error, &chat_id);
-                    err_upd.error = Some(err.message);
                     seq += 1;
-                    push_chunk(seq, err_upd, true).await;
+                    push_chunk(seq, stream_error_update(&chat_id, &err), true).await;
                 }
                 Err(join_err) => {
                     let mut err_upd = StreamUpdate::simple(StreamEventKind::Error, &chat_id);
@@ -654,5 +700,70 @@ mod tests {
         assert_eq!(msg.parts.len(), 2);
         assert_eq!(msg.parts[0].text, "reasoning step");
         assert_eq!(msg.parts[1].text, "Hello world!");
+    }
+
+    #[test]
+    fn stream_error_update_preserves_semantic_kind_and_metadata() {
+        let auth_err = RpcError::new(ErrorCode::AuthError, "Gemini session expired")
+            .with_provider("gemini");
+        let auth_u = stream_error_update("c1", &auth_err);
+        assert_eq!(auth_u.kind, StreamEventKind::Error);
+        assert_eq!(auth_u.error.as_deref(), Some("Gemini session expired"));
+        assert_eq!(
+            auth_u
+                .metadata
+                .get("error_code")
+                .and_then(serde_json::Value::as_str),
+            Some("auth_error")
+        );
+        assert_eq!(
+            auth_u
+                .metadata
+                .get("provider")
+                .and_then(serde_json::Value::as_str),
+            Some("gemini")
+        );
+
+        let paused_err = RpcError::new(ErrorCode::AuthError, "Account paused")
+            .with_detail("account_paused");
+        let paused_u = stream_error_update("c1", &paused_err);
+        assert_eq!(paused_u.kind, StreamEventKind::AccountPaused);
+        assert_eq!(
+            paused_u
+                .metadata
+                .get("error_code")
+                .and_then(serde_json::Value::as_str),
+            Some("account_paused")
+        );
+
+        let mut chat_rl = RpcError::new(ErrorCode::RateLimited, "Chat limit")
+            .with_detail("chat_rate_limit");
+        chat_rl.retry_after = Some(12.0);
+        let rl_u = stream_error_update("c1", &chat_rl);
+        assert_eq!(rl_u.kind, StreamEventKind::RateLimited);
+        assert_eq!(
+            rl_u.metadata
+                .get("error_code")
+                .and_then(serde_json::Value::as_str),
+            Some("chat_rate_limit")
+        );
+        assert_eq!(
+            rl_u.metadata
+                .get("retry_after")
+                .and_then(serde_json::Value::as_f64),
+            Some(12.0)
+        );
+
+        let ptl_err = RpcError::new(ErrorCode::BackendError, "Prompt too long")
+            .with_detail("prompt_too_long");
+        let ptl_u = stream_error_update("c1", &ptl_err);
+        assert_eq!(ptl_u.kind, StreamEventKind::Error);
+        assert_eq!(
+            ptl_u
+                .metadata
+                .get("error_code")
+                .and_then(serde_json::Value::as_str),
+            Some("prompt_too_long")
+        );
     }
 }
