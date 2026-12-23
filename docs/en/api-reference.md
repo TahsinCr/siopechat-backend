@@ -53,7 +53,7 @@ Both `SiopeClient` (Rust) and `SiopeBackend` (Python `asyncio`) expose the same 
 | `tags` | List, attach, and remove chat tags |
 | `schedules` | Zero-polling `croner` CRUD (`create`, `list`, `update`, `delete`) with `skip` / `run_once` misfire policies |
 | `settings` | `load` / `save` including `daemon_start_on_boot` |
-| `updater` | Passive daily update check (`update_notice`, never auto-downloads binaries) |
+| `updater` | Offline install-method metadata helper (clients perform remote update checks) |
 
 ## Quick Examples
 

@@ -53,7 +53,7 @@ Hem `SiopeClient` (Rust) hem `SiopeBackend` (Python `asyncio`) aynı 12 mantıks
 | `tags` | Etiket listeleme, ekleme ve kaldırma |
 | `schedules` | `skip` / `run_once` misfire politikalarıyla sıfır polling `croner` CRUD (`create`, `list`, `update`, `delete`) |
 | `settings` | `daemon_start_on_boot` dâhil `load` / `save` |
-| `updater` | Pasif günlük güncelleme kontrolü (`update_notice`, binary indirmez) |
+| `updater` | Çevrimdışı kurulum yöntemi yardımcısı (uzak güncelleme kontrolleri istemcilere aittir) |
 
 ## Hızlı Örnekler
 

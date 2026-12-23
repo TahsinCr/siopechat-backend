@@ -31,7 +31,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: TahsinCr/webai-provider
-          ref: v3.2.7
+          ref: v3.3.0
           path: webapi-provider
 
       - name: Cache webai-provider static build (Linux)
@@ -39,7 +39,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: webapi-provider/build/release
-          key: wp-static-linux-v3.2.7-v1
+          key: wp-static-linux-v3.3.0-v1
 
       - name: Install native dependencies and build core (Linux)
         if: runner.os == 'Linux'
@@ -157,7 +157,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python: ['3.10', '3.14']
     runs-on: ${{ matrix.os }}
     steps:
@@ -173,7 +173,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: TahsinCr/webai-provider
-          ref: v3.2.7
+          ref: v3.3.0
           path: webapi-provider
 
       - name: Cache webai-provider static build (Linux)
@@ -181,7 +181,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: webapi-provider/build/release
-          key: wp-static-linux-v3.2.7-v1
+          key: wp-static-linux-v3.3.0-v1
 
       - name: Install native dependencies and build core (Linux)
         if: runner.os == 'Linux'

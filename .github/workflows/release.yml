@@ -40,7 +40,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: TahsinCr/webai-provider
-          ref: v3.2.7
+          ref: v3.3.0
           path: webapi-provider
 
       - name: Install native dependencies and build core (Linux)
