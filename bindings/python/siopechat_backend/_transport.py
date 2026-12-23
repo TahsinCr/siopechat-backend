@@ -339,7 +339,7 @@ class DaemonTransport:
                     else:
                         self._early_audio.setdefault(sid, []).append(msg)
                 elif ftype == "event":
-                    if msg.get("event_type") == "daemon.state":
+                    if msg.get("event_type") in ("daemon.state_changed", "daemon.state"):
                         new_state = str((msg.get("data") or {}).get("state") or "")
                         if new_state:
                             self._emit_state(new_state)

@@ -91,7 +91,29 @@ impl BroadcastEvent {
     }
 
     pub fn with_data(mut self, data: Map<String, Value>) -> Self {
-        self.data = sanitize_event_data(data);
+        let clean = sanitize_event_data(data);
+        if self.account_key.is_none() {
+            self.account_key = clean
+                .get("account_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if self.chat_id.is_none() {
+            self.chat_id = clean
+                .get("chat_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if self.project_id.is_none() {
+            self.project_id = clean
+                .get("project_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        self.data = clean;
         self
     }
 }
@@ -113,6 +135,14 @@ mod tests {
         let clean = sanitize_event_data(map);
         assert!(clean.contains_key("account_key"));
         assert!(clean.contains_key("count"));
+        let mut map2 = Map::new();
+        map2.insert("account_key".into(), json!("chatgpt:main"));
+        map2.insert("chat_id".into(), json!("c-1"));
+        map2.insert("project_id".into(), json!("p-1"));
+        let ev = BroadcastEvent::new(EventNames::MESSAGE_SAVED, 1.0).with_data(map2);
+        assert_eq!(ev.account_key.as_deref(), Some("chatgpt:main"));
+        assert_eq!(ev.chat_id.as_deref(), Some("c-1"));
+        assert_eq!(ev.project_id.as_deref(), Some("p-1"));
         assert!(!clean.contains_key("session_cookie"));
         assert!(!clean.contains_key("auth_token"));
         assert!(!clean.contains_key("prompt"));

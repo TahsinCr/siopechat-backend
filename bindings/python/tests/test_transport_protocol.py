@@ -83,7 +83,7 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
         await _write_json(
             writer,
             {
-                "frame": "hello_ok",
+                "frame": "hello",
                 "protocol_version": PROTOCOL_VERSION,
                 "daemon_version": "2.0.0",
                 "daemon_pid": 4242,

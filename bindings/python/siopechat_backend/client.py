@@ -11,7 +11,6 @@ from typing import Any
 from ._transport import DaemonTransport
 from .types import (
     AccountInfo,
-    AgentRunRecord,
     AppPaths,
     AppSettings,
     AudioInfo,
@@ -29,7 +28,6 @@ from .types import (
     ModelInfo,
     ProjectAttachmentRecord,
     ProjectRecord,
-    QuotaRecord,
     RawCookie,
     ResearchRecord,
     ScheduleRecord,
@@ -199,6 +197,7 @@ class _AccountsClient:
         *,
         label: str | None = None,
         browser: str | None = None,
+        profile_id: str | None = None,
         timeout_ms: int = 120_000,
     ) -> AccountInfo:
         return AccountInfo.from_dict(
@@ -208,6 +207,7 @@ class _AccountsClient:
                     "provider": provider,
                     "label": label,
                     "browser": browser,
+                    "profile_id": profile_id,
                     "timeout_ms": timeout_ms,
                 },
             )
@@ -544,6 +544,7 @@ class ManagedAudioSession:
         self._t = t
         self.stream_id = stream_id
         self._q = q
+        self._closed = False
 
     async def __aenter__(self) -> ManagedAudioSession:
         return self
@@ -555,14 +556,21 @@ class ManagedAudioSession:
         tb: TracebackType | None,
     ) -> None:
         del exc_type, exc, tb
+        if not self._closed:
+            try:
+                await self.cancel()
+            except Exception:
+                self._closed = True
 
     async def send(self, pcm: bytes) -> None:
         await self._t.push_audio_pcm(self.stream_id, pcm)
 
     async def finish(self) -> None:
+        self._closed = True
         await self._t.call("audio.session_finish", {"stream_id": self.stream_id})
 
     async def cancel(self) -> None:
+        self._closed = True
         await self._t.call("audio.session_cancel", {"stream_id": self.stream_id})
 
     async def events(self) -> AsyncIterator[AudioStreamEvent]:
@@ -576,6 +584,10 @@ class ManagedAudioSession:
                 text=ev.get("text", ""),
                 is_final=bool(ev.get("is_final", False)),
                 error=ev.get("error"),
+                revision=ev.get("revision"),
+                audio_start_ms=ev.get("audio_start_ms"),
+                audio_duration_ms=ev.get("audio_duration_ms"),
+                session_expires_at_ms=ev.get("session_expires_at_ms"),
             )
 
 
@@ -1097,16 +1109,6 @@ class SiopeBackend:
 
     async def set_autostart(self, enabled: bool) -> dict[str, Any]:
         return dict(await self._t.call("daemon.set_autostart", {"enabled": enabled}))
-
-    async def quotas(self, account_key: str | None = None) -> tuple[QuotaRecord, ...]:
-        rows = await self._t.call("quotas.list", {"account_key": account_key})
-        return tuple(QuotaRecord(**q) for q in rows)
-
-    async def agent_runs(
-        self, account_key: str | None = None, *, limit: int = 50
-    ) -> tuple[AgentRunRecord, ...]:
-        rows = await self._t.call("agent_runs.list", {"account_key": account_key, "limit": limit})
-        return tuple(AgentRunRecord(**r) for r in rows)
 
     async def subscribe_events(self) -> None:
         await self._t.call("events.subscribe")

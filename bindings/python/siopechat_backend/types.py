@@ -113,15 +113,29 @@ class EventNames:
     ACCOUNT_ADDED = "account.added"
     ACCOUNT_UPDATED = "account.updated"
     ACCOUNT_REMOVED = "account.removed"
+    ACCOUNT_AUTH_CHANGED = "account.auth_changed"
+    ACCOUNT_AUTH_REQUIRED = "account.auth_required"
     MODELS_REFRESHED = "models.refreshed"
     PROJECT_UPDATED = "project.updated"
     CHAT_CREATED = "chat.created"
     CHAT_UPDATED = "chat.updated"
     CHAT_DELETED = "chat.deleted"
     CHAT_SYNCED = "chat.synced"
+    CHAT_EVICTED = "chat.evicted"
     MESSAGE_SAVED = "message.saved"
+    RESEARCH_UPDATED = "research.updated"
+    DOWNLOAD_COMPLETED = "download.completed"
+    DOWNLOAD_FAILED = "download.failed"
+    AUDIO_STARTED = "audio.started"
+    AUDIO_COMPLETED = "audio.completed"
+    AUDIO_CANCELLED = "audio.cancelled"
+    AUDIO_FAILED = "audio.failed"
     SETTINGS_CHANGED = "settings.changed"
     SCHEDULE_UPDATED = "schedule.updated"
+    SCHEDULE_FIRED = "schedule.fired"
+    QUOTA_UPDATED = "quota.updated"
+    AGENT_RUN_UPDATED = "agent_run.updated"
+    DAEMON_STATE_CHANGED = "daemon.state_changed"
     UPDATE_AVAILABLE = "update.available"
     DAEMON_STATE = "daemon.state"
 
@@ -664,27 +678,6 @@ class ScheduleRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class QuotaRecord:
-    account_key: str
-    scope: str
-    payload: Any = None
-    updated_at: float = 0.0
-
-
-@dataclass(frozen=True, slots=True)
-class AgentRunRecord:
-    id: str
-    account_key: str
-    device_name: str = ""
-    provider_run_id: str | None = None
-    kind: str = "subagent"
-    status: str = ""
-    summary: Any = None
-    started_at: float = 0.0
-    updated_at: float = 0.0
-
-
-@dataclass(frozen=True, slots=True)
 class AudioLimits:
     sample_rate_hz: int
     channels: int
@@ -780,6 +773,10 @@ class AudioStreamEvent:
     text: str = ""
     is_final: bool = False
     error: str | None = None
+    revision: int | None = None
+    audio_start_ms: int | None = None
+    audio_duration_ms: int | None = None
+    session_expires_at_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
