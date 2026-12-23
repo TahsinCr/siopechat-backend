@@ -611,6 +611,9 @@ impl ProviderSession for MockSession {
             let should_finish = loop {
                 tokio::select! {
                     biased;
+                    res = &mut finish_rx => {
+                        break res.unwrap_or(false);
+                    }
                     maybe_pcm = rx.recv() => {
                         match maybe_pcm {
                             Some(pcm) => {
@@ -625,9 +628,6 @@ impl ProviderSession for MockSession {
                             }
                             None => break finish_rx.try_recv().unwrap_or(false),
                         }
-                    }
-                    res = &mut finish_rx => {
-                        break res.unwrap_or(false);
                     }
                 }
             };

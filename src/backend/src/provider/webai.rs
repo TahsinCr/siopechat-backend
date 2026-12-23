@@ -522,31 +522,46 @@ impl ProviderBackend for WebAiProviderBackend {
                             SessionCmd::ListChats(limit, reply) => {
                                 let page_limit = limit.clamp(1, 100);
                                 let mut all: Vec<ChatSummary> = Vec::new();
-                                let mut seen_ids = std::collections::HashSet::<String>::new();
+                                let mut index_by_rid =
+                                    std::collections::HashMap::<String, usize>::new();
                                 let mut seen_cursors = std::collections::HashSet::<String>::new();
                                 let mut cursor = String::new();
                                 let mut err_opt: Option<RpcError> = None;
+                                let norm_proj = |raw: Option<String>| -> Option<String> {
+                                    raw.filter(|s| !s.is_empty()).map(|s| {
+                                        if s.contains("::proj::") {
+                                            s
+                                        } else {
+                                            format!("{acc_key}::proj::{s}")
+                                        }
+                                    })
+                                };
                                 for _ in 0..20 {
                                     match client.chats().list_page(&cursor, page_limit).await {
                                         Ok(page) => {
                                             let now = crate::concurrency::now_unix();
                                             for item in page.items {
-                                                if item.id.is_empty() || !seen_ids.insert(item.id.clone()) {
+                                                if item.id.is_empty()
+                                                    || index_by_rid.contains_key(&item.id)
+                                                {
                                                     continue;
                                                 }
-                                                let meta = serde_json::from_str::<serde_json::Value>(
-                                                    &item.raw_json,
-                                                )
-                                                .ok();
+                                                let meta =
+                                                    serde_json::from_str::<serde_json::Value>(
+                                                        &item.raw_json,
+                                                    )
+                                                    .ok();
                                                 let updated_at = meta
                                                     .as_ref()
                                                     .and_then(|v| v.get("updated_at"))
                                                     .and_then(|v| {
                                                         v.as_f64().or_else(|| {
                                                             v.as_str().and_then(|s| {
-                                                                chrono::DateTime::parse_from_rfc3339(s)
-                                                                    .ok()
-                                                                    .map(|dt| dt.timestamp() as f64)
+                                                                chrono::DateTime::parse_from_rfc3339(
+                                                                    s,
+                                                                )
+                                                                .ok()
+                                                                .map(|dt| dt.timestamp() as f64)
                                                             })
                                                         })
                                                     })
@@ -556,12 +571,14 @@ impl ProviderBackend for WebAiProviderBackend {
                                                 } else {
                                                     item.title
                                                 };
+                                                let rid = item.id;
+                                                index_by_rid.insert(rid.clone(), all.len());
                                                 all.push(ChatSummary {
-                                                    id: format!("{acc_key}::{}", item.id),
+                                                    id: format!("{acc_key}::{rid}"),
                                                     account_key: acc_key.clone(),
-                                                    remote_id: Some(item.id),
+                                                    remote_id: Some(rid),
                                                     title,
-                                                    project_id: item.project_id,
+                                                    project_id: norm_proj(item.project_id),
                                                     temporary: false,
                                                     updated_at,
                                                     synced_at: now,
@@ -579,6 +596,75 @@ impl ProviderBackend for WebAiProviderBackend {
                                                 err_opt = Some(map_wp_error(e, &prov));
                                             }
                                             break;
+                                        }
+                                    }
+                                }
+                                if err_opt.is_none() {
+                                    if let Ok(proj_page) =
+                                        client.projects().list_page("", 100).await
+                                    {
+                                        for proj in proj_page.items {
+                                            if proj.id.is_empty() {
+                                                continue;
+                                            }
+                                            let local_pid = format!("{acc_key}::proj::{}", proj.id);
+                                            let mut pcursor = String::new();
+                                            let mut pseen =
+                                                std::collections::HashSet::<String>::new();
+                                            for _ in 0..10 {
+                                                match client
+                                                    .projects()
+                                                    .project(&proj.id)
+                                                    .list_chats(page_limit, &pcursor)
+                                                    .await
+                                                {
+                                                    Ok(pp) => {
+                                                        let now = crate::concurrency::now_unix();
+                                                        for item in pp.items {
+                                                            if item.id.is_empty() {
+                                                                continue;
+                                                            }
+                                                            if let Some(&pos) =
+                                                                index_by_rid.get(&item.id)
+                                                            {
+                                                                all[pos].project_id =
+                                                                    Some(local_pid.clone());
+                                                                continue;
+                                                            }
+                                                            let title = if item.title.is_empty() {
+                                                                "New Chat".to_owned()
+                                                            } else {
+                                                                item.title
+                                                            };
+                                                            let rid = item.id;
+                                                            index_by_rid
+                                                                .insert(rid.clone(), all.len());
+                                                            all.push(ChatSummary {
+                                                                id: format!("{acc_key}::{rid}"),
+                                                                account_key: acc_key.clone(),
+                                                                remote_id: Some(rid),
+                                                                title,
+                                                                project_id: Some(local_pid.clone()),
+                                                                temporary: false,
+                                                                updated_at: 0.0,
+                                                                synced_at: now,
+                                                            });
+                                                        }
+                                                        match pp
+                                                            .next_cursor
+                                                            .filter(|c| !c.is_empty())
+                                                        {
+                                                            Some(next)
+                                                                if pseen.insert(next.clone()) =>
+                                                            {
+                                                                pcursor = next;
+                                                            }
+                                                            _ => break,
+                                                        }
+                                                    }
+                                                    Err(_) => break,
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -948,7 +1034,17 @@ impl ProviderBackend for WebAiProviderBackend {
                                         &cfg,
                                         move |ev| {
                                             use webaiprovider::TranscriptionEventKind as K;
-                                            let is_final = matches!(ev.kind, K::Final | K::Done);
+                                            // K::Final commits an intermediate utterance after a pause
+                                            // (Claude/Grok/Gemini) while the session stays open.
+                                            // Only terminal session events set `is_final = true`.
+                                            let is_final = matches!(
+                                                ev.kind,
+                                                K::Done
+                                                    | K::ServerStopRequested
+                                                    | K::SessionExpired
+                                                    | K::Disconnected
+                                                    | K::Error
+                                            );
                                             let kind = match ev.kind {
                                                 K::Final | K::Done => "final",
                                                 K::ServerStopRequested => "server_stop_requested",
@@ -986,6 +1082,9 @@ impl ProviderBackend for WebAiProviderBackend {
                                             let should_finish = loop {
                                                 tokio::select! {
                                                     biased;
+                                                    res = &mut finish_rx => {
+                                                        break res.unwrap_or(false);
+                                                    }
                                                     maybe_pcm = pcm_rx.recv() => {
                                                         match maybe_pcm {
                                                             Some(pcm) => {
@@ -1003,9 +1102,6 @@ impl ProviderBackend for WebAiProviderBackend {
                                                             }
                                                             None => break finish_rx.try_recv().unwrap_or(false),
                                                         }
-                                                    }
-                                                    res = &mut finish_rx => {
-                                                        break res.unwrap_or(false);
                                                     }
                                                 }
                                             };
@@ -1113,7 +1209,11 @@ async fn run_send_stream(
         opts = opts.target_message_id(mid.clone());
     }
     if let Some(pid) = &req.project_remote_id {
-        opts = opts.project_id(pid.clone());
+        let raw_pid = pid
+            .split_once("::proj::")
+            .map(|(_, r)| r)
+            .unwrap_or(pid.as_str());
+        opts = opts.project_id(raw_pid.to_owned());
     }
     for path in &req.attachments {
         opts = opts.attach(AttachmentInput::from_path(path.clone()));
