@@ -234,11 +234,12 @@ impl ProjectsService {
         &self,
         project_id: &str,
         file_path: &str,
+        name: Option<&str>,
     ) -> Result<ProjectAttachmentRecord, RpcError> {
         let proj = self.get(project_id).await?;
         let rid = proj.remote_id.clone().unwrap_or_default();
         let sess = self.accounts.session_for(&proj.account_key).await?;
-        sess.upload_project_attachment(&rid, file_path).await
+        sess.upload_project_attachment(&rid, file_path, name).await
     }
 
     pub async fn delete_attachment(

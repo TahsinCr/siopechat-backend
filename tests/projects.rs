@@ -40,10 +40,19 @@ async fn project_crud_instructions_attachments_and_sync() {
     std::fs::write(&file, "# Spec").unwrap();
     let att = engine
         .projects
-        .add_attachment(&proj.id, file.to_str().unwrap())
+        .add_attachment(&proj.id, file.to_str().unwrap(), None)
         .await
         .unwrap();
     assert_eq!(att.name, "spec.md");
+    assert_eq!(att.mime_type, "text/markdown");
+
+    let named_att = engine
+        .projects
+        .add_attachment(&proj.id, file.to_str().unwrap(), Some("custom.json"))
+        .await
+        .unwrap();
+    assert_eq!(named_att.name, "custom.json");
+    assert_eq!(named_att.mime_type, "application/json");
     assert_eq!(
         engine
             .projects
@@ -51,12 +60,17 @@ async fn project_crud_instructions_attachments_and_sync() {
             .await
             .unwrap()
             .len(),
-        1
+        2
     );
 
     engine
         .projects
         .delete_attachment(&proj.id, &att.id)
+        .await
+        .unwrap();
+    engine
+        .projects
+        .delete_attachment(&proj.id, &named_att.id)
         .await
         .unwrap();
     assert!(engine

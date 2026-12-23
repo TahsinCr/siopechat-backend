@@ -126,3 +126,111 @@ async fn parallel_streams_empty_text_end_sources_and_research_lifecycle() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn user_attachments_persist_on_send_and_edit_replaces_turn() {
+    let (dir, engine, _state) = open_fake_engine().await;
+    let acc = engine
+        .accounts
+        .import_cookies(
+            "chatgpt",
+            Some("main"),
+            vec![sample_cookie("tok")],
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let chat = engine
+        .chats
+        .create(&acc.key, Some("Attachments"), None, false)
+        .await
+        .unwrap();
+
+    let doc_path = dir.path().join("notes.pdf");
+    std::fs::write(&doc_path, b"%PDF-1.4 sample").unwrap();
+
+    let (_s1, mut r1) = engine
+        .messages
+        .start_send(
+            chat.id.clone(),
+            "summarize this".into(),
+            Some("fast-1".into()),
+            None,
+            None,
+            None,
+            None,
+            vec![doc_path.to_string_lossy().into_owned()],
+            None,
+        )
+        .await
+        .unwrap();
+    while let Ok(chunk) = r1.recv().await {
+        if chunk.done {
+            break;
+        }
+    }
+
+    let listed = engine
+        .downloads
+        .list_chat_attachments(&chat.id)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "notes.pdf");
+    assert_eq!(listed[0].mime_type, "application/pdf");
+    assert_eq!(listed[0].size_bytes, Some(15));
+
+    let msgs = engine.chats.get_all_messages(&chat.id).await.unwrap();
+    assert_eq!(msgs.len(), 2);
+    let user_msg_id = msgs[0].id.clone();
+
+    // Edit replaces the target user turn and truncates prior assistant reply instead of duplicating.
+    let (_s2, mut r2) = engine
+        .messages
+        .start_send(
+            chat.id.clone(),
+            "updated prompt".into(),
+            Some("fast-1".into()),
+            None,
+            None,
+            Some("edit".into()),
+            Some(user_msg_id.clone()),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    while let Ok(chunk) = r2.recv().await {
+        if chunk.done {
+            break;
+        }
+    }
+
+    let after_edit = engine.chats.get_all_messages(&chat.id).await.unwrap();
+    assert_eq!(after_edit.len(), 2);
+    assert_eq!(after_edit[0].id, user_msg_id);
+    assert_eq!(after_edit[0].text, "updated prompt");
+    assert_eq!(after_edit[1].text, "reply:updated prompt");
+
+    // Pre-stream validation rejects unknown tool names without allocating a stream.
+    let bad_tool = engine
+        .messages
+        .start_send(
+            chat.id.clone(),
+            "hello".into(),
+            Some("fast-1".into()),
+            None,
+            Some("nonexistent_tool".into()),
+            None,
+            None,
+            vec![],
+            None,
+        )
+        .await;
+    assert!(bad_tool.is_err());
+
+    engine.shutdown().await;
+}

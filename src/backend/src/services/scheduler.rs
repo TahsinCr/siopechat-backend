@@ -39,6 +39,15 @@ impl SchedulerService {
         expr: &str,
         after_unix: f64,
     ) -> Result<f64, RpcError> {
+        Self::compute_next_run_utc_tz(kind, expr, after_unix, None)
+    }
+
+    pub fn compute_next_run_utc_tz(
+        kind: ScheduleKind,
+        expr: &str,
+        after_unix: f64,
+        timezone: Option<&str>,
+    ) -> Result<f64, RpcError> {
         match kind {
             ScheduleKind::Once => {
                 let dt = DateTime::parse_from_rfc3339(expr.trim()).map_err(|e| {
@@ -61,14 +70,29 @@ impl SchedulerService {
                     })?;
                 let base_utc =
                     DateTime::<Utc>::from_timestamp(after_unix as i64, 0).unwrap_or_else(Utc::now);
-                let base_local = base_utc.with_timezone(&Local);
-                let next = cron.find_next_occurrence(&base_local, false).map_err(|e| {
-                    RpcError::new(
-                        ErrorCode::ValidationError,
-                        format!("No future occurrence for cron '{expr}': {e}"),
-                    )
-                })?;
-                Ok(next.with_timezone(&Utc).timestamp_millis() as f64 / 1000.0)
+                let tz_norm = timezone.map(|s| s.trim().to_ascii_lowercase());
+                let next_utc = if matches!(
+                    tz_norm.as_deref(),
+                    Some("utc") | Some("etc/utc") | Some("gmt")
+                ) {
+                    cron.find_next_occurrence(&base_utc, false).map_err(|e| {
+                        RpcError::new(
+                            ErrorCode::ValidationError,
+                            format!("No future occurrence for cron '{expr}': {e}"),
+                        )
+                    })?
+                } else {
+                    let base_local = base_utc.with_timezone(&Local);
+                    cron.find_next_occurrence(&base_local, false)
+                        .map_err(|e| {
+                            RpcError::new(
+                                ErrorCode::ValidationError,
+                                format!("No future occurrence for cron '{expr}': {e}"),
+                            )
+                        })?
+                        .with_timezone(&Utc)
+                };
+                Ok(next_utc.timestamp_millis() as f64 / 1000.0)
             }
         }
     }
@@ -191,11 +215,11 @@ impl SchedulerService {
         notify: bool,
     ) -> Result<ScheduleRecord, RpcError> {
         let now = now_unix();
-        let next_run = Self::compute_next_run_utc(kind, &expr, now)?;
         let tz = timezone
             .filter(|s| !s.trim().is_empty())
             .or_else(|| iana_time_zone::get_timezone().ok())
             .unwrap_or_else(|| "UTC".to_owned());
+        let next_run = Self::compute_next_run_utc_tz(kind, &expr, now, Some(&tz))?;
         let policy = misfire_policy.unwrap_or(match kind {
             ScheduleKind::Once => MisfirePolicy::RunOnce,
             ScheduleKind::Cron => MisfirePolicy::Skip,
@@ -351,6 +375,7 @@ impl SchedulerService {
         }
         if let Some(v) = timezone {
             rec.timezone = v;
+            recompute = true;
         }
         if let Some(v) = misfire_policy {
             rec.misfire_policy = v;
@@ -377,7 +402,8 @@ impl SchedulerService {
             rec.notify = v;
         }
         if recompute {
-            rec.next_run_at_utc = Self::compute_next_run_utc(rec.kind, &rec.expr, now)?;
+            rec.next_run_at_utc =
+                Self::compute_next_run_utc_tz(rec.kind, &rec.expr, now, Some(&rec.timezone))?;
         }
         rec.updated_at = now;
         let u = rec.clone();
@@ -491,8 +517,13 @@ impl SchedulerService {
                     },
                 ),
                 ScheduleKind::Cron => {
-                    let next_ts = Self::compute_next_run_utc(ScheduleKind::Cron, &rec.expr, now)
-                        .unwrap_or(now + 3600.0);
+                    let next_ts = Self::compute_next_run_utc_tz(
+                        ScheduleKind::Cron,
+                        &rec.expr,
+                        now,
+                        Some(&rec.timezone),
+                    )
+                    .unwrap_or(now + 3600.0);
                     (
                         true,
                         next_ts,
@@ -623,5 +654,14 @@ mod tests {
         assert!(
             SchedulerService::compute_next_run_utc(ScheduleKind::Cron, "not a cron", now).is_err()
         );
+        let utc_next = SchedulerService::compute_next_run_utc_tz(
+            ScheduleKind::Cron,
+            "0 12 * * *",
+            1_700_000_000.0,
+            Some("UTC"),
+        )
+        .unwrap();
+        let dt = DateTime::<Utc>::from_timestamp(utc_next as i64, 0).unwrap();
+        assert_eq!(dt.format("%H:%M").to_string(), "12:00");
     }
 }

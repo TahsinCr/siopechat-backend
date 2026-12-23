@@ -137,7 +137,12 @@ impl ProviderSession for FakeSession {
                 "history",
                 "rename",
                 "delete",
+                "attachments",
                 "models",
+                "message_edit",
+                "message_retry",
+                "web_search",
+                "image_generation",
                 "projects",
                 "project_create",
                 "project_update",
@@ -430,17 +435,25 @@ impl ProviderSession for FakeSession {
         &self,
         remote_id: &str,
         file_path: &str,
+        name: Option<&str>,
     ) -> Result<ProjectAttachmentRecord, RpcError> {
-        let name = std::path::Path::new(file_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file.bin")
-            .to_owned();
+        let display_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                std::path::Path::new(file_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file.bin")
+                    .to_owned()
+            });
+        let mime_type = siopechat_backend::provider::guess_mime_type(&display_name).to_owned();
         let rec = ProjectAttachmentRecord {
             id: format!("att-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
             project_id: remote_id.to_owned(),
-            name,
-            mime_type: "text/plain".into(),
+            name: display_name,
+            mime_type,
             size_bytes: None,
             resource_type: None,
         };

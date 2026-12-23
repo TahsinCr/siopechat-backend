@@ -275,7 +275,9 @@ async fn daemon_scheduler_fires_persistent_reuse_and_temp_sentinel() {
             .unwrap();
         if p_rec["last_status"].is_string() && t_rec["last_status"].is_string() {
             assert!(
-                p_rec["chat_id"].as_str().is_some_and(|s| !s.is_empty() && s != "__temp__"),
+                p_rec["chat_id"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s != "__temp__"),
                 "persistent schedule must save created chat_id for reuse: {p_rec}"
             );
             assert_eq!(t_rec["chat_id"].as_str(), Some("__temp__"));
@@ -284,7 +286,10 @@ async fn daemon_scheduler_fires_persistent_reuse_and_temp_sentinel() {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    assert!(both_done, "scheduler daemon loop did not fire both schedules in time");
+    assert!(
+        both_done,
+        "scheduler daemon loop did not fire both schedules in time"
+    );
     assert_eq!(
         c.list_chats(Some(&acc.key)).await.unwrap().items.len(),
         1,
@@ -356,11 +361,20 @@ async fn daemon_restart_persists_decrypted_accounts_settings_tags_and_schedules(
     let sched_id = sched["id"].as_str().unwrap().to_owned();
     drop(c1);
 
-    // Explicitly terminate the first daemon so the next connect spawns a fresh process.
-    let _ = std::process::Command::new("kill")
-        .arg("-TERM")
-        .arg(pid1.to_string())
-        .status();
+    // Explicitly terminate the first daemon via OS-portable process kill.
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid1.to_string())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid1.to_string(), "/F"])
+            .status();
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     let c2 = SiopeClient::connect(make_opts()).await.unwrap();
@@ -374,9 +388,17 @@ async fn daemon_restart_persists_decrypted_accounts_settings_tags_and_schedules(
         .items
         .iter()
         .any(|ch| ch.id == chat.id));
-    assert!(c2.list_tags().await.unwrap().iter().any(|t| t.name == "work"));
+    assert!(c2
+        .list_tags()
+        .await
+        .unwrap()
+        .iter()
+        .any(|t| t.name == "work"));
     let st = c2
-        .call_raw(siopechat_protocol::Method::SETTINGS_GET, serde_json::json!({}))
+        .call_raw(
+            siopechat_protocol::Method::SETTINGS_GET,
+            serde_json::json!({}),
+        )
         .await
         .unwrap();
     assert_eq!(st["default_misfire_policy"], "run_once");

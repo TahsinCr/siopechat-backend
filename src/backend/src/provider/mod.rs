@@ -16,9 +16,9 @@ use siopechat_protocol::{
 use tokio::sync::{mpsc, Mutex};
 
 pub use auth::{
-    audio_format_name, default_login_spec, extract_browser_cookies, has_desktop_browser_auth,
-    inspect_audio_bytes, list_browser_profiles, login_interactive_desktop, login_with_host,
-    parse_audio_format, LoginSpec, WebViewHost,
+    audio_format_name, default_login_spec, extract_browser_cookies, guess_mime_type,
+    has_desktop_browser_auth, inspect_audio_bytes, list_browser_profiles,
+    login_interactive_desktop, login_with_host, parse_audio_format, LoginSpec, WebViewHost,
 };
 pub use webai::WebAiProviderBackend;
 
@@ -118,6 +118,7 @@ pub trait ProviderSession: Send + Sync {
         &self,
         remote_id: &str,
         file_path: &str,
+        name: Option<&str>,
     ) -> Result<ProjectAttachmentRecord, RpcError>;
     async fn delete_project_attachment(
         &self,
@@ -203,13 +204,19 @@ impl ProviderSession for MockSession {
         vec![
             "chat",
             "temporary",
+            "temporary_multi_turn",
             "history",
             "rename",
             "delete",
+            "attachments",
             "models",
             "effort",
+            "message_edit",
+            "message_retry",
             "projects",
             "web_search",
+            "image_generation",
+            "deep_research",
             "transcribe",
         ]
         .into_iter()
@@ -531,17 +538,25 @@ impl ProviderSession for MockSession {
         &self,
         remote_id: &str,
         file_path: &str,
+        name: Option<&str>,
     ) -> Result<ProjectAttachmentRecord, RpcError> {
-        let name = std::path::Path::new(file_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file.bin")
-            .to_owned();
+        let display_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                std::path::Path::new(file_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file.bin")
+                    .to_owned()
+            });
+        let mime_type = guess_mime_type(&display_name).to_owned();
         Ok(ProjectAttachmentRecord {
             id: format!("mock-att-{}", uuid::Uuid::new_v4()),
             project_id: remote_id.to_owned(),
-            name,
-            mime_type: "application/octet-stream".into(),
+            name: display_name,
+            mime_type,
             size_bytes: None,
             resource_type: None,
         })

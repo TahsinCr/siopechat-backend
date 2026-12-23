@@ -237,6 +237,12 @@ impl DownloadsService {
 
         let (bytes, mime) = if let Some(lp) = &art.local_path {
             let p = Path::new(lp);
+            if !self.is_within_allowed_dirs(p) {
+                return Err(RpcError::new(
+                    ErrorCode::StorageError,
+                    "Artifact path is outside allowed downloads/artifacts directories",
+                ));
+            }
             let data = tokio::fs::read(p).await.map_err(|e| {
                 RpcError::new(ErrorCode::NotFound, format!("Artifact file missing: {e}"))
             })?;
@@ -305,6 +311,7 @@ impl DownloadsService {
         let atts = self.list_chat_attachments(chat_id).await?;
         let att = atts
             .into_iter()
+            .rev()
             .find(|a| a.id == attachment_ref || a.name == attachment_ref)
             .ok_or_else(|| {
                 RpcError::new(
@@ -427,11 +434,12 @@ impl DownloadsService {
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
+        let detected_mime = crate::provider::guess_mime_type(&name).to_owned();
         if is_binary {
             return Ok(FilePreview {
                 name,
                 path: Some(path.to_string_lossy().into_owned()),
-                mime_type: "application/octet-stream".into(),
+                mime_type: detected_mime,
                 language: ext,
                 text: String::new(),
                 truncated: data.len() > slice.len(),
@@ -447,13 +455,18 @@ impl DownloadsService {
         let text = if valid_len > 0 {
             String::from_utf8_lossy(&slice[..valid_len]).into_owned()
         } else {
-            String::from_utf8_lossy(slice).into_owned()
+            String::new()
         };
         let truncated = data.len() > slice.len();
+        let text_mime = if detected_mime == "application/octet-stream" {
+            "text/plain".to_owned()
+        } else {
+            detected_mime
+        };
         Ok(FilePreview {
             name,
             path: Some(path.to_string_lossy().into_owned()),
-            mime_type: "text/plain".into(),
+            mime_type: text_mime,
             language: ext,
             text,
             truncated,

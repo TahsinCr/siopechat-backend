@@ -184,7 +184,14 @@ impl AudioService {
                 format!("Account '{account_key}' does not support audio transcription"),
             ));
         }
-        sess.transcribe_file(file_path, language).await
+        let info = self
+            .validate(account_key, Some(file_path), None, None, None, 0, 0)
+            .await?;
+        let mut res = sess.transcribe_file(file_path, language).await?;
+        if res.duration_seconds.is_none() {
+            res.duration_seconds = info.duration_seconds;
+        }
+        Ok(res)
     }
 
     pub async fn start_session(
@@ -195,6 +202,12 @@ impl AudioService {
         language: Option<String>,
     ) -> Result<(u32, mpsc::Receiver<AudioStreamEvent>), RpcError> {
         let sess = self.accounts.session_for(account_key).await?;
+        if !sess.capabilities().iter().any(|c| c == "transcribe") {
+            return Err(RpcError::new(
+                ErrorCode::UnsupportedFeature,
+                format!("Account '{account_key}' does not support audio transcription"),
+            ));
+        }
         let (out_tx, out_rx) = mpsc::channel(64);
         let ProviderAudioSessionHandle { tx, finish_tx } = sess
             .open_audio_stream(sample_rate_hz, channels, language, out_tx)
@@ -248,7 +261,10 @@ impl AudioService {
             }
             return Ok(());
         }
-        Ok(())
+        Err(RpcError::new(
+            ErrorCode::NotFound,
+            format!("Audio session not found: {stream_id}"),
+        ))
     }
 
     pub async fn cancel_all(&self) {

@@ -7,9 +7,8 @@ use serde_json::{json, Map, Value};
 use siopechat_backend::SiopeEngine;
 use siopechat_protocol::{
     check_compatibility, decode_audio_frame, encode_json_frame, ClientFrame, Compatibility,
-    ErrorCode, ExportFormat, FrameKind, Method, MisfirePolicy, RawCookie, RpcError,
-    RpcRequest, RpcResponse, ScheduleKind, SearchScope, ServerFrame, ServerHello, PROTOCOL_VERSION,
-    VERSION,
+    ErrorCode, ExportFormat, FrameKind, Method, MisfirePolicy, RawCookie, RpcError, RpcRequest,
+    RpcResponse, ScheduleKind, SearchScope, ServerFrame, ServerHello, PROTOCOL_VERSION, VERSION,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -50,7 +49,9 @@ where
                         break 'read;
                     }
                     if let Ok(audio) = decode_audio_frame(frame.payload) {
-                        let _ = engine.audio.push_pcm(audio.stream_id, audio.pcm).await;
+                        if let Err(err) = engine.audio.push_pcm(audio.stream_id, audio.pcm).await {
+                            tracing::debug!(stream_id = audio.stream_id, error = %err.message, "Failed to push audio PCM frame");
+                        }
                     }
                 }
                 FrameKind::Json => {
@@ -601,7 +602,7 @@ async fn dispatch_rpc(
                 Method::MESSAGES_RETRY => Some("retry".to_owned()),
                 _ => s(p, "action").map(str::to_owned),
             };
-            let attachments = p
+            let attachments: Vec<String> = p
                 .get("attachments")
                 .and_then(Value::as_array)
                 .map(|arr| {
@@ -612,43 +613,54 @@ async fn dispatch_rpc(
                 .unwrap_or_default();
             match cid {
                 Ok(cid) => {
-                    match engine
-                        .messages
-                        .start_send(
-                            cid,
-                            prompt,
-                            s(p, "model").map(str::to_owned),
-                            s(p, "effort").map(str::to_owned),
-                            s(p, "tool").map(str::to_owned),
-                            action,
-                            s(p, "message_id").map(str::to_owned),
-                            attachments,
-                            p.get("tool_timeout").and_then(Value::as_f64),
-                        )
-                        .await
+                    if action.as_deref() != Some("retry")
+                        && prompt.trim().is_empty()
+                        && attachments.is_empty()
                     {
-                        Ok((stream_id, mut rx)) => {
-                            let tx = out_tx.clone();
-                            let resp = RpcResponse::ok(req.id, json!({ "stream_id": stream_id }));
-                            // Guarantee Response(stream_id) enters the FIFO wire BEFORE the first Stream chunk.
-                            let _ = send_frame(&tx, &ServerFrame::Response(resp)).await;
-                            tokio::spawn(async move {
-                                while let Ok(chunk) = rx.recv().await {
-                                    let done = chunk.done;
-                                    if send_frame(&tx, &ServerFrame::Stream(Box::new(chunk)))
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
+                        Err(RpcError::new(
+                            ErrorCode::ValidationError,
+                            "Prompt or attachments must not be empty",
+                        ))
+                    } else {
+                        match engine
+                            .messages
+                            .start_send(
+                                cid,
+                                prompt,
+                                s(p, "model").map(str::to_owned),
+                                s(p, "effort").map(str::to_owned),
+                                s(p, "tool").map(str::to_owned),
+                                action,
+                                s(p, "message_id").map(str::to_owned),
+                                attachments,
+                                p.get("tool_timeout").and_then(Value::as_f64),
+                            )
+                            .await
+                        {
+                            Ok((stream_id, mut rx)) => {
+                                let tx = out_tx.clone();
+                                let resp =
+                                    RpcResponse::ok(req.id, json!({ "stream_id": stream_id }));
+                                // Guarantee Response(stream_id) enters the FIFO wire BEFORE the first Stream chunk.
+                                let _ = send_frame(&tx, &ServerFrame::Response(resp)).await;
+                                tokio::spawn(async move {
+                                    while let Ok(chunk) = rx.recv().await {
+                                        let done = chunk.done;
+                                        if send_frame(&tx, &ServerFrame::Stream(Box::new(chunk)))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        if done {
+                                            break;
+                                        }
                                     }
-                                    if done {
-                                        break;
-                                    }
-                                }
-                            });
-                            return None;
+                                });
+                                return None;
+                            }
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
                     }
                 }
                 Err(e) => Err(e),
@@ -891,7 +903,7 @@ async fn dispatch_rpc(
         Method::PROJECTS_ADD_ATTACHMENT => match (req_s(p, "project_id"), req_s(p, "file_path")) {
             (Ok(pid), Ok(fp)) => engine
                 .projects
-                .add_attachment(&pid, &fp)
+                .add_attachment(&pid, &fp, s(p, "name"))
                 .await
                 .and_then(to_val),
             (Err(e), _) | (_, Err(e)) => Err(e),
@@ -1100,11 +1112,21 @@ async fn dispatch_rpc(
                 let chats = engine.chats.sync_account(&key).await;
                 let projects = engine.projects.sync_account(&key).await;
                 let models = engine.models.sync_account(&key).await;
-                to_val(siopechat_protocol::SyncAccountResult {
-                    chats_changed: chats.unwrap_or(false),
-                    projects_synced: projects.map(|v| v.len()).unwrap_or(0),
-                    models_synced: models.map(|v| v.len()).unwrap_or(0),
-                })
+                if let (Err(ce), Err(pe), Err(me)) = (&chats, &projects, &models) {
+                    Err(RpcError::new(
+                        ce.code.clone(),
+                        format!(
+                            "Account sync failed for '{key}': chats={}; projects={}; models={}",
+                            ce.message, pe.message, me.message
+                        ),
+                    ))
+                } else {
+                    to_val(siopechat_protocol::SyncAccountResult {
+                        chats_changed: chats.unwrap_or(false),
+                        projects_synced: projects.map(|v| v.len()).unwrap_or(0),
+                        models_synced: models.map(|v| v.len()).unwrap_or(0),
+                    })
+                }
             }
             Err(e) => Err(e),
         },
@@ -1134,18 +1156,11 @@ async fn dispatch_rpc(
                 .map(|deleted| json!({ "deleted": deleted })),
             Err(e) => Err(e),
         },
-        Method::QUOTAS_LIST => engine
-            .list_quotas(s(p, "account_key"))
-            .await
-            .and_then(to_val),
-        Method::AGENT_RUNS_LIST => engine
-            .list_agent_runs(
-                s(p, "account_key"),
-                p.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize,
-            )
-            .await
-            .and_then(to_val),
-        Method::UPDATER_CHECK => to_val(engine.updater.current_info()),
+        Method::UPDATER_CHECK => to_val(
+            engine
+                .updater
+                .current_info_for(s(p, "package_name"), s(p, "current_version")),
+        ),
         other => Err(RpcError::new(
             ErrorCode::NotFound,
             format!("Unknown RPC method: {other}"),

@@ -12,12 +12,12 @@ use serde_json::{json, Map};
 use siopechat_protocol::{
     ArtifactRecord, BroadcastEvent, ErrorCode, EventNames, MessageMetrics, MessageRecord, PartKind,
     PartRecord, ResearchRecord, Role, RpcError, SourceRecord, StreamChunk, StreamEventKind,
-    StreamUpdate,
+    StreamUpdate, UserAttachmentRecord,
 };
 use tokio::sync::{broadcast, mpsc, watch, Mutex, RwLock};
 
 use crate::concurrency::now_unix;
-use crate::provider::ProviderSendRequest;
+use crate::provider::{guess_mime_type, ProviderSendRequest};
 use crate::services::accounts::AccountsService;
 use crate::services::chats::ChatsService;
 
@@ -53,8 +53,10 @@ fn stream_error_update(chat_id: &str, err: &RpcError) -> StreamUpdate {
     };
     let mut u = StreamUpdate::simple(kind, chat_id);
     u.error = Some(err.message.clone());
-    u.metadata
-        .insert("error_code".into(), serde_json::Value::String(error_code.into()));
+    u.metadata.insert(
+        "error_code".into(),
+        serde_json::Value::String(error_code.into()),
+    );
     if let Some(ref detail) = err.detail_code {
         if !detail.is_empty() {
             u.metadata
@@ -63,8 +65,10 @@ fn stream_error_update(chat_id: &str, err: &RpcError) -> StreamUpdate {
     }
     if let Some(ref provider) = err.provider {
         if !provider.is_empty() {
-            u.metadata
-                .insert("provider".into(), serde_json::Value::String(provider.clone()));
+            u.metadata.insert(
+                "provider".into(),
+                serde_json::Value::String(provider.clone()),
+            );
         }
     }
     if let Some(retry_after) = err.retry_after {
@@ -370,6 +374,66 @@ impl MessagesService {
         tool_timeout_seconds: Option<f64>,
     ) -> Result<(u64, broadcast::Receiver<StreamChunk>), RpcError> {
         let chat = self.chats.get_summary(&chat_id).await?;
+        let sess = self.accounts.session_for(&chat.account_key).await?;
+        let caps = sess.capabilities();
+        let required_cap: Option<&str> = match tool.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some("web") | Some("web_search") => Some("web_search"),
+            Some("image") | Some("image_generation") => Some("image_generation"),
+            Some("research") | Some("deep_research") => Some("deep_research"),
+            Some(other) => {
+                return Err(RpcError::new(
+                    ErrorCode::ValidationError,
+                    format!("Unknown tool: {other}"),
+                ));
+            }
+        };
+        if let Some(cap) = required_cap {
+            if !caps.is_empty() && !caps.iter().any(|c| c == cap) {
+                return Err(RpcError::new(
+                    ErrorCode::UnsupportedFeature,
+                    format!("Account '{}' does not support '{cap}'", chat.account_key),
+                ));
+            }
+        }
+        if action.as_deref() == Some("edit") {
+            if target_message_id.as_deref().unwrap_or("").is_empty() {
+                return Err(RpcError::new(
+                    ErrorCode::ValidationError,
+                    "message_id is required for edit",
+                ));
+            }
+            if !caps.is_empty() && !caps.iter().any(|c| c == "message_edit") {
+                return Err(RpcError::new(
+                    ErrorCode::UnsupportedFeature,
+                    format!(
+                        "Account '{}' does not support 'message_edit'",
+                        chat.account_key
+                    ),
+                ));
+            }
+        } else if action.as_deref() == Some("retry")
+            && !caps.is_empty()
+            && !caps.iter().any(|c| c == "message_retry")
+        {
+            return Err(RpcError::new(
+                ErrorCode::UnsupportedFeature,
+                format!(
+                    "Account '{}' does not support 'message_retry'",
+                    chat.account_key
+                ),
+            ));
+        }
+        if !attachments.is_empty() && !caps.is_empty() && !caps.iter().any(|c| c == "attachments") {
+            return Err(RpcError::new(
+                ErrorCode::UnsupportedFeature,
+                format!(
+                    "Account '{}' does not support 'attachments'",
+                    chat.account_key
+                ),
+            ));
+        }
+
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (live_tx, live_rx) = broadcast::channel(128);
@@ -380,14 +444,20 @@ impl MessagesService {
             ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
             live_tx,
         });
+        {
+            let mut by_chat = self.active_by_chat.write().await;
+            if by_chat.contains_key(&chat_id) {
+                return Err(RpcError::new(
+                    ErrorCode::ValidationError,
+                    format!("A stream is already active for chat '{chat_id}'"),
+                ));
+            }
+            by_chat.insert(chat_id.clone(), stream_id);
+        }
         self.active_by_id
             .write()
             .await
             .insert(stream_id, Arc::clone(&active));
-        self.active_by_chat
-            .write()
-            .await
-            .insert(chat_id.clone(), stream_id);
 
         let svc = Arc::clone(self);
         let timeout = tool_timeout_seconds.unwrap_or(self.default_tool_timeout);
@@ -413,10 +483,41 @@ impl MessagesService {
             let lock = svc.chats.chat_lock(&chat_id).await;
             let _guard = lock.lock().await;
 
-            let user_ord = svc.chats.next_ordinal(&chat_id).await.unwrap_or(0);
+            let mut user_ord = svc.chats.next_ordinal(&chat_id).await.unwrap_or(0);
+            if action.as_deref() == Some("edit") {
+                if let Some(ref target_id) = target_message_id {
+                    if let Ok(Some(ord)) = svc.chats.prepare_edit_turn(&chat_id, target_id).await {
+                        user_ord = ord;
+                    }
+                }
+            }
             if action.as_deref() != Some("retry") {
+                let mut user_attachments = Vec::with_capacity(attachments.len());
+                for path_str in &attachments {
+                    let p = std::path::Path::new(path_str);
+                    let name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("attachment")
+                        .to_owned();
+                    let size_bytes = tokio::fs::metadata(p).await.ok().map(|m| m.len());
+                    user_attachments.push(UserAttachmentRecord {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name: name.clone(),
+                        local_path: Some(path_str.clone()),
+                        mime_type: guess_mime_type(&name).to_owned(),
+                        size_bytes,
+                    });
+                }
                 let user_msg = MessageRecord {
-                    id: uuid::Uuid::new_v4().to_string(),
+                    id: if action.as_deref() == Some("edit") {
+                        target_message_id
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+                    } else {
+                        uuid::Uuid::new_v4().to_string()
+                    },
                     chat_id: chat_id.clone(),
                     ordinal: user_ord,
                     role: Role::User,
@@ -429,7 +530,7 @@ impl MessagesService {
                     }],
                     sources: Vec::new(),
                     artifacts: Vec::new(),
-                    attachments: Vec::new(),
+                    attachments: user_attachments,
                     research: None,
                     metrics: None,
                     model: model.clone(),
@@ -437,7 +538,9 @@ impl MessagesService {
                     actions: vec!["copy".into(), "edit".into()],
                     created_at: now_unix(),
                 };
-                let _ = svc.chats.save_messages(&chat_id, &[user_msg]).await;
+                if let Err(err) = svc.chats.save_messages(&chat_id, &[user_msg]).await {
+                    tracing::warn!(chat_id = %chat_id, error = %err.message, "Failed to persist user message");
+                }
             }
 
             let sess = match svc.accounts.session_for(&chat.account_key).await {
@@ -472,20 +575,26 @@ impl MessagesService {
 
             let mut acc = StreamAccumulator::new(&chat_id);
             let mut seq = 0u64;
+            let fallback_assistant_id = uuid::Uuid::new_v4().to_string();
+            let mut last_assistant_id: Option<String> = None;
             while let Some(mut upd) = ev_rx.recv().await {
                 acc.apply(&upd);
                 if upd.kind == StreamEventKind::GenerationEnd {
-                    upd.message = Some(
-                        acc.build_message(
-                            upd.message_id
-                                .clone()
-                                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                            user_ord + 1,
-                            model.clone(),
-                            effort.clone(),
-                            None,
-                        ),
-                    );
+                    let mid = upd
+                        .message_id
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| last_assistant_id.clone())
+                        .unwrap_or_else(|| fallback_assistant_id.clone());
+                    last_assistant_id = Some(mid.clone());
+                    upd.message_id = Some(mid.clone());
+                    upd.message = Some(acc.build_message(
+                        mid,
+                        user_ord + 1,
+                        model.clone(),
+                        effort.clone(),
+                        None,
+                    ));
                 }
                 seq += 1;
                 push_chunk(seq, upd, false).await;
@@ -494,31 +603,43 @@ impl MessagesService {
             match send_handle.await {
                 Ok(Ok(out)) => {
                     if let Some(ref rid) = out.remote_chat_id {
-                        let _ = svc.chats.bind_remote_id(&chat_id, rid).await;
+                        if let Err(err) = svc.chats.bind_remote_id(&chat_id, rid).await {
+                            tracing::warn!(chat_id = %chat_id, remote_id = %rid, error = %err.message, "Failed to bind remote chat ID");
+                        }
                     }
-                    let msg = acc.build_message(
-                        out.message_id.clone(),
-                        user_ord + 1,
-                        model,
-                        effort,
-                        Some(&out.text),
-                    );
-                    let _ = svc
+                    let final_mid = if !out.message_id.is_empty() {
+                        out.message_id.clone()
+                    } else {
+                        last_assistant_id
+                            .clone()
+                            .unwrap_or_else(|| fallback_assistant_id.clone())
+                    };
+                    let msg =
+                        acc.build_message(final_mid, user_ord + 1, model, effort, Some(&out.text));
+                    match svc
                         .chats
                         .save_messages(&chat_id, std::slice::from_ref(&msg))
-                        .await;
-                    let _ = svc.events.send(
-                        BroadcastEvent::new(EventNames::MESSAGE_SAVED, now_unix()).with_data(
-                            json!({
-                                "chat_id": chat_id,
-                                "message_id": msg.id,
-                                "account_key": chat.account_key,
-                            })
-                            .as_object()
-                            .cloned()
-                            .unwrap_or_default(),
-                        ),
-                    );
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = svc.events.send(
+                                BroadcastEvent::new(EventNames::MESSAGE_SAVED, now_unix())
+                                    .with_data(
+                                        json!({
+                                            "chat_id": chat_id,
+                                            "message_id": msg.id,
+                                            "account_key": chat.account_key,
+                                        })
+                                        .as_object()
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    ),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(chat_id = %chat_id, message_id = %msg.id, error = %err.message, "Failed to persist assistant message");
+                        }
+                    }
                     let mut done_upd = StreamUpdate::simple(StreamEventKind::Completed, &chat_id);
                     done_upd.message_id = Some(msg.id.clone());
                     done_upd.message = Some(msg);
@@ -532,6 +653,10 @@ impl MessagesService {
                 Err(join_err) => {
                     let mut err_upd = StreamUpdate::simple(StreamEventKind::Error, &chat_id);
                     err_upd.error = Some(format!("Stream task failed: {join_err}"));
+                    err_upd.metadata.insert(
+                        "error_code".into(),
+                        serde_json::Value::String(ErrorCode::InternalError.as_str().into()),
+                    );
                     seq += 1;
                     push_chunk(seq, err_upd, true).await;
                 }
@@ -704,8 +829,8 @@ mod tests {
 
     #[test]
     fn stream_error_update_preserves_semantic_kind_and_metadata() {
-        let auth_err = RpcError::new(ErrorCode::AuthError, "Gemini session expired")
-            .with_provider("gemini");
+        let auth_err =
+            RpcError::new(ErrorCode::AuthError, "Gemini session expired").with_provider("gemini");
         let auth_u = stream_error_update("c1", &auth_err);
         assert_eq!(auth_u.kind, StreamEventKind::Error);
         assert_eq!(auth_u.error.as_deref(), Some("Gemini session expired"));
@@ -724,8 +849,8 @@ mod tests {
             Some("gemini")
         );
 
-        let paused_err = RpcError::new(ErrorCode::AuthError, "Account paused")
-            .with_detail("account_paused");
+        let paused_err =
+            RpcError::new(ErrorCode::AuthError, "Account paused").with_detail("account_paused");
         let paused_u = stream_error_update("c1", &paused_err);
         assert_eq!(paused_u.kind, StreamEventKind::AccountPaused);
         assert_eq!(
@@ -736,8 +861,8 @@ mod tests {
             Some("account_paused")
         );
 
-        let mut chat_rl = RpcError::new(ErrorCode::RateLimited, "Chat limit")
-            .with_detail("chat_rate_limit");
+        let mut chat_rl =
+            RpcError::new(ErrorCode::RateLimited, "Chat limit").with_detail("chat_rate_limit");
         chat_rl.retry_after = Some(12.0);
         let rl_u = stream_error_update("c1", &chat_rl);
         assert_eq!(rl_u.kind, StreamEventKind::RateLimited);

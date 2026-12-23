@@ -140,8 +140,10 @@ impl AppPaths {
 
     pub fn windows_pipe_name(&self) -> String {
         use sha2::{Digest, Sha256};
+        let canonical =
+            std::fs::canonicalize(&self.home_dir).unwrap_or_else(|_| self.home_dir.clone());
         let mut h = Sha256::new();
-        h.update(self.home_dir.to_string_lossy().as_bytes());
+        h.update(canonical.to_string_lossy().as_bytes());
         let hex = format!("{:x}", h.finalize());
         format!(r"\\.\pipe\siopechat-daemon-{}", &hex[..16])
     }

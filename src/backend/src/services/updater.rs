@@ -63,14 +63,31 @@ impl UpdaterService {
     }
 
     pub fn current_info(&self) -> UpdateInfo {
+        self.current_info_for(None, None)
+    }
+
+    pub fn current_info_for(
+        &self,
+        package_name: Option<&str>,
+        current_version: Option<&str>,
+    ) -> UpdateInfo {
         let method = Self::detect_install_method();
+        let pkg = package_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("siopechat-backend");
+        let ver = current_version
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.current_version);
+        let upgrade_command = Self::upgrade_command_for(method, pkg);
         UpdateInfo {
-            package_name: "siopechat-backend".to_owned(),
-            current_version: self.current_version.clone(),
+            package_name: pkg.to_owned(),
+            current_version: ver.to_owned(),
             latest_version: None,
             update_available: false,
             install_method: method,
-            upgrade_command: None,
+            upgrade_command,
             release_url: Some("https://github.com/TahsinCr/siopechat-backend/releases".into()),
             error: None,
         }
