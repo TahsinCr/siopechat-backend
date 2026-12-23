@@ -208,34 +208,6 @@ pub fn apply_migrations(conn: &mut Connection) -> rusqlite::Result<i64> {
             [],
         )?;
         tx.execute(
-            "CREATE TABLE IF NOT EXISTS quotas (
-                account_key TEXT NOT NULL REFERENCES accounts(key) ON DELETE CASCADE,
-                scope TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                updated_at REAL NOT NULL DEFAULT 0.0,
-                PRIMARY KEY (account_key, scope)
-            )",
-            [],
-        )?;
-        tx.execute(
-            "CREATE TABLE IF NOT EXISTS agent_runs (
-                id TEXT PRIMARY KEY,
-                account_key TEXT NOT NULL REFERENCES accounts(key) ON DELETE CASCADE,
-                device_name TEXT NOT NULL DEFAULT '',
-                provider_run_id TEXT,
-                kind TEXT NOT NULL,
-                status TEXT NOT NULL,
-                summary_json TEXT NOT NULL DEFAULT '{}',
-                started_at REAL NOT NULL DEFAULT 0.0,
-                updated_at REAL NOT NULL DEFAULT 0.0
-            )",
-            [],
-        )?;
-        tx.execute(
-            "CREATE INDEX IF NOT EXISTS idx_agent_runs_account ON agent_runs(account_key, updated_at DESC)",
-            [],
-        )?;
-        tx.execute(
             "CREATE TABLE IF NOT EXISTS idempotency_keys (
                 req_id TEXT PRIMARY KEY,
                 scope TEXT NOT NULL,

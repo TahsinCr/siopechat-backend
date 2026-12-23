@@ -626,36 +626,6 @@ pub struct ScheduleRecord {
     pub updated_at: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QuotaRecord {
-    pub account_key: String,
-    /// e.g. "web", "agent", "agy", "unified"
-    pub scope: String,
-    #[serde(default)]
-    pub payload: Value,
-    #[serde(default)]
-    pub updated_at: f64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AgentRunRecord {
-    pub id: String,
-    pub account_key: String,
-    #[serde(default)]
-    pub device_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_run_id: Option<String>,
-    /// e.g. "dots", "subagent"
-    pub kind: String,
-    pub status: String,
-    #[serde(default)]
-    pub summary: Value,
-    #[serde(default)]
-    pub started_at: f64,
-    #[serde(default)]
-    pub updated_at: f64,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AudioLimits {
     pub sample_rate_hz: u32,

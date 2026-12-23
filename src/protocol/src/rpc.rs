@@ -105,9 +105,6 @@ impl Method {
     pub const SCHEDULES_UPDATE: &'static str = "schedules.update";
     pub const SCHEDULES_DELETE: &'static str = "schedules.delete";
 
-    pub const QUOTAS_LIST: &'static str = "quotas.list";
-    pub const AGENT_RUNS_LIST: &'static str = "agent_runs.list";
-
     pub const UPDATER_CHECK: &'static str = "updater.check";
 
     pub const EVENTS_SUBSCRIBE: &'static str = "events.subscribe";

@@ -11,9 +11,7 @@ pub mod storage;
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::params;
-use serde_json::Value;
-use siopechat_protocol::{AgentRunRecord, BroadcastEvent, ErrorCode, QuotaRecord, RpcError};
+use siopechat_protocol::{BroadcastEvent, ErrorCode, RpcError};
 use tokio::sync::broadcast;
 
 use crate::crypto::SecretBox;
@@ -154,77 +152,11 @@ impl SiopeEngine {
         self.db.shutdown().await;
     }
 
-    pub async fn list_quotas(
-        &self,
-        account_key: Option<&str>,
-    ) -> Result<Vec<QuotaRecord>, RpcError> {
-        let acc = account_key.map(str::to_owned);
-        self.db
-            .query(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT account_key, scope, payload_json, updated_at
-                     FROM quotas WHERE (?1 IS NULL OR account_key = ?1)
-                     ORDER BY account_key ASC, scope ASC",
-                )?;
-                let rows = stmt
-                    .query_map(params![acc], |r| {
-                        let pj: String = r.get(2)?;
-                        Ok(QuotaRecord {
-                            account_key: r.get(0)?,
-                            scope: r.get(1)?,
-                            payload: serde_json::from_str::<Value>(&pj).unwrap_or(Value::Null),
-                            updated_at: r.get(3)?,
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
-            })
-            .await
-    }
-
-    pub async fn list_agent_runs(
-        &self,
-        account_key: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<AgentRunRecord>, RpcError> {
-        let acc = account_key.map(str::to_owned);
-        let lim = limit.clamp(1, 200) as i64;
-        self.db
-            .query(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, account_key, device_name, provider_run_id, kind, status,
-                            summary_json, started_at, updated_at
-                     FROM agent_runs
-                     WHERE (?1 IS NULL OR account_key = ?1)
-                     ORDER BY updated_at DESC LIMIT ?2",
-                )?;
-                let rows = stmt
-                    .query_map(params![acc, lim], |r| {
-                        let sj: String = r.get(6)?;
-                        Ok(AgentRunRecord {
-                            id: r.get(0)?,
-                            account_key: r.get(1)?,
-                            device_name: r.get(2)?,
-                            provider_run_id: r.get(3)?,
-                            kind: r.get(4)?,
-                            status: r.get(5)?,
-                            summary: serde_json::from_str::<Value>(&sj).unwrap_or(Value::Null),
-                            started_at: r.get(7)?,
-                            updated_at: r.get(8)?,
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
-            })
-            .await
-    }
-
     pub fn capabilities(&self) -> Vec<String> {
         let mut caps = vec![
             "scheduler".to_owned(),
             "audio".to_owned(),
             "streaming".to_owned(),
-            "notifications".to_owned(),
         ];
         if provider::has_desktop_browser_auth() {
             caps.push("browser_auth".to_owned());
