@@ -803,7 +803,7 @@ fn default_tool_timeout() -> f64 {
     180.0
 }
 fn default_idle_grace() -> u64 {
-    90
+    5
 }
 fn default_misfire_policy() -> MisfirePolicy {
     MisfirePolicy::Skip

@@ -639,7 +639,7 @@ class AppSettings:
     check_updates_on_start: bool = True
     tool_timeout_seconds: float = 180.0
     daemon_start_on_boot: bool = False
-    daemon_idle_grace_seconds: int = 90
+    daemon_idle_grace_seconds: int = 5
     default_misfire_policy: str = "skip"
     extra: dict[str, Any] = field(default_factory=dict)
 
