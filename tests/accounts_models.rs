@@ -24,6 +24,24 @@ async fn account_dedupe_cookie_file_disabled_guard_and_model_cache() {
         .await
         .unwrap();
     assert_eq!(acc.key, "chatgpt:main");
+    assert!(!acc.capabilities.is_empty());
+
+    // Distinct cookie with colliding label gets a disambiguated key instead of overwriting.
+    let second = engine
+        .accounts
+        .import_cookies(
+            "chatgpt",
+            Some("main"),
+            vec![sample_cookie("tok-distinct")],
+            Some("cookies"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.key, "chatgpt:main-2");
+    engine.accounts.remove(&second.key).await.unwrap();
 
     // Duplicate session without idempotency key returns DuplicateSession pointing at existing key.
     let err = engine

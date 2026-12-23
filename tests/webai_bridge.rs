@@ -67,7 +67,11 @@ impl LoopbackServer {
                         .get(path)
                         .cloned()
                         .unwrap_or_else(|| {
-                            MockReply::json(404, "Not Found", serde_json::json!({"detail": "missing"}))
+                            MockReply::json(
+                                404,
+                                "Not Found",
+                                serde_json::json!({"detail": "missing"}),
+                            )
                         });
 
                     let mut resp = format!(
@@ -200,7 +204,11 @@ async fn webai_bridge_maps_errors_filters_chatgpt_mapping_and_falls_back_attachm
     );
     srv.set(
         "/backend-api/gizmos/proj_fb/files",
-        MockReply::json(404, "Not Found", serde_json::json!({"detail": "no files endpoint"})),
+        MockReply::json(
+            404,
+            "Not Found",
+            serde_json::json!({"detail": "no files endpoint"}),
+        ),
     );
     srv.set(
         "/backend-api/gizmos/proj_fb",
@@ -301,7 +309,11 @@ async fn webai_bridge_maps_errors_filters_chatgpt_mapping_and_falls_back_attachm
     );
     srv.set(
         "/backend-api/gizmos/err_401",
-        MockReply::json(401, "Unauthorized", serde_json::json!({"detail": "expired"})),
+        MockReply::json(
+            401,
+            "Unauthorized",
+            serde_json::json!({"detail": "expired"}),
+        ),
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -350,7 +362,11 @@ async fn webai_bridge_maps_errors_filters_chatgpt_mapping_and_falls_back_attachm
     assert!(engine.chats.sync_chat(&chat.id).await.unwrap());
     let msgs = engine.chats.get_all_messages(&chat.id).await.unwrap();
     let texts: Vec<&str> = msgs.iter().map(|m| m.text.as_str()).collect();
-    assert_eq!(texts, vec!["hello", "visible reply"], "unexpected filtered msgs: {texts:?}");
+    assert_eq!(
+        texts,
+        vec!["hello", "visible reply"],
+        "unexpected filtered msgs: {texts:?}"
+    );
 
     // Second sync drops n-final from mapping -> stale local row must be pruned.
     srv.set(
@@ -434,7 +450,10 @@ async fn webai_bridge_maps_errors_filters_chatgpt_mapping_and_falls_back_attachm
             .sync_chat(&c.id)
             .await
             .expect_err("expected mapped RPC error");
-        assert_eq!(err.code, expected_code, "wrong mapping for HTTP {status}: {err:?}");
+        assert_eq!(
+            err.code, expected_code,
+            "wrong mapping for HTTP {status}: {err:?}"
+        );
         if expect_retry {
             assert!(
                 err.retry_after.is_some_and(|s| s >= 1.0),

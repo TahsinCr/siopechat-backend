@@ -26,6 +26,8 @@ pub struct AccountsService {
     backend: Arc<dyn ProviderBackend>,
     events: broadcast::Sender<BroadcastEvent>,
     sessions: RwLock<HashMap<String, Arc<dyn ProviderSession>>>,
+    verification_errors: RwLock<HashMap<String, String>>,
+    cached_caps: RwLock<HashMap<String, Vec<String>>>,
 }
 
 impl AccountsService {
@@ -41,7 +43,56 @@ impl AccountsService {
             backend,
             events,
             sessions: RwLock::new(HashMap::new()),
+            verification_errors: RwLock::new(HashMap::new()),
+            cached_caps: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn default_capabilities_for(provider: &str) -> Vec<String> {
+        let base = [
+            "streaming",
+            "attachments",
+            "web_search",
+            "message_edit",
+            "message_retry",
+            "projects",
+            "transcribe",
+            "temporary_multi_turn",
+        ];
+        let mut caps: Vec<String> = base.iter().map(|s| (*s).to_owned()).collect();
+        match provider.to_ascii_lowercase().as_str() {
+            "chatgpt" => {
+                caps.extend(
+                    [
+                        "image_generation",
+                        "deep_research",
+                        "chat_branch",
+                        "move_to_project",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned),
+                );
+            }
+            "claude" => {
+                caps.push("move_to_project".to_owned());
+            }
+            "gemini" => {
+                caps.extend(
+                    ["image_generation", "deep_research", "chat_branch"]
+                        .into_iter()
+                        .map(str::to_owned),
+                );
+            }
+            "grok" => {
+                caps.extend(
+                    ["image_generation", "move_to_project"]
+                        .into_iter()
+                        .map(str::to_owned),
+                );
+            }
+            _ => {}
+        }
+        caps
     }
 
     fn cookie_fingerprint(provider: &str, cookies: &[RawCookie]) -> String {
@@ -104,6 +155,15 @@ impl AccountsService {
         if let Some(sess) = self.sessions.read().await.get(&info.key) {
             info.capabilities = sess.capabilities();
             info.session_state = "active".into();
+        } else if let Some(cached) = self.cached_caps.read().await.get(&info.key) {
+            info.capabilities = cached.clone();
+        } else {
+            info.capabilities = Self::default_capabilities_for(&info.provider);
+        }
+        if let Some(reason) = self.verification_errors.read().await.get(&info.key) {
+            info.requires_verification = true;
+            info.reason = Some(reason.clone());
+            info.session_state = "auth_required".into();
         }
         info
     }
@@ -287,7 +347,28 @@ impl AccountsService {
                 }
             })
             .collect();
-        let key = format!("{prov}:{slug}");
+        let base_key = format!("{prov}:{slug}");
+        let taken: std::collections::HashSet<String> = {
+            let p = prov.clone();
+            self.db
+                .query(move |conn| {
+                    let mut stmt = conn.prepare("SELECT key FROM accounts WHERE provider = ?1")?;
+                    let rows = stmt
+                        .query_map(params![p], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(rows.into_iter().collect())
+                })
+                .await
+                .unwrap_or_default()
+        };
+        let mut key = base_key.clone();
+        if taken.contains(&key) {
+            let mut n = 2usize;
+            while taken.contains(&format!("{base_key}-{n}")) {
+                n += 1;
+            }
+            key = format!("{base_key}-{n}");
+        }
         let raw_json = serde_json::to_string(&cookies)
             .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
         let ciphertext = self.secrets.encrypt_str(&raw_json)?;
@@ -330,6 +411,7 @@ impl AccountsService {
             .await?;
 
         self.sessions.write().await.remove(&key);
+        self.verification_errors.write().await.remove(&key);
         let info = self.get(&key).await?;
 
         if let Some(req_id) = client_req_id.filter(|s| !s.is_empty()) {
@@ -383,6 +465,7 @@ impl AccountsService {
             })
             .await?;
         self.sessions.write().await.remove(account_key);
+        self.verification_errors.write().await.remove(account_key);
         let _ = self.events.send(
             BroadcastEvent::new(EventNames::ACCOUNT_AUTH_CHANGED, now).with_data(
                 json!({ "account_key": account_key })
@@ -401,31 +484,24 @@ impl AccountsService {
         let profiles = list_browser_profiles(browser_selector).await?;
         let now = now_unix();
         let cached = profiles.clone();
-        let _ = self
+        if let Err(err) = self
             .db
             .query(move |conn| {
                 let tx = conn.transaction()?;
                 tx.execute("DELETE FROM browser_profiles", [])?;
                 for p in &cached {
-                    let key = format!("{}:{}:{}", p.family, p.browser, p.profile_id);
-                    let meta = serde_json::json!({
-                        "cookie_backend": p.cookie_backend,
-                        "cookies_path": p.cookies_path,
-                        "is_default": p.is_default,
-                    })
-                    .to_string();
                     tx.execute(
                         "INSERT OR REPLACE INTO browser_profiles(
-                            key, family, browser, profile_id, profile_name, is_default, metadata_json, updated_at
+                            browser, profile_id, profile_name, family, cookie_backend, cookies_path, is_default, updated_at
                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
                         params![
-                            key,
-                            p.family,
                             p.browser,
                             p.profile_id,
                             p.profile_name,
+                            p.family,
+                            p.cookie_backend,
+                            p.cookies_path,
                             i64::from(p.is_default),
-                            meta,
                             now,
                         ],
                     )?;
@@ -433,7 +509,10 @@ impl AccountsService {
                 tx.commit()?;
                 Ok(())
             })
-            .await;
+            .await
+        {
+            tracing::warn!(error = %err.message, "Failed to cache browser profiles");
+        }
         Ok(profiles)
     }
 
@@ -477,13 +556,30 @@ impl AccountsService {
             updated: Vec::new(),
             errors: Vec::new(),
         };
-        for target in targets {
-            let cookies = match extract_browser_cookies(target, browser_selector, profile_id).await
-            {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, target) in targets.iter().enumerate() {
+            let tgt = (*target).to_owned();
+            let bsel = browser_selector.map(str::to_owned);
+            let prof = profile_id.map(str::to_owned);
+            set.spawn(async move {
+                let res = extract_browser_cookies(&tgt, bsel.as_deref(), prof.as_deref()).await;
+                (idx, tgt, res)
+            });
+        }
+        let mut extracted = Vec::with_capacity(targets.len());
+        while let Some(joined) = set.join_next().await {
+            if let Ok(item) = joined {
+                extracted.push(item);
+            }
+        }
+        extracted.sort_by_key(|(idx, _, _)| *idx);
+
+        for (_, target, res) in extracted {
+            let cookies = match res {
                 Ok(c) => c,
                 Err(err) => {
                     report.errors.push(BrowserAuthError {
-                        provider: target.to_owned(),
+                        provider: target,
                         browser: browser_selector.map(str::to_owned),
                         profile: profile_id.map(str::to_owned),
                         code: err
@@ -496,7 +592,7 @@ impl AccountsService {
             };
             match self
                 .import_cookies(
-                    target,
+                    &target,
                     None,
                     cookies.clone(),
                     Some("browser"),
@@ -512,17 +608,25 @@ impl AccountsService {
                         match self.update_credentials(&existing_key, cookies).await {
                             Ok(acc) => report.updated.push(acc),
                             Err(uerr) => report.errors.push(BrowserAuthError {
-                                provider: target.to_owned(),
+                                provider: target,
                                 browser: browser_selector.map(str::to_owned),
                                 profile: profile_id.map(str::to_owned),
                                 code: uerr.code.as_str().to_owned(),
                                 message: uerr.message,
                             }),
                         }
+                    } else {
+                        report.errors.push(BrowserAuthError {
+                            provider: target,
+                            browser: browser_selector.map(str::to_owned),
+                            profile: profile_id.map(str::to_owned),
+                            code: err.code.as_str().to_owned(),
+                            message: err.message,
+                        });
                     }
                 }
                 Err(err) => report.errors.push(BrowserAuthError {
-                    provider: target.to_owned(),
+                    provider: target,
                     browser: browser_selector.map(str::to_owned),
                     profile: profile_id.map(str::to_owned),
                     code: err
@@ -670,14 +774,73 @@ impl AccountsService {
     }
 
     pub async fn verify(&self, key: &str) -> Result<VerifyAccountResult, RpcError> {
+        let info = self.get(key).await?;
         let sess = self.session_for(key).await?;
-        sess.verify().await?;
-        let account = self.get(key).await?;
-        Ok(VerifyAccountResult {
-            method: account.auth_method.clone(),
-            account,
-            refreshed: false,
-        })
+        match sess.verify().await {
+            Ok(()) => {
+                self.verification_errors.write().await.remove(key);
+                self.cached_caps
+                    .write()
+                    .await
+                    .insert(key.to_owned(), sess.capabilities());
+                let account = self.get(key).await?;
+                Ok(VerifyAccountResult {
+                    method: account.auth_method.clone(),
+                    account,
+                    refreshed: false,
+                })
+            }
+            Err(err) if err.code == ErrorCode::AuthError => {
+                let is_browser = info.auth_method.as_deref() == Some("browser")
+                    || info.auth_browser.is_some()
+                    || info.auth_profile.is_some();
+                if is_browser {
+                    if let Ok(fresh) = extract_browser_cookies(
+                        &info.provider,
+                        info.auth_browser.as_deref(),
+                        info.auth_profile.as_deref(),
+                    )
+                    .await
+                    {
+                        if self.update_credentials(key, fresh).await.is_ok() {
+                            if let Ok(new_sess) = self.session_for(key).await {
+                                if new_sess.verify().await.is_ok() {
+                                    self.verification_errors.write().await.remove(key);
+                                    self.cached_caps
+                                        .write()
+                                        .await
+                                        .insert(key.to_owned(), new_sess.capabilities());
+                                    let account = self.get(key).await?;
+                                    return Ok(VerifyAccountResult {
+                                        method: account.auth_method.clone(),
+                                        account,
+                                        refreshed: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                self.verification_errors
+                    .write()
+                    .await
+                    .insert(key.to_owned(), err.message.clone());
+                let _ = self.events.send(
+                    BroadcastEvent::new(EventNames::ACCOUNT_AUTH_REQUIRED, now_unix()).with_data(
+                        json!({
+                            "account_key": key,
+                            "provider": info.provider,
+                            "reason": err.message,
+                        })
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                    ),
+                );
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn remove(&self, key: &str) -> Result<(), RpcError> {
@@ -731,6 +894,10 @@ impl AccountsService {
             .backend
             .open_session(key, &info.provider, &cookies)
             .await?;
+        self.cached_caps
+            .write()
+            .await
+            .insert(key.to_owned(), sess.capabilities());
         self.sessions
             .write()
             .await

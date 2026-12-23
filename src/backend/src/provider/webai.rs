@@ -1,4 +1,4 @@
-//! Live `ProviderBackend` powered by `webai-provider` v3.2.6 A2 async reactor.
+//! Live `ProviderBackend` powered by `webai-provider` v3.3.0 A2 async reactor.
 //!
 //! Each `WebAiSession` runs its `!Send` `AsyncWebAIProvider<Generic>` futures on a
 //! single dedicated `LocalSet` task thread (zero `unsafe`, works cleanly on both
@@ -217,6 +217,7 @@ fn parse_models_json(raw: &str, provider: &str) -> Vec<ModelInfo> {
                 .to_owned();
             let efforts: Vec<EffortOption> = item
                 .get("efforts")
+                .or_else(|| item.get("thinking_efforts"))
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
@@ -244,6 +245,7 @@ fn parse_models_json(raw: &str, provider: &str) -> Vec<ModelInfo> {
                 .unwrap_or_default();
             let default_effort = item
                 .get("default_effort")
+                .or_else(|| item.get("default_thinking_effort"))
                 .and_then(|v| v.as_str())
                 .map(str::to_owned);
             let work_mode = item
@@ -357,6 +359,7 @@ enum SessionCmd {
     UploadProjectAttachment(
         String,
         String,
+        Option<String>,
         oneshot::Sender<Result<ProjectAttachmentRecord, RpcError>>,
     ),
     DeleteProjectAttachment(String, String, oneshot::Sender<Result<(), RpcError>>),
@@ -517,53 +520,72 @@ impl ProviderBackend for WebAiProviderBackend {
                                 let _ = reply.send(res);
                             }
                             SessionCmd::ListChats(limit, reply) => {
-                                let res = client
-                                    .chats()
-                                    .list_page("", limit)
-                                    .await
-                                    .map(|page| {
-                                        let val = serde_json::from_str::<serde_json::Value>(&page.raw_json)
-                                            .unwrap_or_default();
-                                        let items = val
-                                            .get("items")
-                                            .or_else(|| val.get("chats"))
-                                            .and_then(|v| v.as_array())
-                                            .cloned()
-                                            .unwrap_or_default();
-                                        items
-                                            .into_iter()
-                                            .filter_map(|c| {
-                                                let rid = c
-                                                    .get("id")
-                                                    .or_else(|| c.get("chat_id"))
-                                                    .and_then(|v| v.as_str())?
-                                                    .to_owned();
-                                                Some(ChatSummary {
-                                                    id: format!("{acc_key}::{rid}"),
+                                let page_limit = limit.clamp(1, 100);
+                                let mut all: Vec<ChatSummary> = Vec::new();
+                                let mut seen_ids = std::collections::HashSet::<String>::new();
+                                let mut seen_cursors = std::collections::HashSet::<String>::new();
+                                let mut cursor = String::new();
+                                let mut err_opt: Option<RpcError> = None;
+                                for _ in 0..20 {
+                                    match client.chats().list_page(&cursor, page_limit).await {
+                                        Ok(page) => {
+                                            let now = crate::concurrency::now_unix();
+                                            for item in page.items {
+                                                if item.id.is_empty() || !seen_ids.insert(item.id.clone()) {
+                                                    continue;
+                                                }
+                                                let meta = serde_json::from_str::<serde_json::Value>(
+                                                    &item.raw_json,
+                                                )
+                                                .ok();
+                                                let updated_at = meta
+                                                    .as_ref()
+                                                    .and_then(|v| v.get("updated_at"))
+                                                    .and_then(|v| {
+                                                        v.as_f64().or_else(|| {
+                                                            v.as_str().and_then(|s| {
+                                                                chrono::DateTime::parse_from_rfc3339(s)
+                                                                    .ok()
+                                                                    .map(|dt| dt.timestamp() as f64)
+                                                            })
+                                                        })
+                                                    })
+                                                    .unwrap_or(0.0);
+                                                let title = if item.title.is_empty() {
+                                                    "New Chat".to_owned()
+                                                } else {
+                                                    item.title
+                                                };
+                                                all.push(ChatSummary {
+                                                    id: format!("{acc_key}::{}", item.id),
                                                     account_key: acc_key.clone(),
-                                                    remote_id: Some(rid),
-                                                    title: c
-                                                        .get("title")
-                                                        .and_then(|v| v.as_str())
-                                                        .unwrap_or("New Chat")
-                                                        .to_owned(),
-                                                    project_id: c
-                                                        .get("project_id")
-                                                        .or_else(|| c.get("gizmo_id"))
-                                                        .and_then(|v| v.as_str())
-                                                        .map(str::to_owned),
+                                                    remote_id: Some(item.id),
+                                                    title,
+                                                    project_id: item.project_id,
                                                     temporary: false,
-                                                    updated_at: c
-                                                        .get("updated_at")
-                                                        .and_then(|v| v.as_f64())
-                                                        .unwrap_or(0.0),
-                                                    synced_at: crate::concurrency::now_unix(),
-                                                })
-                                            })
-                                            .collect()
-                                    })
-                                    .map_err(|e| map_wp_error(e, &prov));
-                                let _ = reply.send(res);
+                                                    updated_at,
+                                                    synced_at: now,
+                                                });
+                                            }
+                                            match page.next_cursor.filter(|c| !c.is_empty()) {
+                                                Some(next) if seen_cursors.insert(next.clone()) => {
+                                                    cursor = next;
+                                                }
+                                                _ => break,
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if all.is_empty() {
+                                                err_opt = Some(map_wp_error(e, &prov));
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                let _ = reply.send(match err_opt {
+                                    Some(e) => Err(e),
+                                    None => Ok(all),
+                                });
                             }
                             SessionCmd::GetChatJson(rid, reply) => {
                                 let res = client
@@ -795,21 +817,23 @@ impl ProviderBackend for WebAiProviderBackend {
                                     .map_err(|e| map_wp_error(e, &prov));
                                 let _ = reply.send(res);
                             }
-                            SessionCmd::UploadProjectAttachment(rid, file_path, reply) => {
+                            SessionCmd::UploadProjectAttachment(rid, file_path, custom_name, reply) => {
                                 let res = match tokio::fs::read(&file_path).await {
                                     Ok(bytes) => {
-                                        let name = std::path::Path::new(&file_path)
+                                        let fallback_name = std::path::Path::new(&file_path)
                                             .file_name()
                                             .and_then(|s| s.to_str())
                                             .unwrap_or("file.bin");
+                                        let name = custom_name
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or(fallback_name);
+                                        let mime = super::guess_mime_type(name);
                                         client
                                             .projects()
                                             .project(&rid)
-                                            .upload_attachment(
-                                                name,
-                                                "application/octet-stream",
-                                                &bytes,
-                                            )
+                                            .upload_attachment(name, mime, &bytes)
                                             .await
                                             .map(|a| {
                                                 let id = if !a.id.is_empty() {
@@ -859,20 +883,30 @@ impl ProviderBackend for WebAiProviderBackend {
                             SessionCmd::TranscribeFile(file_path, language, reply) => {
                                 let res = match tokio::fs::read(&file_path).await {
                                     Ok(bytes) => {
-                                        let detected = parse_audio_format(None, &file_path);
-                                        let fmt = if detected == AudioFormat::Unknown {
-                                            AudioFormat::Wav
-                                        } else {
-                                            detected
-                                        };
+                                        let info = crate::provider::inspect_audio_bytes(
+                                            &bytes, &file_path, None, 0, 0,
+                                        )
+                                        .ok();
+                                        let detected = info
+                                            .as_ref()
+                                            .map(|i| parse_audio_format(Some(&i.format), &file_path))
+                                            .unwrap_or_else(|| parse_audio_format(None, &file_path));
                                         let cfg = AudioConfig {
-                                            format: fmt,
-                                            sample_rate_hz: 16000,
-                                            channels: 1,
+                                            format: detected,
+                                            sample_rate_hz: info
+                                                .as_ref()
+                                                .and_then(|i| i.sample_rate_hz)
+                                                .unwrap_or(0),
+                                            channels: info
+                                                .as_ref()
+                                                .and_then(|i| i.channels)
+                                                .unwrap_or(0),
                                             bits_per_sample: 16,
                                             language_hint: language.clone(),
                                             timeout_ms: None,
                                         };
+                                        let duration_seconds =
+                                            info.as_ref().and_then(|i| i.duration_seconds);
                                         client
                                             .audio()
                                             .transcribe(&bytes, &cfg, None)
@@ -881,7 +915,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                                 text: r.text,
                                                 provider: prov.clone(),
                                                 language,
-                                                duration_seconds: None,
+                                                duration_seconds,
                                             })
                                             .map_err(|e| map_wp_error(e, &prov))
                                     }
@@ -1058,7 +1092,7 @@ async fn run_send_stream(
     req: ProviderSendRequest,
     local_chat_id: &str,
     events: mpsc::Sender<StreamUpdate>,
-    cancel: tokio::sync::watch::Receiver<bool>,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<ProviderStreamOutput, RpcError> {
     let mut opts = SendOptions::new()
         .temporary(req.temporary)
@@ -1095,17 +1129,24 @@ async fn run_send_stream(
     let mut remote_chat_id = req.remote_chat_id.clone();
     let mut message_id = String::new();
     let mut accumulated = String::new();
+    let mut emitted_generation_end = false;
 
     loop {
         if *cancel.borrow() {
             op.cancel();
             return Err(RpcError::new(ErrorCode::Cancelled, "Stream cancelled"));
         }
-        let Some(batch) = op
-            .next_batch(&mut from_seq, 64)
-            .await
-            .map_err(|e| map_wp_error(e, provider))?
-        else {
+        let batch_res = tokio::select! {
+            changed = cancel.changed() => {
+                if changed.is_ok() && *cancel.borrow() {
+                    op.cancel();
+                    return Err(RpcError::new(ErrorCode::Cancelled, "Stream cancelled"));
+                }
+                continue;
+            }
+            res = op.next_batch(&mut from_seq, 64) => res,
+        };
+        let Some(batch) = batch_res.map_err(|e| map_wp_error(e, provider))? else {
             break;
         };
         for ev in batch {
@@ -1259,8 +1300,21 @@ async fn run_send_stream(
                         },
                     });
                 }
+                WpKind::ToolEvent => {
+                    upd.kind = StreamEventKind::Tool;
+                    upd.part_id = Some(ev.part_id);
+                    upd.text = ev.text;
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.metadata_json) {
+                        if let Some(obj) = v.as_object() {
+                            upd.metadata.extend(obj.clone());
+                        }
+                    }
+                }
+                WpKind::VerificationBegin => {
+                    upd.kind = StreamEventKind::VerificationBegin;
+                    upd.text = ev.text;
+                }
                 WpKind::GenerationEnd | WpKind::StatusTerminal => {
-                    upd.kind = StreamEventKind::GenerationEnd;
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.metadata_json) {
                         if let Some(cid) = v.get("conversation_id").and_then(|x| x.as_str()) {
                             if !cid.is_empty() {
@@ -1274,6 +1328,16 @@ async fn run_send_stream(
                             }
                         }
                     }
+                    if emitted_generation_end {
+                        continue;
+                    }
+                    if matches!(ev.kind, WpKind::GenerationEnd) && message_id.is_empty() {
+                        // Wait for StatusTerminal (which carries conversation_id/message_id)
+                        // rather than emitting a provisional random-UUID duplicate.
+                        continue;
+                    }
+                    upd.kind = StreamEventKind::GenerationEnd;
+                    emitted_generation_end = true;
                 }
                 _ => continue,
             }
@@ -1289,6 +1353,11 @@ async fn run_send_stream(
     };
     if message_id.is_empty() {
         message_id = uuid::Uuid::new_v4().to_string();
+    }
+    if !emitted_generation_end {
+        let mut end_upd = StreamUpdate::simple(StreamEventKind::GenerationEnd, local_chat_id);
+        end_upd.message_id = Some(message_id.clone());
+        let _ = events.send(end_upd).await;
     }
     Ok(ProviderStreamOutput {
         remote_chat_id,
@@ -1480,11 +1549,13 @@ impl ProviderSession for WebAiSession {
         &self,
         remote_id: &str,
         file_path: &str,
+        name: Option<&str>,
     ) -> Result<ProjectAttachmentRecord, RpcError> {
         let rid = remote_id.to_owned();
         let fp = file_path.to_owned();
+        let custom_name = name.map(str::to_owned);
         call_worker(&self.tx, |r| {
-            SessionCmd::UploadProjectAttachment(rid, fp, r)
+            SessionCmd::UploadProjectAttachment(rid, fp, custom_name, r)
         })
         .await
     }
