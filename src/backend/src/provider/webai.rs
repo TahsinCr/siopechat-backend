@@ -977,6 +977,8 @@ impl ProviderBackend for WebAiProviderBackend {
                                             .as_ref()
                                             .map(|i| parse_audio_format(Some(&i.format), &file_path))
                                             .unwrap_or_else(|| parse_audio_format(None, &file_path));
+                                        let duration_seconds =
+                                            info.as_ref().and_then(|i| i.duration_seconds);
                                         let cfg = AudioConfig {
                                             format: detected,
                                             sample_rate_hz: info
@@ -989,10 +991,10 @@ impl ProviderBackend for WebAiProviderBackend {
                                                 .unwrap_or(0),
                                             bits_per_sample: 16,
                                             language_hint: language.clone(),
-                                            timeout_ms: None,
+                                            timeout_ms: Some(file_transcription_timeout_ms(
+                                                duration_seconds,
+                                            )),
                                         };
-                                        let duration_seconds =
-                                            info.as_ref().and_then(|i| i.duration_seconds);
                                         client
                                             .audio()
                                             .transcribe(&bytes, &cfg, None)
@@ -1714,5 +1716,28 @@ impl ProviderSession for WebAiSession {
         if self.tx.send(SessionCmd::Close(done_tx)).await.is_ok() {
             let _ = done_rx.await;
         }
+    }
+}
+
+fn file_transcription_timeout_ms(duration_seconds: Option<f64>) -> u32 {
+    let raw_ms = duration_seconds
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map(|d| d * 1000.0 + 30_000.0)
+        .unwrap_or(60_000.0);
+    raw_ms.clamp(60_000.0, 300_000.0).round() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_transcription_timeout_ms;
+
+    #[test]
+    fn file_transcription_timeout_scales_with_duration_and_clamps() {
+        assert_eq!(file_transcription_timeout_ms(None), 60_000);
+        assert_eq!(file_transcription_timeout_ms(Some(0.0)), 60_000);
+        assert_eq!(file_transcription_timeout_ms(Some(f64::NAN)), 60_000);
+        assert_eq!(file_transcription_timeout_ms(Some(10.0)), 60_000);
+        assert_eq!(file_transcription_timeout_ms(Some(90.0)), 120_000);
+        assert_eq!(file_transcription_timeout_ms(Some(500.0)), 300_000);
     }
 }
