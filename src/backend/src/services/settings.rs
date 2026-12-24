@@ -46,12 +46,16 @@ impl SettingsService {
                 .map_err(|e| RpcError::new(ErrorCode::ValidationError, e.to_string()))?;
             let bytes = serde_json::to_vec_pretty(&next)
                 .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
-            atomic_write_private(&self.paths.settings_path, &bytes).map_err(|e| {
-                RpcError::new(
-                    ErrorCode::StorageError,
-                    format!("Failed saving settings: {e}"),
-                )
-            })?;
+            let path = self.paths.settings_path.clone();
+            tokio::task::spawn_blocking(move || atomic_write_private(&path, &bytes))
+                .await
+                .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?
+                .map_err(|e| {
+                    RpcError::new(
+                        ErrorCode::StorageError,
+                        format!("Failed saving settings: {e}"),
+                    )
+                })?;
             *guard = next.clone();
             next
         };

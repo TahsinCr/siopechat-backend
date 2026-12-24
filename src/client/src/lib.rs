@@ -259,6 +259,10 @@ impl SiopeClient {
                     Err(_) => break,
                 }
             }
+            s_bg.lock().await.clear();
+            es_bg.lock().await.clear();
+            a_bg.lock().await.clear();
+            ea_bg.lock().await.clear();
             for (_, tx) in p_bg.lock().await.drain() {
                 let _ = tx.send(Err(RpcError::new(
                     ErrorCode::DaemonUnavailable,
@@ -300,7 +304,6 @@ impl SiopeClient {
     ) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
         let frame = ClientFrame::Request(RpcRequest {
             id,
             method: method.to_owned(),
@@ -310,6 +313,7 @@ impl SiopeClient {
         let mut buf = BytesMut::new();
         encode_json_frame(&frame, &mut buf)
             .map_err(|e| RpcError::new(ErrorCode::ProtocolError, e.to_string()))?;
+        self.pending.lock().await.insert(id, tx);
         if self.out_tx.send(buf.freeze()).await.is_err() {
             self.pending.lock().await.remove(&id);
             return Err(RpcError::new(

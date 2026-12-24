@@ -10,8 +10,9 @@ use siopechat_protocol::{
     ErrorCode, ExportFormat, FrameKind, Method, MisfirePolicy, RawCookie, RpcError, RpcRequest,
     RpcResponse, ScheduleKind, SearchScope, ServerFrame, ServerHello, PROTOCOL_VERSION, VERSION,
 };
+use siopechat_protocol::{StreamChunk, StreamEventKind, StreamUpdate};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::autostart;
 use crate::lifecycle::Lifecycle;
@@ -35,6 +36,7 @@ where
         let _ = writer.shutdown().await;
     });
 
+    let (connected, disconnected) = tokio::sync::watch::channel(());
     let mut read_buf = BytesMut::with_capacity(8192);
     let mut handshake_done = false;
     let mut event_sub_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -216,8 +218,13 @@ where
                             let eng = Arc::clone(&engine);
                             let lc = Arc::clone(&lifecycle);
                             let tx = out_tx.clone();
+                            let guard = lc.track_request();
+                            let disconnected = disconnected.clone();
                             tokio::spawn(async move {
-                                if let Some(resp) = dispatch_rpc(req, eng, lc, tx.clone()).await {
+                                let _guard = guard;
+                                if let Some(resp) =
+                                    dispatch_rpc(req, eng, lc, tx.clone(), disconnected).await
+                                {
                                     let _ = send_frame(&tx, &ServerFrame::Response(resp)).await;
                                 }
                             });
@@ -240,6 +247,7 @@ where
     if let Some(t) = event_sub_task.take() {
         t.abort();
     }
+    drop(connected);
     drop(out_tx);
     let _ = writer_task.await;
     lifecycle.client_disconnected();
@@ -275,11 +283,53 @@ fn to_val<T: serde::Serialize>(v: T) -> Result<Value, RpcError> {
     serde_json::to_value(v).map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))
 }
 
+async fn forward_stream(
+    tx: mpsc::Sender<bytes::Bytes>,
+    stream_id: u64,
+    mut seq: u64,
+    replay: Vec<StreamChunk>,
+    mut rx: broadcast::Receiver<StreamChunk>,
+) {
+    let mut replay = replay.into_iter();
+    loop {
+        let chunk = if let Some(chunk) = replay.next() {
+            chunk
+        } else {
+            match rx.recv().await {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    let mut update = StreamUpdate::simple(StreamEventKind::Error, "");
+                    update.error = Some(format!("Stream interrupted: {error}"));
+                    update
+                        .metadata
+                        .insert("error_code".into(), json!("stream_interrupted"));
+                    StreamChunk {
+                        stream_id,
+                        seq: seq.saturating_add(1),
+                        update,
+                        done: true,
+                    }
+                }
+            }
+        };
+        seq = chunk.seq;
+        let done = chunk.done;
+        if send_frame(&tx, &ServerFrame::Stream(Box::new(chunk)))
+            .await
+            .is_err()
+            || done
+        {
+            break;
+        }
+    }
+}
+
 async fn dispatch_rpc(
     req: RpcRequest,
     engine: Arc<SiopeEngine>,
     lifecycle: Arc<Lifecycle>,
     out_tx: mpsc::Sender<bytes::Bytes>,
+    mut disconnected: tokio::sync::watch::Receiver<()>,
 ) -> Option<RpcResponse> {
     let p = &req.params;
     let res: Result<Value, RpcError> = match req.method.as_str() {
@@ -637,26 +687,10 @@ async fn dispatch_rpc(
                             )
                             .await
                         {
-                            Ok((stream_id, mut rx)) => {
-                                let tx = out_tx.clone();
-                                let resp =
-                                    RpcResponse::ok(req.id, json!({ "stream_id": stream_id }));
-                                // Guarantee Response(stream_id) enters the FIFO wire BEFORE the first Stream chunk.
-                                let _ = send_frame(&tx, &ServerFrame::Response(resp)).await;
-                                tokio::spawn(async move {
-                                    while let Ok(chunk) = rx.recv().await {
-                                        let done = chunk.done;
-                                        if send_frame(&tx, &ServerFrame::Stream(Box::new(chunk)))
-                                            .await
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                        if done {
-                                            break;
-                                        }
-                                    }
-                                });
+                            Ok((stream_id, rx)) => {
+                                let resp = RpcResponse::ok(req.id, json!({"stream_id":stream_id}));
+                                let _ = send_frame(&out_tx, &ServerFrame::Response(resp)).await;
+                                tokio::spawn(forward_stream(out_tx, stream_id, 0, Vec::new(), rx));
                                 return None;
                             }
                             Err(e) => Err(e),
@@ -670,33 +704,10 @@ async fn dispatch_rpc(
             let sid = p.get("stream_id").and_then(Value::as_u64).unwrap_or(0);
             let last_seq = p.get("last_seq").and_then(Value::as_u64).unwrap_or(0);
             match engine.messages.subscribe(sid, last_seq).await {
-                Ok((replay, mut rx)) => {
-                    let tx = out_tx.clone();
-                    let resp =
-                        RpcResponse::ok(req.id, json!({ "stream_id": sid, "subscribed": true }));
-                    let _ = send_frame(&tx, &ServerFrame::Response(resp)).await;
-                    tokio::spawn(async move {
-                        for c in replay {
-                            let done = c.done;
-                            if send_frame(&tx, &ServerFrame::Stream(Box::new(c)))
-                                .await
-                                .is_err()
-                                || done
-                            {
-                                return;
-                            }
-                        }
-                        while let Ok(chunk) = rx.recv().await {
-                            let done = chunk.done;
-                            if send_frame(&tx, &ServerFrame::Stream(Box::new(chunk)))
-                                .await
-                                .is_err()
-                                || done
-                            {
-                                break;
-                            }
-                        }
-                    });
+                Ok((replay, rx)) => {
+                    let resp = RpcResponse::ok(req.id, json!({"stream_id":sid,"subscribed":true}));
+                    let _ = send_frame(&out_tx, &ServerFrame::Response(resp)).await;
+                    tokio::spawn(forward_stream(out_tx, sid, last_seq, replay, rx));
                     return None;
                 }
                 Err(e) => Err(e),
@@ -802,7 +813,14 @@ async fn dispatch_rpc(
                         let resp = RpcResponse::ok(req.id, json!({ "stream_id": stream_id }));
                         let _ = send_frame(&tx, &ServerFrame::Response(resp)).await;
                         tokio::spawn(async move {
-                            while let Some(event) = rx.recv().await {
+                            loop {
+                                let event = tokio::select! {
+                                    event = rx.recv() => match event {
+                                        Some(event) => event,
+                                        None => break,
+                                    },
+                                    _ = disconnected.changed() => break,
+                                };
                                 let done = event.is_final;
                                 if send_frame(
                                     &tx,
@@ -819,6 +837,7 @@ async fn dispatch_rpc(
                                     break;
                                 }
                             }
+                            let _ = engine.audio.cancel_session(stream_id).await;
                         });
                         return None;
                     }

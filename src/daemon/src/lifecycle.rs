@@ -11,16 +11,37 @@ use crate::upgrade::VerifiedCandidate;
 pub struct Lifecycle {
     state: Mutex<DaemonState>,
     connected_clients: AtomicUsize,
+    requests: AtomicUsize,
     pending_upgrade: Mutex<Option<VerifiedCandidate>>,
     notify: Notify,
     events: broadcast::Sender<BroadcastEvent>,
 }
 
+pub struct RequestGuard(Arc<Lifecycle>);
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        if self.0.requests.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.wake();
+        }
+    }
+}
+
 impl Lifecycle {
+    pub fn track_request(self: &Arc<Self>) -> RequestGuard {
+        self.requests.fetch_add(1, Ordering::AcqRel);
+        RequestGuard(Arc::clone(self))
+    }
+
+    pub fn has_pending_requests(&self) -> bool {
+        self.requests.load(Ordering::Acquire) != 0
+    }
+
     pub fn new(events: broadcast::Sender<BroadcastEvent>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(DaemonState::Starting),
             connected_clients: AtomicUsize::new(0),
+            requests: AtomicUsize::new(0),
             pending_upgrade: Mutex::new(None),
             notify: Notify::new(),
             events,

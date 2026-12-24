@@ -435,7 +435,7 @@ async fn run_serve(args: CliArgs) {
         let clients = lifecycle.client_count();
         let jobs = engine.active_jobs().await;
 
-        if lifecycle.has_pending_upgrade().await && jobs == 0 {
+        if lifecycle.has_pending_upgrade().await && jobs == 0 && !lifecycle.has_pending_requests() {
             replacement = lifecycle.take_pending_upgrade().await;
             lifecycle.set_state(DaemonState::Upgrading).await;
             shutdown.notify_waiters();
