@@ -139,6 +139,9 @@ async fn account_dedupe_cookie_file_disabled_guard_and_model_cache() {
         .list(&acc.key, false, false, false)
         .await
         .is_err());
+    let failed = engine.sync_account(&acc.key).await;
+    assert_eq!(failed.errors.len(), 3);
+    assert_eq!(failed.errors["chats"], ErrorCode::NotFound);
     let import = || {
         engine.accounts.import_cookies(
             "chatgpt",
@@ -152,5 +155,87 @@ async fn account_dedupe_cookie_file_disabled_guard_and_model_cache() {
     };
     let (first, second) = tokio::join!(import(), import());
     assert_eq!(first.unwrap().key, second.unwrap().key);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn cold_accounts_list_matches_webai_capability_names() {
+    let (_dir, engine, _state) = open_fake_engine().await;
+    for provider in ["chatgpt", "claude", "gemini", "grok"] {
+        engine
+            .accounts
+            .import_cookies(
+                provider,
+                Some(provider),
+                vec![sample_cookie(&format!("tok-{provider}"))],
+                Some("cookies"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // List before opening any provider session so AccountService::enrich uses cold defaults.
+    let listed = engine.accounts.list().await.unwrap();
+    let by_provider: std::collections::HashMap<_, _> = listed
+        .into_iter()
+        .map(|a| (a.provider, a.capabilities))
+        .collect();
+
+    for provider in ["chatgpt", "claude", "gemini", "grok"] {
+        let caps = &by_provider[provider];
+        for req in [
+            "chat",
+            "temporary",
+            "history",
+            "rename",
+            "delete",
+            "auth",
+            "attachments",
+            "resources",
+            "projects",
+            "project_create",
+            "project_update",
+            "project_delete",
+            "models",
+            "message_edit",
+            "message_retry",
+            "web_search",
+            "transcribe",
+            "temporary_multi_turn",
+        ] {
+            assert!(
+                caps.iter().any(|c| c == req),
+                "{provider} missing cold capability {req}"
+            );
+        }
+        assert!(
+            !caps
+                .iter()
+                .any(|c| c == "streaming" || c == "move_to_project"),
+            "{provider} contains stale capability names: {caps:?}"
+        );
+    }
+
+    assert!(by_provider["chatgpt"]
+        .iter()
+        .any(|c| c == "project_membership"));
+    assert!(by_provider["claude"]
+        .iter()
+        .any(|c| c == "project_membership"));
+    assert!(by_provider["grok"]
+        .iter()
+        .any(|c| c == "project_membership"));
+    assert!(!by_provider["gemini"]
+        .iter()
+        .any(|c| c == "project_membership"));
+
+    assert!(by_provider["chatgpt"].iter().any(|c| c == "effort"));
+    assert!(by_provider["claude"].iter().any(|c| c == "effort"));
+    assert!(by_provider["gemini"].iter().any(|c| c == "effort"));
+    assert!(!by_provider["grok"].iter().any(|c| c == "effort"));
+
     engine.shutdown().await;
 }

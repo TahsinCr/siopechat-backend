@@ -9,7 +9,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use siopechat_protocol::{
     AccountInfo, BroadcastEvent, BrowserAuthError, BrowserAuthReport, BrowserProfileInfo,
-    ErrorCode, EventNames, RawCookie, RpcError, VerifyAccountResult,
+    ChatSummary, ErrorCode, EventNames, RawCookie, RpcError, VerifyAccountResult,
 };
 use tokio::sync::{broadcast, RwLock};
 
@@ -21,7 +21,13 @@ use crate::provider::{
 };
 use crate::storage::StorageActor;
 
+pub(super) struct TemporaryChat {
+    pub summary: ChatSummary,
+    pub next_ordinal: i64,
+}
+
 pub struct AccountsService {
+    pub(super) temporary: tokio::sync::Mutex<HashMap<String, TemporaryChat>>,
     db: StorageActor,
     secrets: SecretBox,
     backend: Arc<dyn ProviderBackend>,
@@ -46,6 +52,7 @@ impl AccountsService {
             secrets,
             backend,
             events,
+            temporary: Default::default(),
             credentials_revision: AtomicU64::new(0),
             imports: tokio::sync::Mutex::new(()),
             session_locks: KeyedLocks::new(),
@@ -57,12 +64,22 @@ impl AccountsService {
 
     fn default_capabilities_for(provider: &str) -> Vec<String> {
         let base = [
-            "streaming",
+            "chat",
+            "temporary",
+            "history",
+            "rename",
+            "delete",
+            "auth",
             "attachments",
-            "web_search",
+            "resources",
+            "projects",
+            "project_create",
+            "project_update",
+            "project_delete",
+            "models",
             "message_edit",
             "message_retry",
-            "projects",
+            "web_search",
             "transcribe",
             "temporary_multi_turn",
         ];
@@ -71,28 +88,33 @@ impl AccountsService {
             "chatgpt" => {
                 caps.extend(
                     [
+                        "project_membership",
+                        "effort",
+                        "chat_branch",
                         "image_generation",
                         "deep_research",
-                        "chat_branch",
-                        "move_to_project",
                     ]
                     .into_iter()
                     .map(str::to_owned),
                 );
             }
             "claude" => {
-                caps.push("move_to_project".to_owned());
+                caps.extend(
+                    ["project_membership", "effort"]
+                        .into_iter()
+                        .map(str::to_owned),
+                );
             }
             "gemini" => {
                 caps.extend(
-                    ["image_generation", "deep_research", "chat_branch"]
+                    ["effort", "chat_branch", "image_generation", "deep_research"]
                         .into_iter()
                         .map(str::to_owned),
                 );
             }
             "grok" => {
                 caps.extend(
-                    ["image_generation", "move_to_project"]
+                    ["project_membership", "image_generation"]
                         .into_iter()
                         .map(str::to_owned),
                 );
@@ -852,6 +874,20 @@ impl AccountsService {
         }
     }
 
+    pub(super) async fn register_temporary(&self, summary: ChatSummary) -> Result<(), RpcError> {
+        let lock = self.session_locks.get(&summary.account_key).await;
+        let _guard = lock.lock().await;
+        self.get(&summary.account_key).await?;
+        self.temporary.lock().await.insert(
+            summary.id.clone(),
+            TemporaryChat {
+                summary,
+                next_ordinal: 0,
+            },
+        );
+        Ok(())
+    }
+
     pub async fn remove(&self, key: &str) -> Result<(), RpcError> {
         let lock = self.session_locks.get(key).await;
         let _guard = lock.lock().await;
@@ -863,6 +899,10 @@ impl AccountsService {
             .query(move |conn| conn.execute("DELETE FROM accounts WHERE key = ?1", params![k]))
             .await?;
         self.credentials_revision.fetch_add(1, Ordering::Release);
+        self.temporary
+            .lock()
+            .await
+            .retain(|_, chat| chat.summary.account_key != key);
         let _ = self.events.send(
             BroadcastEvent::new(EventNames::ACCOUNT_REMOVED, now_unix()).with_data(
                 json!({ "account_key": key })

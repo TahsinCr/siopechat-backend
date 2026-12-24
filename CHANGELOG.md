@@ -9,6 +9,19 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Fixed
+
+- Retain local chat IDs and history when matching remote catalogs. Reject incomplete pagination, cross-chat writes and invalid edits. Keep edit truncation and history replacement transactional.
+- Reserve download and export destinations exclusively, handle Windows device names and bound preview reads. Filter message windows in SQLite.
+- Honor IANA time zones and DST for cron jobs, prevent duplicate claims and release one-shot temporary chat state.
+- Invalidate stale chat and model cache entries, enforce disk TTL and serialize account imports and session initialization.
+- Deliver events independently to Python subscribers, detach RPC exception tracebacks on Python 3.10 and clean up disconnected streams and audio.
+- Align portable root selection, refresh the Python lockfile and check out companion sources for packaging.
+
+### Changed
+
+- Sync results include optional per-service error codes. A stream reports storage failures and replay gaps explicitly.
+
 ## [2.0.0] - 2026-12-24
 
 ### Added
@@ -50,6 +63,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Documented the upstream Gemini web transport trade-offs (non-browser `StreamGenerate`/`batchexecute` retained due to newer `BotGuard`/`WAA` browser verification, no headless browser/bypass, occasional slower persistent turns and `code=1097` cookie-rotation errors) across `README.md`, `README-TR.md`, and `README-RU.md`.
 - Cleared dangling `chats.project_id` on project deletion/pruning, ignored remote `NotFound` and emitted `PROJECT_UPDATED` (`action: "deleted"`) in `projects.delete`, cleared `accounts.active_chat_id` on chat deletion/pruning, and evicted pruned chat IDs from `ChatsService::lru` (`src/backend/src/services/{projects,chats}.rs`).
 - Rewrote Windows `_WindowsNamedPipe` to use full-duplex `FILE_FLAG_OVERLAPPED` I/O with explicit 64-bit-safe `ctypes` signatures, reusable `OVERLAPPED`/event/64 KiB read buffers, single-hop `read_frame()` reads, `CancelIoEx`-synchronized `close()`, `WAIT` retry on `ERROR_PIPE_BUSY`, and `CREATE_NO_WINDOW` daemon spawning (`bindings/python/siopechat_backend/_transport.py`), hardened Windows Named Pipe server binding with `.reject_remote_clients(true)` (`src/daemon/src/main.rs`), XML-escaped macOS LaunchAgent plist paths (`src/daemon/src/autostart.rs`), and added `test_real_daemon_full_duplex_ipc` covering real daemon IPC across Linux, macOS, and Windows (`bindings/python/tests/test_transport_protocol.py`).
+- Aligned `AccountService::default_capabilities_for` with `webai.rs` capability names across all four providers (`src/backend/src/services/accounts.rs`), replacing obsolete `streaming`/`move_to_project` entries and restoring missing cold-start capabilities (`chat`, `temporary`, `history`, `rename`, `delete`, `auth`, `resources`, `project_create`, `project_update`, `project_delete`, `project_membership`, `models`, `effort`) so cold `accounts.list()` responses no longer hide `/chat-delete` and other capability-gated TUI commands. Covered by `cold_accounts_list_matches_webai_capability_names` (`tests/accounts_models.rs`).
 
 ## [1.4.3] - 2026-12-20
 
