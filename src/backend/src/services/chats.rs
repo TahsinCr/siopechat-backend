@@ -665,7 +665,7 @@ impl ChatsService {
         let sess = self.accounts.session_for(account_key).await?;
         let remote = sess.list_chats(100).await?;
         let ak = account_key.to_owned();
-        let changed = self
+        let (changed, pruned_ids) = self
             .db
             .query(move |conn| {
                 let mut existing: std::collections::HashMap<String, (String, Option<String>)> =
@@ -724,14 +724,24 @@ impl ChatsService {
                     }
                     ids
                 };
-                for id in stale {
+                for id in &stale {
+                    tx.execute(
+                        "UPDATE accounts SET active_chat_id = NULL WHERE active_chat_id = ?1",
+                        params![id],
+                    )?;
                     tx.execute("DELETE FROM chats WHERE id = ?1", params![id])?;
                     changed = true;
                 }
                 tx.commit()?;
-                Ok(changed)
+                Ok((changed, stale))
             })
             .await?;
+        if !pruned_ids.is_empty() {
+            let mut lru = self.lru.lock().await;
+            for id in &pruned_ids {
+                lru.remove(id);
+            }
+        }
         if changed {
             let _ = self.events.send(
                 BroadcastEvent::new(EventNames::CHAT_SYNCED, now_unix()).with_data(
@@ -801,7 +811,16 @@ impl ChatsService {
         }
         let cid = chat_id.to_owned();
         self.db
-            .query(move |conn| conn.execute("DELETE FROM chats WHERE id = ?1", params![cid]))
+            .query(move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "UPDATE accounts SET active_chat_id = NULL WHERE active_chat_id = ?1",
+                    params![cid],
+                )?;
+                tx.execute("DELETE FROM chats WHERE id = ?1", params![cid])?;
+                tx.commit()?;
+                Ok(())
+            })
             .await?;
         self.lru.lock().await.remove(&chat_id.to_owned());
         let _ = self.events.send(

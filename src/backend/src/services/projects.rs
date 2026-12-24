@@ -143,6 +143,10 @@ impl ProjectsService {
                     ids
                 };
                 for id in stale {
+                    tx.execute(
+                        "UPDATE chats SET project_id = NULL WHERE project_id = ?1",
+                        params![id],
+                    )?;
                     tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
                 }
                 tx.commit()?;
@@ -241,12 +245,33 @@ impl ProjectsService {
         let proj = self.get(project_id).await?;
         if let Some(rid) = &proj.remote_id {
             let sess = self.accounts.session_for(&proj.account_key).await?;
-            sess.delete_project(rid).await?;
+            if let Err(err) = sess.delete_project(rid).await {
+                if err.code != ErrorCode::NotFound {
+                    return Err(err);
+                }
+            }
         }
         let pid = project_id.to_owned();
         self.db
-            .query(move |conn| conn.execute("DELETE FROM projects WHERE id = ?1", params![pid]))
+            .query(move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "UPDATE chats SET project_id = NULL WHERE project_id = ?1",
+                    params![pid],
+                )?;
+                tx.execute("DELETE FROM projects WHERE id = ?1", params![pid])?;
+                tx.commit()?;
+                Ok(())
+            })
             .await?;
+        let _ = self.events.send(
+            BroadcastEvent::new(EventNames::PROJECT_UPDATED, now_unix()).with_data(
+                json!({ "project_id": project_id, "action": "deleted" })
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+        );
         Ok(())
     }
 
