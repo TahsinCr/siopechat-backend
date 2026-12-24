@@ -366,6 +366,48 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
             await tr.close()
         self.assertEqual(states[-1], "disconnected")
 
+    async def test_real_daemon_full_duplex_ipc(self) -> None:
+        """Smoke-test real siopechat-daemon IPC (UDS on POSIX, OVERLAPPED Named Pipe on Windows)."""
+        from siopechat_backend._daemon_bin import find_daemon_binary
+
+        try:
+            daemon_bin = find_daemon_binary()
+        except FileNotFoundError:
+            self.skipTest("siopechat-daemon binary not built")
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp) / "siopechat"
+            pid = 0
+            try:
+                async with SiopeBackend.open(
+                    root,
+                    client_name="ipc-smoke",
+                    daemon_bin=daemon_bin,
+                    mock=True,
+                    auto_spawn=True,
+                    retry_timeout_seconds=10.0,
+                ) as backend:
+                    await backend.subscribe_events()
+                    # Fire concurrent RPCs while the reader loop actively awaits replies/events.
+                    results = await asyncio.gather(
+                        *(backend.status() for _ in range(8)),
+                        backend.accounts.list(),
+                        backend.settings.get(),
+                    )
+                    self.assertEqual(len(results), 10)
+                    pid = int(results[0]["pid"])
+                    self.assertGreater(pid, 0)
+            finally:
+                if pid > 0:
+                    import os
+                    import signal
+
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    await asyncio.sleep(0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

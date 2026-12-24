@@ -36,6 +36,22 @@ pub fn uninstall() -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
 pub fn install(exe_path: &Path) -> std::io::Result<String> {
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
@@ -43,6 +59,7 @@ pub fn install(exe_path: &Path) -> std::io::Result<String> {
     let agents_dir = home.join("Library/LaunchAgents");
     std::fs::create_dir_all(&agents_dir)?;
     let plist_path = agents_dir.join("com.siopechat.daemon.plist");
+    let escaped_exe = xml_escape(&exe_path.to_string_lossy());
     let content = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -54,7 +71,7 @@ pub fn install(exe_path: &Path) -> std::io::Result<String> {
 </dict>
 </plist>
 "#,
-        exe_path.display()
+        escaped_exe
     );
     std::fs::write(&plist_path, content)?;
     Ok(plist_path.to_string_lossy().into_owned())

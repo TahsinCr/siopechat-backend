@@ -382,6 +382,7 @@ async fn run_serve(args: CliArgs) {
             loop {
                 let server = match ServerOptions::new()
                     .first_pipe_instance(first)
+                    .reject_remote_clients(true)
                     .create(&pipe_name)
                 {
                     Ok(s) => s,

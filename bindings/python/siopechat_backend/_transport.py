@@ -39,81 +39,284 @@ def windows_pipe_name(home_dir: Path) -> str:
 
 
 class _WindowsNamedPipe:
-    """Zero-dependency Windows Named Pipe handle backed by `CreateFileW`/`ReadFile`/`WriteFile`."""
+    """Zero-dependency full-duplex Windows Named Pipe using OVERLAPPED I/O."""
 
     def __init__(self, pipe_name: str) -> None:
         import ctypes
         from ctypes import wintypes
 
+        class _Overlapped(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_void_p),
+                ("InternalHigh", ctypes.c_void_p),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            ]
+
         self._ctypes = ctypes
-        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._wintypes = wintypes
+        self._overlapped_cls = _Overlapped
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+        k32.WaitNamedPipeW.restype = wintypes.BOOL
+        k32.CreateEventW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.BOOL,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        ]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.ResetEvent.argtypes = [wintypes.HANDLE]
+        k32.ResetEvent.restype = wintypes.BOOL
+        k32.ReadFile.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(_Overlapped),
+        ]
+        k32.ReadFile.restype = wintypes.BOOL
+        k32.WriteFile.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(_Overlapped),
+        ]
+        k32.WriteFile.restype = wintypes.BOOL
+        k32.GetOverlappedResult.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_Overlapped),
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.BOOL,
+        ]
+        k32.GetOverlappedResult.restype = wintypes.BOOL
+        k32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Overlapped)]
+        k32.CancelIoEx.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        self._kernel32 = k32
+
         generic_rw = 0x80000000 | 0x40000000
         open_existing = 3
+        file_flag_overlapped = 0x40000000
+        error_pipe_busy = 231
         invalid_handle = wintypes.HANDLE(-1).value
 
-        handle = self._kernel32.CreateFileW(
-            pipe_name,
-            generic_rw,
-            0,
-            None,
-            open_existing,
-            0,
-            None,
+        handle = k32.CreateFileW(
+            pipe_name, generic_rw, 0, None, open_existing, file_flag_overlapped, None
         )
-        if handle == invalid_handle or handle == 0:
+        if handle == invalid_handle or not handle:
             err = ctypes.get_last_error()
-            raise OSError(err, f"Failed to open named pipe {pipe_name}: winerror {err}")
+            if err == error_pipe_busy and k32.WaitNamedPipeW(pipe_name, 1000):
+                handle = k32.CreateFileW(
+                    pipe_name, generic_rw, 0, None, open_existing, file_flag_overlapped, None
+                )
+            if handle == invalid_handle or not handle:
+                err = ctypes.get_last_error()
+                raise OSError(err, f"Failed to open named pipe {pipe_name}: winerror {err}")
+
+        read_ev = k32.CreateEventW(None, True, False, None)
+        write_ev = k32.CreateEventW(None, True, False, None)
+        if not read_ev or not write_ev:
+            err = ctypes.get_last_error()
+            if read_ev:
+                k32.CloseHandle(read_ev)
+            if write_ev:
+                k32.CloseHandle(write_ev)
+            k32.CloseHandle(handle)
+            raise OSError(err, f"Failed to create overlapped pipe events: winerror {err}")
+
         self._handle = handle
-        self._closed = False
+        self._read_event = read_ev
+        self._write_event = write_ev
+        self._read_ov = _Overlapped()
+        self._write_ov = _Overlapped()
+        self._read_buf = ctypes.create_string_buffer(65536)
+        self._state_mu = threading.Lock()
+        self._state_cv = threading.Condition(self._state_mu)
         self._write_lock = threading.Lock()
+        self._closed = False
+        self._handles_closed = False
+        self._inflight = 0
+
+    def _enter_io(self) -> bool:
+        with self._state_mu:
+            if self._closed:
+                return False
+            self._inflight += 1
+            return True
+
+    def _leave_io(self) -> None:
+        with self._state_cv:
+            self._inflight -= 1
+            if self._inflight == 0:
+                self._state_cv.notify_all()
+
+    def _read_exact_locked(self, n: int) -> bytes:
+        error_io_pending = 997
+        error_broken_pipe = 109
+        error_pipe_not_connected = 233
+        error_operation_aborted = 995
+        eof_errors = (error_broken_pipe, error_pipe_not_connected, error_operation_aborted)
+
+        if n == 0:
+            return b""
+        if len(self._read_buf) < n:
+            self._read_buf = self._ctypes.create_string_buffer(max(n, len(self._read_buf) * 2))
+
+        ctypes = self._ctypes
+        k32 = self._kernel32
+        ov = self._read_ov
+        buf_addr = ctypes.addressof(self._read_buf)
+        got = 0
+        while got < n:
+            with self._state_mu:
+                if self._closed:
+                    return b""
+            k32.ResetEvent(self._read_event)
+            ov.Internal = None
+            ov.InternalHigh = None
+            ov.Offset = 0
+            ov.OffsetHigh = 0
+            ov.hEvent = self._read_event
+            read = self._wintypes.DWORD(0)
+            ok = k32.ReadFile(
+                self._handle,
+                ctypes.c_void_p(buf_addr + got),
+                n - got,
+                ctypes.byref(read),
+                ctypes.byref(ov),
+            )
+            if not ok:
+                err = ctypes.get_last_error()
+                if err == error_io_pending:
+                    if not k32.GetOverlappedResult(
+                        self._handle, ctypes.byref(ov), ctypes.byref(read), True
+                    ):
+                        err = ctypes.get_last_error()
+                        if err in eof_errors or self._closed:
+                            return b""
+                        raise OSError(err, f"Read from named pipe failed: winerror {err}")
+                elif err in eof_errors or self._closed:
+                    return b""
+                else:
+                    raise OSError(err, f"Read from named pipe failed: winerror {err}")
+            if read.value == 0:
+                return b""
+            got += read.value
+        return ctypes.string_at(buf_addr, n)
 
     def read_exact(self, n: int) -> bytes:
-        if self._closed:
+        if not self._enter_io():
             return b""
-        buf = bytearray()
-        while len(buf) < n:
-            remaining = n - len(buf)
-            chunk = self._ctypes.create_string_buffer(remaining)
-            read = self._ctypes.c_uint32(0)
-            ok = self._kernel32.ReadFile(
-                self._handle,
-                chunk,
-                remaining,
-                self._ctypes.byref(read),
-                None,
-            )
-            if not ok or read.value == 0:
-                if not buf:
-                    return b""
-                raise OSError(self._ctypes.get_last_error(), "Incomplete read from named pipe")
-            buf.extend(chunk.raw[: read.value])
-        return bytes(buf)
+        try:
+            return self._read_exact_locked(n)
+        finally:
+            self._leave_io()
+
+    def read_frame(self, max_frame_len: int) -> tuple[int, bytes] | None:
+        if not self._enter_io():
+            return None
+        try:
+            hdr = self._read_exact_locked(5)
+            if not hdr:
+                return None
+            declared_len, kind = struct.unpack("<IB", hdr)
+            if declared_len < 1 or declared_len > max_frame_len:
+                raise BackendError(f"Invalid frame length: {declared_len}", code="protocol_error")
+            payload = self._read_exact_locked(declared_len - 1)
+            if len(payload) != declared_len - 1:
+                return None
+            return kind, payload
+        finally:
+            self._leave_io()
 
     def write_all(self, data: bytes) -> None:
+        error_io_pending = 997
+        ctypes = self._ctypes
+        k32 = self._kernel32
         with self._write_lock:
-            if self._closed:
+            if not self._enter_io():
                 raise OSError("Named pipe is closed")
-            view = memoryview(data)
-            offset = 0
-            while offset < len(view):
-                written = self._ctypes.c_uint32(0)
-                part = view[offset:].tobytes()
-                ok = self._kernel32.WriteFile(
-                    self._handle,
-                    part,
-                    len(part),
-                    self._ctypes.byref(written),
-                    None,
-                )
-                if not ok:
-                    err = self._ctypes.get_last_error()
-                    raise OSError(err, f"Failed to write to named pipe: winerror {err}")
-                offset += written.value
+            try:
+                total = len(data)
+                if total == 0:
+                    return
+                buf = (ctypes.c_char * total).from_buffer_copy(data)
+                buf_addr = ctypes.addressof(buf)
+                ov = self._write_ov
+                offset = 0
+                while offset < total:
+                    with self._state_mu:
+                        if self._closed:
+                            raise OSError("Named pipe is closed")
+                    k32.ResetEvent(self._write_event)
+                    ov.Internal = None
+                    ov.InternalHigh = None
+                    ov.Offset = 0
+                    ov.OffsetHigh = 0
+                    ov.hEvent = self._write_event
+                    written = self._wintypes.DWORD(0)
+                    ok = k32.WriteFile(
+                        self._handle,
+                        ctypes.c_void_p(buf_addr + offset),
+                        total - offset,
+                        ctypes.byref(written),
+                        ctypes.byref(ov),
+                    )
+                    if not ok:
+                        err = ctypes.get_last_error()
+                        if err == error_io_pending:
+                            if not k32.GetOverlappedResult(
+                                self._handle, ctypes.byref(ov), ctypes.byref(written), True
+                            ):
+                                err = ctypes.get_last_error()
+                                raise OSError(err, f"Write to named pipe failed: winerror {err}")
+                        else:
+                            raise OSError(err, f"Write to named pipe failed: winerror {err}")
+                    if written.value == 0:
+                        raise OSError("Named pipe write made no progress")
+                    offset += written.value
+            finally:
+                self._leave_io()
+
+    def request_close(self) -> None:
+        with self._state_mu:
+            if self._closed:
+                return
+            self._closed = True
+            self._kernel32.CancelIoEx(self._handle, None)
 
     def close(self) -> None:
-        if not self._closed:
+        with self._state_cv:
             self._closed = True
-            self._kernel32.CloseHandle(self._handle)
+            if self._handles_closed:
+                return
+            self._kernel32.CancelIoEx(self._handle, None)
+            while self._inflight > 0:
+                self._state_cv.wait(timeout=0.005)
+                if self._inflight > 0:
+                    self._kernel32.CancelIoEx(self._handle, None)
+            self._handles_closed = True
+            handle = self._handle
+            read_ev = self._read_event
+            write_ev = self._write_event
+        self._kernel32.CloseHandle(read_ev)
+        self._kernel32.CloseHandle(write_ev)
+        self._kernel32.CloseHandle(handle)
 
 
 class DaemonTransport:
@@ -229,9 +432,9 @@ class DaemonTransport:
             "stderr": subprocess.DEVNULL,
         }
         if os.name == "nt":
-            detached = 0x00000008  # DETACHED_PROCESS
             new_group = 0x00000200  # CREATE_NEW_PROCESS_GROUP
-            kwargs["creationflags"] = detached | new_group
+            no_window = 0x08000000  # CREATE_NO_WINDOW
+            kwargs["creationflags"] = new_group | no_window
         else:
             kwargs["start_new_session"] = True
         subprocess.Popen(cmd, **kwargs)
@@ -257,19 +460,9 @@ class DaemonTransport:
     async def _read_frame(self) -> tuple[int, bytes] | None:
         if self._pipe is not None:
             try:
-                hdr = await asyncio.to_thread(self._pipe.read_exact, 5)
+                return await asyncio.to_thread(self._pipe.read_frame, MAX_FRAME_LEN)
             except OSError:
                 return None
-            if not hdr:
-                return None
-            declared_len, kind = struct.unpack("<IB", hdr)
-            if declared_len < 1 or declared_len > MAX_FRAME_LEN:
-                raise BackendError(f"Invalid frame length: {declared_len}", code="protocol_error")
-            try:
-                payload = await asyncio.to_thread(self._pipe.read_exact, declared_len - 1)
-            except OSError:
-                return None
-            return kind, payload
         assert self._reader is not None
         try:
             hdr = await self._reader.readexactly(5)
@@ -489,6 +682,9 @@ class DaemonTransport:
     async def close(self) -> None:
         self._closing = True
         self._emit_state("disconnected")
+        pipe = self._pipe
+        if pipe is not None:
+            pipe.request_close()
         if self._reader_task is not None:
             self._reader_task.cancel()
             try:
@@ -496,8 +692,8 @@ class DaemonTransport:
             except asyncio.CancelledError:
                 pass
             self._reader_task = None
-        if self._pipe is not None:
-            self._pipe.close()
+        if pipe is not None:
+            await asyncio.to_thread(pipe.close)
             self._pipe = None
         if self._writer is not None:
             self._writer.close()
