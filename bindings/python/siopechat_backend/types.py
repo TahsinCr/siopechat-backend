@@ -194,10 +194,10 @@ class AppPaths:
         portable_root = os.environ.get("SIOPECHAT_PORTABLE_ROOT")
         if root is not None:
             home = Path(root).expanduser().resolve()
-        elif portable_flag and portable_root:
-            home = (Path(portable_root).expanduser().resolve() / ".siopechat").resolve()
         elif env_root:
             home = Path(env_root).expanduser().resolve()
+        elif portable_flag:
+            home = Path(portable_root or ".").expanduser().resolve() / ".siopechat"
         else:
             home = (Path.home() / ".siopechat").resolve()
         return cls(

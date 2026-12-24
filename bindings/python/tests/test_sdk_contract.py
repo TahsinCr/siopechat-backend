@@ -7,6 +7,7 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from siopechat_backend import (
     AccountAuthError,
@@ -24,10 +25,19 @@ from siopechat_backend import (
     ValidationError,
 )
 from siopechat_backend._transport import windows_pipe_name
-from siopechat_backend.types import raise_rpc_error
+from siopechat_backend.types import AppPaths, raise_rpc_error
 
 
 class PythonSdkContractTests(unittest.IsolatedAsyncioTestCase):
+    def test_portable_root_precedence(self) -> None:
+        with patch.dict("os.environ", {"SIOPECHAT_PORTABLE": "yes"}, clear=True):
+            self.assertEqual(AppPaths.resolve().home_dir, Path.cwd() / ".siopechat")
+            with patch.dict(
+                "os.environ", {"SIOPECHAT_HOME": "home", "SIOPECHAT_PORTABLE_ROOT": "portable"}
+            ):
+                self.assertEqual(AppPaths.resolve().home_dir, Path("home").resolve())
+                self.assertEqual(AppPaths.resolve("explicit").home_dir, Path("explicit").resolve())
+
     async def test_ipc_framing_events_audio_context_and_new_wrappers(self) -> None:
         states: list[str] = []
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:

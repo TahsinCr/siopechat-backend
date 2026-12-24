@@ -53,6 +53,21 @@ pub fn resolve_home(root: Option<&Path>) -> PathBuf {
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
         })
+        .or_else(|| {
+            let flag = std::env::var("SIOPECHAT_PORTABLE").ok()?;
+            if !matches!(
+                flag.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            ) {
+                return None;
+            }
+            let base = std::env::var_os("SIOPECHAT_PORTABLE_ROOT")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            Some(base.join(".siopechat"))
+        })
         .unwrap_or_else(|| {
             dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
