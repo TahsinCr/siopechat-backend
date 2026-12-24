@@ -13,6 +13,7 @@ base64.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 croner.workspace = true
 dirs.workspace = true
 iana-time-zone.workspace = true

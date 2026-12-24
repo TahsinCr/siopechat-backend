@@ -70,28 +70,36 @@ impl SchedulerService {
                     })?;
                 let base_utc =
                     DateTime::<Utc>::from_timestamp(after_unix as i64, 0).unwrap_or_else(Utc::now);
-                let tz_norm = timezone.map(|s| s.trim().to_ascii_lowercase());
-                let next_utc = if matches!(
-                    tz_norm.as_deref(),
-                    Some("utc") | Some("etc/utc") | Some("gmt")
-                ) {
-                    cron.find_next_occurrence(&base_utc, false).map_err(|e| {
+                let zone = match timezone.map(str::trim) {
+                    None | Some("") => None,
+                    Some(name)
+                        if ["UTC", "Etc/UTC", "GMT"]
+                            .iter()
+                            .any(|v| name.eq_ignore_ascii_case(v)) =>
+                    {
+                        Some(chrono_tz::UTC)
+                    }
+                    Some(name) => Some(name.parse::<chrono_tz::Tz>().map_err(|_| {
                         RpcError::new(
                             ErrorCode::ValidationError,
-                            format!("No future occurrence for cron '{expr}': {e}"),
+                            format!("Unknown time zone: {name}"),
                         )
-                    })?
-                } else {
-                    let base_local = base_utc.with_timezone(&Local);
-                    cron.find_next_occurrence(&base_local, false)
-                        .map_err(|e| {
-                            RpcError::new(
-                                ErrorCode::ValidationError,
-                                format!("No future occurrence for cron '{expr}': {e}"),
-                            )
-                        })?
-                        .with_timezone(&Utc)
+                    })?),
                 };
+                let next_utc = match zone {
+                    Some(zone) => cron
+                        .find_next_occurrence(&base_utc.with_timezone(&zone), false)
+                        .map(|dt| dt.with_timezone(&Utc)),
+                    None => cron
+                        .find_next_occurrence(&base_utc.with_timezone(&Local), false)
+                        .map(|dt| dt.with_timezone(&Utc)),
+                }
+                .map_err(|e| {
+                    RpcError::new(
+                        ErrorCode::ValidationError,
+                        format!("No future occurrence for cron '{expr}': {e}"),
+                    )
+                })?;
                 Ok(next_utc.timestamp_millis() as f64 / 1000.0)
             }
         }
@@ -281,7 +289,7 @@ impl SchedulerService {
                 Ok(())
             })
             .await?;
-        self.wake.notify_waiters();
+        self.wake.notify_one();
         let _ = self.events.send(
             BroadcastEvent::new(EventNames::SCHEDULE_UPDATED, now).with_data(
                 json!({ "id": rec.id, "action": "created" })
@@ -305,7 +313,7 @@ impl SchedulerService {
                 Ok(())
             })
             .await?;
-        self.wake.notify_waiters();
+        self.wake.notify_one();
         let rec = self.get(id).await?;
         let _ = self.events.send(
             BroadcastEvent::new(EventNames::SCHEDULE_UPDATED, now).with_data(
@@ -442,7 +450,7 @@ impl SchedulerService {
                 Ok(())
             })
             .await?;
-        self.wake.notify_waiters();
+        self.wake.notify_one();
         let _ = self.events.send(
             BroadcastEvent::new(EventNames::SCHEDULE_UPDATED, now).with_data(
                 json!({ "id": rec.id, "action": "updated" })
@@ -460,7 +468,7 @@ impl SchedulerService {
             .db
             .query(move |conn| conn.execute("DELETE FROM schedules WHERE id = ?1", params![key]))
             .await?;
-        self.wake.notify_waiters();
+        self.wake.notify_one();
         if n > 0 {
             let _ = self.events.send(
                 BroadcastEvent::new(EventNames::SCHEDULE_UPDATED, now_unix()).with_data(
@@ -498,7 +506,7 @@ impl SchedulerService {
         for rec in due {
             let lateness = now - rec.next_run_at_utc;
             let delayed = lateness > 120.0;
-            let should_fire = match rec.misfire_policy {
+            let mut should_fire = match rec.misfire_policy {
                 MisfirePolicy::Skip => !delayed,
                 MisfirePolicy::RunOnce => lateness <= RUN_ONCE_GRACE_SECONDS,
             };
@@ -517,49 +525,53 @@ impl SchedulerService {
                     },
                 ),
                 ScheduleKind::Cron => {
-                    let next_ts = Self::compute_next_run_utc_tz(
+                    match Self::compute_next_run_utc_tz(
                         ScheduleKind::Cron,
                         &rec.expr,
                         now,
                         Some(&rec.timezone),
-                    )
-                    .unwrap_or(now + 3600.0);
-                    (
-                        true,
-                        next_ts,
-                        if should_fire {
-                            if delayed {
+                    ) {
+                        Ok(next) => (
+                            true,
+                            next,
+                            if !should_fire {
+                                "skipped_misfire"
+                            } else if delayed {
                                 "fired_delayed"
                             } else {
                                 "fired"
-                            }
-                        } else {
-                            "skipped_misfire"
-                        },
-                    )
+                            },
+                        ),
+                        Err(_) => {
+                            should_fire = false;
+                            (false, rec.next_run_at_utc, "invalid_schedule")
+                        }
+                    }
                 }
             };
             let id_clone = rec.id.clone();
-            let status_owned = status.to_owned();
-            self.db
+            let expected_due = rec.next_run_at_utc;
+            let expected_update = rec.updated_at;
+            let claimed = self.db
                 .query(move |conn| {
                     conn.execute(
                         "UPDATE schedules
                          SET enabled = ?1, next_run_at_utc = ?2, last_run_at = ?3, last_status = ?4, updated_at = ?5
-                         WHERE id = ?6",
+                         WHERE id = ?6 AND enabled=1 AND next_run_at_utc=?7 AND updated_at=?8",
                         params![
                             i64::from(next_enabled),
                             next_run,
                             should_fire.then_some(now),
-                            status_owned,
+                            status,
                             now,
-                            id_clone
+                            id_clone,
+                            expected_due,
+                            expected_update
                         ],
-                    )?;
-                    Ok(())
+                    )
                 })
                 .await?;
-            if should_fire {
+            if claimed == 1 && should_fire {
                 let _ = self.events.send(
                     BroadcastEvent::new(EventNames::SCHEDULE_FIRED, now).with_data(
                         json!({
@@ -627,7 +639,10 @@ mod tests {
             .await
             .unwrap();
 
-        let fired = svc.claim_due(now_unix()).await.unwrap();
+        let now = now_unix();
+        let (first, second) = tokio::join!(svc.claim_due(now), svc.claim_due(now));
+        let mut fired = first.unwrap();
+        fired.extend(second.unwrap());
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].0.id, once.id);
         assert!(fired[0].1);
@@ -638,6 +653,24 @@ mod tests {
             Some("skipped_misfire")
         );
         db.shutdown().await;
+    }
+
+    #[test]
+    fn cron_uses_iana_offsets_and_dst() {
+        let next = |tz, at| {
+            SchedulerService::compute_next_run_utc_tz(
+                ScheduleKind::Cron,
+                "0 10 * * *",
+                at,
+                Some(tz),
+            )
+        };
+        for (day, offset) in [(1704067200., 5.), (1719792000., 4.)] {
+            let utc = next("UTC", day).unwrap();
+            assert_eq!(next("Asia/Tokyo", day).unwrap(), utc - 9. * 3600.);
+            assert_eq!(next("America/New_York", day).unwrap(), utc + offset * 3600.);
+        }
+        assert!(next("Unknown/City", 0.).is_err());
     }
 
     #[test]

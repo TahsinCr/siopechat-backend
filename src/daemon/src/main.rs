@@ -232,6 +232,9 @@ async fn run_serve(args: CliArgs) {
         loop {
             let now = now_unix();
             if let Ok(due) = sched_engine.scheduler.claim_due(now).await {
+                if !due.is_empty() && sched_lc.state().await == DaemonState::Sleep {
+                    sched_lc.set_state(DaemonState::Active).await;
+                }
                 for (rec, delayed) in due {
                     let mut fire_status = if delayed {
                         "fired_delayed".to_owned()
@@ -279,10 +282,10 @@ async fn run_serve(args: CliArgs) {
                                         )
                                         .await;
                                 }
-                                if let Err(err) = sched_engine
+                                let send = sched_engine
                                     .messages
                                     .start_send(
-                                        cid,
+                                        cid.clone(),
                                         prompt,
                                         rec.model.clone(),
                                         rec.effort.clone(),
@@ -292,9 +295,28 @@ async fn run_serve(args: CliArgs) {
                                         Vec::new(),
                                         None,
                                     )
-                                    .await
-                                {
-                                    fire_status = format!("failed: {}", err.message);
+                                    .await;
+                                match send {
+                                    Ok((_, mut rx)) if is_temp => {
+                                        let chats = Arc::clone(&sched_engine.chats);
+                                        tokio::spawn(async move {
+                                            loop {
+                                                match rx.recv().await {
+                                                    Ok(chunk) if chunk.done => break,
+                                                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                                    _ => continue,
+                                                }
+                                            }
+                                            chats.release_temporary(&cid).await;
+                                        });
+                                    }
+                                    Err(err) => {
+                                        if is_temp {
+                                            sched_engine.chats.release_temporary(&cid).await;
+                                        }
+                                        fire_status = format!("failed: {}", err.message);
+                                    }
+                                    _ => {}
                                 }
                             }
                             Err(err) => {
@@ -421,13 +443,12 @@ async fn run_serve(args: CliArgs) {
         }
 
         if clients == 0 && jobs == 0 {
-            let has_sched = engine.scheduler.has_enabled().await.unwrap_or(false);
             if engine.active_jobs().await == 0 && lifecycle.enter_idle_grace_if_idle().await {
                 let notified = lifecycle.notified();
                 tokio::select! {
                     _ = tokio::time::sleep(idle_grace) => {
                         if lifecycle.client_count() == 0 && engine.active_jobs().await == 0 {
-                            if has_sched || engine.scheduler.has_enabled().await.unwrap_or(false) {
+                            if engine.scheduler.has_enabled().await.unwrap_or(false) {
                                 tracing::info!("Entering low-memory Sleep mode");
                                 engine.suspend().await;
                                 lifecycle.set_state(DaemonState::Sleep).await;
