@@ -45,6 +45,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Prioritized `finish_rx` over `pcm_rx.recv()` in `biased; select!` across `OpenAudioStream` and `MockSession::open_audio_stream` so `Esc`/cancel preempts queued audio chunks immediately (`src/backend/src/provider/{webai,mod}.rs`).
 - Lowered default `daemon_idle_grace_seconds` from `90` to `5` seconds (`src/protocol/src/types.rs`, `bindings/python/siopechat_backend/types.py`) so the daemon exits promptly when idle without enabled schedules.
 - Passed duration-scaled `timeout_ms` (`60s`–`300s`, clamped via `file_transcription_timeout_ms`) in `SessionCmd::TranscribeFile` (`src/backend/src/provider/webai.rs`) instead of `None`, preventing longer audio file uploads from timing out at the native `10s` default.
+- Parallelized `sync.all` across enabled accounts via `tokio::task::JoinSet` and ran `(chats, projects, models)` concurrently via `tokio::join!` in `sync.account` / `sync.all` (`src/daemon/src/router.rs`), and raised the Python client RPC timeout floor to `60s` for remote sync methods (`bindings/python/siopechat_backend/_transport.py`) so multi-account sync and large chat syncs do not falsely fail at `10s`.
 
 ## [1.4.3] - 2026-12-20
 
