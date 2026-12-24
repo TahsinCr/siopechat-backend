@@ -1109,9 +1109,11 @@ async fn dispatch_rpc(
         },
         Method::SYNC_ACCOUNT => match req_s(p, "account_key") {
             Ok(key) => {
-                let chats = engine.chats.sync_account(&key).await;
-                let projects = engine.projects.sync_account(&key).await;
-                let models = engine.models.sync_account(&key).await;
+                let (chats, projects, models) = tokio::join!(
+                    engine.chats.sync_account(&key),
+                    engine.projects.sync_account(&key),
+                    engine.models.sync_account(&key),
+                );
                 if let (Err(ce), Err(pe), Err(me)) = (&chats, &projects, &models) {
                     Err(RpcError::new(
                         ce.code.clone(),
@@ -1132,17 +1134,29 @@ async fn dispatch_rpc(
         },
         Method::SYNC_ALL => match engine.accounts.list().await {
             Ok(accounts) => {
-                let mut results = serde_json::Map::new();
+                let mut set = tokio::task::JoinSet::new();
                 for acc in accounts.into_iter().filter(|a| a.enabled) {
-                    let chats = engine.chats.sync_account(&acc.key).await;
-                    let projects = engine.projects.sync_account(&acc.key).await;
-                    let models = engine.models.sync_account(&acc.key).await;
-                    let entry = siopechat_protocol::SyncAccountResult {
-                        chats_changed: chats.unwrap_or(false),
-                        projects_synced: projects.map(|v| v.len()).unwrap_or(0),
-                        models_synced: models.map(|v| v.len()).unwrap_or(0),
-                    };
-                    results.insert(acc.key, serde_json::to_value(entry).unwrap_or(Value::Null));
+                    let eng = Arc::clone(&engine);
+                    let key = acc.key;
+                    set.spawn(async move {
+                        let (chats, projects, models) = tokio::join!(
+                            eng.chats.sync_account(&key),
+                            eng.projects.sync_account(&key),
+                            eng.models.sync_account(&key),
+                        );
+                        let entry = siopechat_protocol::SyncAccountResult {
+                            chats_changed: chats.unwrap_or(false),
+                            projects_synced: projects.map(|v| v.len()).unwrap_or(0),
+                            models_synced: models.map(|v| v.len()).unwrap_or(0),
+                        };
+                        (key, entry)
+                    });
+                }
+                let mut results = serde_json::Map::new();
+                while let Some(joined) = set.join_next().await {
+                    if let Ok((key, entry)) = joined {
+                        results.insert(key, serde_json::to_value(entry).unwrap_or(Value::Null));
+                    }
                 }
                 Ok(Value::Object(results))
             }

@@ -20,6 +20,16 @@ from .types import PROTOCOL_VERSION, AppPaths, BackendError, raise_rpc_error
 FRAME_JSON = 0x01
 FRAME_AUDIO = 0x02
 MAX_FRAME_LEN = 16 * 1024 * 1024
+_SYNC_RPC_METHODS = frozenset(
+    {
+        "sync.all",
+        "sync.account",
+        "chats.sync_account",
+        "chats.sync_chat",
+        "projects.sync_account",
+        "models.sync_account",
+    }
+)
 
 
 def windows_pipe_name(home_dir: Path) -> str:
@@ -391,12 +401,17 @@ class DaemonTransport:
             req["client_req_id"] = client_req_id
         await self._send_json(req)
         if self.retry_timeout_seconds > 0:
+            timeout_s = (
+                max(self.retry_timeout_seconds, 60.0)
+                if method in _SYNC_RPC_METHODS
+                else self.retry_timeout_seconds
+            )
             try:
-                return await asyncio.wait_for(fut, timeout=self.retry_timeout_seconds)
+                return await asyncio.wait_for(fut, timeout=timeout_s)
             except TimeoutError as exc:
                 self._pending.pop(rid, None)
                 raise BackendError(
-                    f"Request '{method}' timed out after {self.retry_timeout_seconds:.2f}s",
+                    f"Request '{method}' timed out after {timeout_s:.2f}s",
                     code="timeout",
                 ) from exc
         return await fut
