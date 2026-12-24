@@ -546,26 +546,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                                 {
                                                     continue;
                                                 }
-                                                let meta =
-                                                    serde_json::from_str::<serde_json::Value>(
-                                                        &item.raw_json,
-                                                    )
-                                                    .ok();
-                                                let updated_at = meta
-                                                    .as_ref()
-                                                    .and_then(|v| v.get("updated_at"))
-                                                    .and_then(|v| {
-                                                        v.as_f64().or_else(|| {
-                                                            v.as_str().and_then(|s| {
-                                                                chrono::DateTime::parse_from_rfc3339(
-                                                                    s,
-                                                                )
-                                                                .ok()
-                                                                .map(|dt| dt.timestamp() as f64)
-                                                            })
-                                                        })
-                                                    })
-                                                    .unwrap_or(0.0);
+                                                let updated_at = parse_updated_at(&item.raw_json);
                                                 let title = if item.title.is_empty() {
                                                     "New Chat".to_owned()
                                                 } else {
@@ -592,79 +573,94 @@ impl ProviderBackend for WebAiProviderBackend {
                                             }
                                         }
                                         Err(e) => {
-                                            if all.is_empty() {
-                                                err_opt = Some(map_wp_error(e, &prov));
-                                            }
+                                            err_opt = Some(map_wp_error(e, &prov));
                                             break;
                                         }
                                     }
                                 }
                                 if err_opt.is_none() {
-                                    if let Ok(proj_page) =
-                                        client.projects().list_page("", 100).await
-                                    {
-                                        for proj in proj_page.items {
-                                            if proj.id.is_empty() {
-                                                continue;
-                                            }
-                                            let local_pid = format!("{acc_key}::proj::{}", proj.id);
-                                            let mut pcursor = String::new();
-                                            let mut pseen =
-                                                std::collections::HashSet::<String>::new();
-                                            for _ in 0..10 {
-                                                match client
-                                                    .projects()
-                                                    .project(&proj.id)
-                                                    .list_chats(page_limit, &pcursor)
-                                                    .await
-                                                {
-                                                    Ok(pp) => {
-                                                        let now = crate::concurrency::now_unix();
-                                                        for item in pp.items {
-                                                            if item.id.is_empty() {
-                                                                continue;
+                                    match fetch_all_projects(&client, &acc_key, &prov).await {
+                                        Ok(projects) => {
+                                            for proj in projects {
+                                                let Some(proj_rid) = proj.remote_id else {
+                                                    continue;
+                                                };
+                                                let local_pid = proj.id;
+                                                let mut pcursor = String::new();
+                                                let mut pseen =
+                                                    std::collections::HashSet::<String>::new();
+                                                for _ in 0..10 {
+                                                    match client
+                                                        .projects()
+                                                        .project(&proj_rid)
+                                                        .list_chats(page_limit, &pcursor)
+                                                        .await
+                                                    {
+                                                        Ok(pp) => {
+                                                            let now =
+                                                                crate::concurrency::now_unix();
+                                                            for item in pp.items {
+                                                                if item.id.is_empty() {
+                                                                    continue;
+                                                                }
+                                                                let updated_at = parse_updated_at(
+                                                                    &item.raw_json,
+                                                                );
+                                                                if let Some(&pos) =
+                                                                    index_by_rid.get(&item.id)
+                                                                {
+                                                                    all[pos].project_id =
+                                                                        Some(local_pid.clone());
+                                                                    if updated_at > 0.0 {
+                                                                        all[pos].updated_at =
+                                                                            updated_at;
+                                                                    }
+                                                                    continue;
+                                                                }
+                                                                let title = if item.title.is_empty()
+                                                                {
+                                                                    "New Chat".to_owned()
+                                                                } else {
+                                                                    item.title
+                                                                };
+                                                                let rid = item.id;
+                                                                index_by_rid
+                                                                    .insert(rid.clone(), all.len());
+                                                                all.push(ChatSummary {
+                                                                    id: format!(
+                                                                        "{acc_key}::{rid}"
+                                                                    ),
+                                                                    account_key: acc_key.clone(),
+                                                                    remote_id: Some(rid),
+                                                                    title,
+                                                                    project_id: Some(
+                                                                        local_pid.clone(),
+                                                                    ),
+                                                                    temporary: false,
+                                                                    updated_at,
+                                                                    synced_at: now,
+                                                                });
                                                             }
-                                                            if let Some(&pos) =
-                                                                index_by_rid.get(&item.id)
+                                                            match pp
+                                                                .next_cursor
+                                                                .filter(|c| !c.is_empty())
                                                             {
-                                                                all[pos].project_id =
-                                                                    Some(local_pid.clone());
-                                                                continue;
+                                                                Some(next)
+                                                                    if pseen
+                                                                        .insert(next.clone()) =>
+                                                                {
+                                                                    pcursor = next;
+                                                                }
+                                                                _ => break,
                                                             }
-                                                            let title = if item.title.is_empty() {
-                                                                "New Chat".to_owned()
-                                                            } else {
-                                                                item.title
-                                                            };
-                                                            let rid = item.id;
-                                                            index_by_rid
-                                                                .insert(rid.clone(), all.len());
-                                                            all.push(ChatSummary {
-                                                                id: format!("{acc_key}::{rid}"),
-                                                                account_key: acc_key.clone(),
-                                                                remote_id: Some(rid),
-                                                                title,
-                                                                project_id: Some(local_pid.clone()),
-                                                                temporary: false,
-                                                                updated_at: 0.0,
-                                                                synced_at: now,
-                                                            });
                                                         }
-                                                        match pp
-                                                            .next_cursor
-                                                            .filter(|c| !c.is_empty())
-                                                        {
-                                                            Some(next)
-                                                                if pseen.insert(next.clone()) =>
-                                                            {
-                                                                pcursor = next;
-                                                            }
-                                                            _ => break,
-                                                        }
+                                                        Err(_) => break,
                                                     }
-                                                    Err(_) => break,
                                                 }
                                             }
+                                        }
+                                        Err(e) => {
+                                            err_opt = Some(e);
                                         }
                                     }
                                 }
@@ -777,43 +773,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                 });
                             }
                             SessionCmd::ListProjects(reply) => {
-                                let res = client
-                                    .projects()
-                                    .list_page("", 100)
-                                    .await
-                                    .map(|page| {
-                                        page.items
-                                            .into_iter()
-                                            .filter(|info| !info.id.is_empty())
-                                            .map(|info| {
-                                                let v = serde_json::from_str::<serde_json::Value>(
-                                                    &info.raw_json,
-                                                )
-                                                .unwrap_or_default();
-                                                let rid = info.id;
-                                                ProjectRecord {
-                                                    id: format!("{acc_key}::proj::{rid}"),
-                                                    account_key: acc_key.clone(),
-                                                    remote_id: Some(rid.clone()),
-                                                    name: if info.name.is_empty() {
-                                                        rid
-                                                    } else {
-                                                        info.name
-                                                    },
-                                                    instructions: info.instructions,
-                                                    updated_at: v
-                                                        .get("updated_at")
-                                                        .and_then(|x| x.as_f64())
-                                                        .unwrap_or(0.0),
-                                                    memory_scope: v
-                                                        .get("memory_scope")
-                                                        .and_then(|x| x.as_str())
-                                                        .map(str::to_owned),
-                                                }
-                                            })
-                                            .collect()
-                                    })
-                                    .map_err(|e| map_wp_error(e, &prov));
+                                let res = fetch_all_projects(&client, &acc_key, &prov).await;
                                 let _ = reply.send(res);
                             }
                             SessionCmd::CreateProject(name, instructions, mem_share, reply) => {
@@ -1717,6 +1677,75 @@ impl ProviderSession for WebAiSession {
             let _ = done_rx.await;
         }
     }
+}
+
+fn parse_updated_at(raw_json: &str) -> f64 {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return 0.0;
+    };
+    let Some(raw) = v.get("updated_at").or_else(|| v.get("update_time")) else {
+        return 0.0;
+    };
+    let num = raw.as_f64().or_else(|| {
+        raw.as_str().and_then(|s| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|dt| dt.timestamp() as f64)
+                .or_else(|| s.parse::<f64>().ok())
+        })
+    });
+    match num {
+        Some(ts) if ts.is_finite() && ts > 1.0e11 => ts / 1000.0,
+        Some(ts) if ts.is_finite() && ts > 0.0 => ts,
+        _ => 0.0,
+    }
+}
+
+async fn fetch_all_projects(
+    client: &AsyncWebAIProvider<Generic>,
+    acc_key: &str,
+    prov: &str,
+) -> Result<Vec<ProjectRecord>, RpcError> {
+    let mut out: Vec<ProjectRecord> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::<String>::new();
+    let mut seen_cursors = std::collections::HashSet::<String>::new();
+    let mut cursor = String::new();
+    for _ in 0..20 {
+        let page = client
+            .projects()
+            .list_page(&cursor, 100)
+            .await
+            .map_err(|e| map_wp_error(e, prov))?;
+        for info in page.items {
+            if info.id.is_empty() || !seen_ids.insert(info.id.clone()) {
+                continue;
+            }
+            let v = serde_json::from_str::<serde_json::Value>(&info.raw_json).unwrap_or_default();
+            let updated_at = parse_updated_at(&info.raw_json);
+            let rid = info.id;
+            out.push(ProjectRecord {
+                id: format!("{acc_key}::proj::{rid}"),
+                account_key: acc_key.to_owned(),
+                remote_id: Some(rid.clone()),
+                name: if info.name.is_empty() {
+                    rid
+                } else {
+                    info.name
+                },
+                instructions: info.instructions,
+                updated_at,
+                memory_scope: v
+                    .get("memory_scope")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_owned),
+            });
+        }
+        match page.next_cursor.filter(|c| !c.is_empty()) {
+            Some(next) if seen_cursors.insert(next.clone()) => cursor = next,
+            _ => break,
+        }
+    }
+    Ok(out)
 }
 
 fn file_transcription_timeout_ms(duration_seconds: Option<f64>) -> u32 {

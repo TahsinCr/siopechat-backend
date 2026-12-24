@@ -92,9 +92,12 @@ impl ProjectsService {
         let sess = self.accounts.session_for(account_key).await?;
         let remote = sess.list_projects().await?;
         let cloned = remote.clone();
+        let ak = account_key.to_owned();
         self.db
             .query(move |conn| {
                 let tx = conn.transaction()?;
+                let remote_ids: std::collections::HashSet<&str> =
+                    cloned.iter().map(|p| p.id.as_str()).collect();
                 for p in &cloned {
                     tx.execute(
                         "INSERT INTO projects(id, account_key, remote_id, name, instructions, updated_at, memory_scope)
@@ -114,6 +117,33 @@ impl ProjectsService {
                             p.memory_scope
                         ],
                     )?;
+                    if let Some(rid) = &p.remote_id {
+                        let legacy_id = format!("{ak}::{rid}");
+                        if legacy_id != p.id {
+                            tx.execute(
+                                "UPDATE chats SET project_id = ?1 WHERE account_key = ?2 AND project_id = ?3",
+                                params![p.id, ak, legacy_id],
+                            )?;
+                        }
+                    }
+                }
+                // Prune deleted or legacy duplicate remote-backed project rows.
+                let stale: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id FROM projects WHERE account_key = ?1 AND remote_id IS NOT NULL",
+                    )?;
+                    let rows = stmt.query_map(params![ak], |r| r.get::<_, String>(0))?;
+                    let mut ids = Vec::new();
+                    for r in rows {
+                        let id = r?;
+                        if !remote_ids.contains(id.as_str()) {
+                            ids.push(id);
+                        }
+                    }
+                    ids
+                };
+                for id in stale {
+                    tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
                 }
                 tx.commit()?;
                 Ok(())

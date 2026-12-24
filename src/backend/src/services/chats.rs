@@ -688,6 +688,8 @@ impl ChatsService {
                 }
                 let mut changed = false;
                 let tx = conn.transaction()?;
+                let remote_ids: std::collections::HashSet<&str> =
+                    remote.iter().map(|c| c.id.as_str()).collect();
                 for c in &remote {
                     let is_changed = match existing.get(&c.id) {
                         None => true,
@@ -702,10 +704,29 @@ impl ChatsService {
                          ON CONFLICT(id) DO UPDATE SET
                             title = excluded.title,
                             project_id = excluded.project_id,
-                            updated_at = excluded.updated_at,
+                            updated_at = CASE WHEN excluded.updated_at > 0 THEN excluded.updated_at ELSE chats.updated_at END,
                             synced_at = excluded.synced_at",
                         params![c.id, c.account_key, c.remote_id, c.title, c.project_id, c.updated_at, c.synced_at],
                     )?;
+                }
+                // Prune deleted remote-backed chats while preserving local-only unsent drafts (remote_id IS NULL).
+                let stale: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT id FROM chats WHERE account_key = ?1 AND remote_id IS NOT NULL",
+                    )?;
+                    let rows = stmt.query_map(params![ak], |r| r.get::<_, String>(0))?;
+                    let mut ids = Vec::new();
+                    for r in rows {
+                        let id = r?;
+                        if !remote_ids.contains(id.as_str()) {
+                            ids.push(id);
+                        }
+                    }
+                    ids
+                };
+                for id in stale {
+                    tx.execute("DELETE FROM chats WHERE id = ?1", params![id])?;
+                    changed = true;
                 }
                 tx.commit()?;
                 Ok(changed)
