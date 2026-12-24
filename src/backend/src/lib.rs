@@ -134,6 +134,31 @@ impl SiopeEngine {
         }))
     }
 
+    /// Keep partial failures visible to all frontends, including embedded callers.
+    pub async fn sync_account(&self, key: &str) -> siopechat_protocol::SyncAccountResult {
+        let (chats, projects, models) = tokio::join!(
+            self.chats.sync_account(key),
+            self.projects.sync_account(key),
+            self.models.sync_account(key),
+        );
+        let mut errors = std::collections::BTreeMap::new();
+        for (scope, error) in [
+            ("chats", chats.as_ref().err()),
+            ("projects", projects.as_ref().err()),
+            ("models", models.as_ref().err()),
+        ] {
+            if let Some(error) = error {
+                errors.insert(scope.to_owned(), error.code.clone());
+            }
+        }
+        siopechat_protocol::SyncAccountResult {
+            chats_changed: chats.unwrap_or(false),
+            projects_synced: projects.map_or(0, |v| v.len()),
+            models_synced: models.map_or(0, |v| v.len()),
+            errors,
+        }
+    }
+
     pub async fn active_jobs(&self) -> usize {
         self.messages.active_count().await + self.audio.active_count().await
     }

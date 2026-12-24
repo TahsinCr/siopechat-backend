@@ -1109,25 +1109,14 @@ async fn dispatch_rpc(
         },
         Method::SYNC_ACCOUNT => match req_s(p, "account_key") {
             Ok(key) => {
-                let (chats, projects, models) = tokio::join!(
-                    engine.chats.sync_account(&key),
-                    engine.projects.sync_account(&key),
-                    engine.models.sync_account(&key),
-                );
-                if let (Err(ce), Err(pe), Err(me)) = (&chats, &projects, &models) {
+                let result = engine.sync_account(&key).await;
+                if result.errors.len() == 3 {
                     Err(RpcError::new(
-                        ce.code.clone(),
-                        format!(
-                            "Account sync failed for '{key}': chats={}; projects={}; models={}",
-                            ce.message, pe.message, me.message
-                        ),
+                        result.errors["chats"].clone(),
+                        format!("Account sync failed: {:?}", result.errors),
                     ))
                 } else {
-                    to_val(siopechat_protocol::SyncAccountResult {
-                        chats_changed: chats.unwrap_or(false),
-                        projects_synced: projects.map(|v| v.len()).unwrap_or(0),
-                        models_synced: models.map(|v| v.len()).unwrap_or(0),
-                    })
+                    to_val(result)
                 }
             }
             Err(e) => Err(e),
@@ -1139,16 +1128,7 @@ async fn dispatch_rpc(
                     let eng = Arc::clone(&engine);
                     let key = acc.key;
                     set.spawn(async move {
-                        let (chats, projects, models) = tokio::join!(
-                            eng.chats.sync_account(&key),
-                            eng.projects.sync_account(&key),
-                            eng.models.sync_account(&key),
-                        );
-                        let entry = siopechat_protocol::SyncAccountResult {
-                            chats_changed: chats.unwrap_or(false),
-                            projects_synced: projects.map(|v| v.len()).unwrap_or(0),
-                            models_synced: models.map(|v| v.len()).unwrap_or(0),
-                        };
+                        let entry = eng.sync_account(&key).await;
                         (key, entry)
                     });
                 }

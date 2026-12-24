@@ -765,6 +765,7 @@ class SyncAccountResult:
     chats_changed: bool = False
     projects_synced: int = 0
     models_synced: int = 0
+    errors: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

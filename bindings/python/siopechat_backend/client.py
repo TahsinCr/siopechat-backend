@@ -1099,6 +1099,7 @@ class SiopeBackend:
             chats_changed=bool(d.get("chats_changed", False)),
             projects_synced=int(d.get("projects_synced", 0)),
             models_synced=int(d.get("models_synced", 0)),
+            errors=dict(d.get("errors") or {}),
         )
 
     async def sync_all(self) -> dict[str, SyncAccountResult]:
@@ -1108,6 +1109,7 @@ class SiopeBackend:
                 chats_changed=bool(v.get("chats_changed", False)),
                 projects_synced=int(v.get("projects_synced", 0)),
                 models_synced=int(v.get("models_synced", 0)),
+                errors=dict(v.get("errors") or {}),
             )
             for k, v in dict(raw).items()
         }

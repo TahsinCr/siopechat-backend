@@ -734,6 +734,8 @@ pub struct SyncAccountResult {
     pub projects_synced: usize,
     #[serde(default)]
     pub models_synced: usize,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub errors: std::collections::BTreeMap<String, crate::ErrorCode>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
