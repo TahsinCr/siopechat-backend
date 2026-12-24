@@ -23,7 +23,7 @@ from siopechat_backend import (
     SiopeBackend,
 )
 from siopechat_backend._transport import FRAME_AUDIO, FRAME_JSON, DaemonTransport
-from siopechat_backend.types import AppPaths, PROTOCOL_VERSION
+from siopechat_backend.types import PROTOCOL_VERSION, AppPaths
 
 
 async def _read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
@@ -115,9 +115,7 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
         )
         await tr.connect()
         try:
-            results = await asyncio.gather(
-                *(tr.call("ping", {"seq": i}) for i in range(6))
-            )
+            results = await asyncio.gather(*(tr.call("ping", {"seq": i}) for i in range(6)))
             self.assertEqual([r["seq"] for r in results], [0, 1, 2, 3, 4, 5])
         finally:
             await tr.close()
@@ -250,7 +248,12 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
                     if req.get("method") == "audio.session_start":
                         await _write_json(
                             writer,
-                            {"frame": "response", "id": req["id"], "ok": True, "result": {"stream_id": 7}},
+                            {
+                                "frame": "response",
+                                "id": req["id"],
+                                "ok": True,
+                                "result": {"stream_id": 7},
+                            },
                         )
                     elif req.get("method") == "audio.session_finish":
                         await _write_json(
@@ -259,7 +262,12 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
                         )
                         await _write_json(
                             writer,
-                            {"frame": "audio_event", "stream_id": 7, "event": {"text": "ok", "is_final": True}, "done": True},
+                            {
+                                "frame": "audio_event",
+                                "stream_id": 7,
+                                "event": {"text": "ok", "is_final": True},
+                                "done": True,
+                            },
                         )
                 elif kind == FRAME_AUDIO:
                     captured.append((kind, raw))
@@ -269,7 +277,9 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
         pcm = bytes(range(160))
         root, _ = await self._start_server(handle)
         async with SiopeBackend.open(root, client_name="audio-wire", auto_spawn=False) as backend:
-            async with await backend.audio.session("chatgpt:main", sample_rate_hz=16000, channels=1) as s:
+            async with await backend.audio.session(
+                "chatgpt:main", sample_rate_hz=16000, channels=1
+            ) as s:
                 await s.send(pcm)
                 await asyncio.wait_for(done.wait(), timeout=2.0)
                 await s.finish()

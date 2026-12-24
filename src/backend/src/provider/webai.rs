@@ -1727,11 +1727,7 @@ async fn fetch_all_projects(
                 id: format!("{acc_key}::proj::{rid}"),
                 account_key: acc_key.to_owned(),
                 remote_id: Some(rid.clone()),
-                name: if info.name.is_empty() {
-                    rid
-                } else {
-                    info.name
-                },
+                name: if info.name.is_empty() { rid } else { info.name },
                 instructions: info.instructions,
                 updated_at,
                 memory_scope: v

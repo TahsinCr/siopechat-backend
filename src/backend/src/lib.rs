@@ -44,7 +44,7 @@ pub struct SiopeEngine {
 }
 
 impl SiopeEngine {
-    /// Open the engine using the live `webai-provider` v3.2.6 backend.
+    /// Open the engine using the live `webai-provider` v3.3.0 backend.
     pub async fn open(root: Option<&Path>) -> Result<Arc<Self>, RpcError> {
         Self::open_with_backend(root, Arc::new(WebAiProviderBackend::new())).await
     }

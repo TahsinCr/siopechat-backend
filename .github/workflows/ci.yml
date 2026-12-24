@@ -59,7 +59,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: webapi-provider/build/release
-          key: wp-static-macos-v3.2.7-v1
+          key: wp-static-macos-v3.3.0-v1
 
       - name: Install native dependencies and build core (macOS)
         if: runner.os == 'macOS'
@@ -97,7 +97,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: webapi-provider/build/release
-          key: wp-static-windows-v3.2.7-v1
+          key: wp-static-windows-v3.3.0-v1
 
       - name: Install native dependencies and build core (Windows)
         if: runner.os == 'Windows'
@@ -201,7 +201,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: webapi-provider/build/release
-          key: wp-static-macos-v3.2.7-v1
+          key: wp-static-macos-v3.3.0-v1
 
       - name: Install native dependencies and build core (macOS)
         if: runner.os == 'macOS'
@@ -224,6 +224,47 @@ jobs:
           echo "WP_EXTRA_INCLUDE_DIRS=${OPENSSL_PREFIX}/include:${LZ4_PREFIX}/include:${SQLITE_PREFIX}/include" >> "$GITHUB_ENV"
           echo "WP_EXTRA_LIB_DIRS=${OPENSSL_PREFIX}/lib:${LZ4_PREFIX}/lib:${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
           echo "WP_ALLOW_FETCH_DEPS=1" >> "$GITHUB_ENV"
+
+      - name: Cache Windows vcpkg packages
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ env.VCPKG_INSTALLATION_ROOT }}\installed\x64-windows-static-md
+            ~\AppData\Local\vcpkg\archives
+          key: vcpkg-win-x64-siopechat-v1
+
+      - name: Cache webai-provider static build (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: webapi-provider/build/release
+          key: wp-static-windows-v3.3.0-v1
+
+      - name: Install native dependencies and build core (Windows)
+        if: runner.os == 'Windows'
+        working-directory: webapi-provider
+        shell: pwsh
+        run: |
+          $vcpkg = $env:VCPKG_INSTALLATION_ROOT
+          $inst = "$vcpkg\installed\x64-windows-static-md"
+          if (!(Test-Path "$inst\include\curl\curl.h") -or !(Test-Path "$inst\include\sqlite3.h")) {
+            & "$vcpkg\vcpkg.exe" install curl:x64-windows-static-md lz4:x64-windows-static-md openssl:x64-windows-static-md sqlite3:x64-windows-static-md zlib:x64-windows-static-md
+          }
+          if (!(Test-Path "$inst\include\zlib.h")) {
+            & "$vcpkg\vcpkg.exe" install zlib:x64-windows-static-md
+          }
+          if (!(Test-Path "build\release\Release\webaiprovider.lib") -or !(Test-Path "build\release\Release\webaiprovider_browser_auth.lib")) {
+            cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$vcpkg\scripts\buildsystems\vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DWP_BUILD_STATIC=ON -DWP_BUILD_ADDONS=ON -DWP_ALLOW_FETCH_DEPS=ON
+            cmake --build build/release --config Release --target webaiprovider_static webaiprovider_browser_auth_static --parallel
+          }
+          $coreDir = "$PWD\build\release\Release".Replace("\", "/")
+          $incDir = "$inst\include".Replace("\", "/")
+          $libDir = "$inst\lib".Replace("\", "/")
+          "WP_CORE_LIB_DIR=$coreDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WP_EXTRA_INCLUDE_DIRS=$incDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WP_EXTRA_LIB_DIRS=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WP_ALLOW_FETCH_DEPS=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - uses: dtolnay/rust-toolchain@stable
         with:
