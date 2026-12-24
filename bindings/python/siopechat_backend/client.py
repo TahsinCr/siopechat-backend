@@ -1020,17 +1020,31 @@ class _EventsClient:
         self._subs: list[EventSubscription] = []
 
     async def subscribe(self, callback: Callable[[BroadcastEvent], Any]) -> EventSubscription:
-        await self._backend.subscribe_events()
+        transport = self._backend._t
+        queue = transport.add_listener()
+        try:
+            await self._backend.subscribe_events()
+        except BaseException:
+            transport.remove_listener(queue)
+            raise
 
         async def _pump() -> None:
             while True:
-                ev = await self._backend.next_event()
+                ev = self._backend._decode_event(await queue.get())
                 res = callback(ev)
                 if asyncio.iscoroutine(res):
                     await res
 
-        sub = EventSubscription(asyncio.create_task(_pump(), name="siope_events_pump"))
+        task = asyncio.create_task(_pump(), name="siope_events_pump")
+        sub = EventSubscription(task)
         self._subs.append(sub)
+
+        def _cleanup(_: asyncio.Task[None]) -> None:
+            transport.remove_listener(queue)
+            if sub in self._subs:
+                self._subs.remove(sub)
+
+        task.add_done_callback(_cleanup)
         return sub
 
     async def close_all(self) -> None:
@@ -1124,7 +1138,10 @@ class SiopeBackend:
         await self._t.call("events.subscribe")
 
     async def next_event(self) -> BroadcastEvent:
-        d = await self._t.next_event()
+        return self._decode_event(await self._t.next_event())
+
+    @staticmethod
+    def _decode_event(d: dict[str, Any]) -> BroadcastEvent:
         return BroadcastEvent(
             event_type=d["event_type"],
             account_key=d.get("account_key"),

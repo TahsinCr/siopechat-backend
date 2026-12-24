@@ -388,6 +388,16 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
                     retry_timeout_seconds=10.0,
                 ) as backend:
                     await backend.subscribe_events()
+                    queues = [asyncio.Queue(), asyncio.Queue()]
+                    subs = [await backend.events.subscribe(q.put_nowait) for q in queues]
+                    await backend.settings.update(history_window_size=31)
+                    for queue in queues:
+                        event = await asyncio.wait_for(queue.get(), 2)
+                        self.assertEqual(event.event_type, "settings.changed")
+                    self.assertEqual((await backend.next_event()).event_type, "settings.changed")
+                    for sub in subs:
+                        await sub.close()
+                    self.assertFalse(backend._t._listeners)
                     # Fire concurrent RPCs while the reader loop actively awaits replies/events.
                     results = await asyncio.gather(
                         *(backend.status() for _ in range(8)),

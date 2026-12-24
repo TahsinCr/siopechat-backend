@@ -359,6 +359,7 @@ class DaemonTransport:
         self._audio_events: dict[int, asyncio.Queue[dict[str, Any] | None]] = {}
         self._early_audio: dict[int, list[dict[str, Any]]] = {}
         self._events_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        self._listeners: set[asyncio.Queue[dict[str, Any]]] = set()
 
     def _emit_state(self, state: str) -> None:
         if state == self._conn_state:
@@ -518,7 +519,8 @@ class DaemonTransport:
                             try:
                                 raise_rpc_error(msg["error"])
                             except Exception as exc:
-                                fut.set_exception(exc)
+                                # The caller may clear traceback frames while this reader is still running.
+                                fut.set_exception(exc.with_traceback(None))
                         else:
                             fut.set_result(msg.get("result"))
                 elif ftype == "stream":
@@ -546,25 +548,29 @@ class DaemonTransport:
                         new_state = str((msg.get("data") or {}).get("state") or "")
                         if new_state:
                             self._emit_state(new_state)
-                    if self._events_queue.full():
-                        try:
-                            self._events_queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            pass
-                    await self._events_queue.put(msg)
+                    self._enqueue_event(self._events_queue, msg)
+                    for listener in self._listeners:
+                        self._enqueue_event(listener, msg)
         finally:
-            self._writer = None
+            writer, self._writer = self._writer, None
+            if writer is not None:
+                writer.close()
             self._reader = None
             if self._pipe is not None:
                 self._pipe.close()
                 self._pipe = None
             if not self._closing:
                 self._emit_state("updating")
-            err = BackendError("Connection to siopechat-daemon closed", code="daemon_unavailable")
             for fut in self._pending.values():
                 if not fut.done():
-                    fut.set_exception(err)
+                    fut.set_exception(
+                        BackendError(
+                            "Connection to siopechat-daemon closed", code="daemon_unavailable"
+                        )
+                    )
             self._pending.clear()
+            self._early_streams.clear()
+            self._early_audio.clear()
             for q in self._streams.values():
                 await q.put(None)
             self._streams.clear()
@@ -592,8 +598,10 @@ class DaemonTransport:
         }
         if client_req_id is not None:
             req["client_req_id"] = client_req_id
-        await self._send_json(req)
-        if self.retry_timeout_seconds > 0:
+        try:
+            await self._send_json(req)
+            if self.retry_timeout_seconds <= 0:
+                return await fut
             timeout_s = (
                 max(self.retry_timeout_seconds, 60.0)
                 if method in _SYNC_RPC_METHODS
@@ -601,13 +609,13 @@ class DaemonTransport:
             )
             try:
                 return await asyncio.wait_for(fut, timeout=timeout_s)
-            except TimeoutError as exc:
-                self._pending.pop(rid, None)
+            except asyncio.TimeoutError as exc:
                 raise BackendError(
                     f"Request '{method}' timed out after {timeout_s:.2f}s",
                     code="timeout",
                 ) from exc
-        return await fut
+        finally:
+            self._pending.pop(rid, None)
 
     async def call(
         self,
@@ -676,13 +684,28 @@ class DaemonTransport:
     async def cancel_stream(self, stream_id: int) -> None:
         await self._send_json({"frame": "cancel_stream", "stream_id": stream_id})
 
+    @staticmethod
+    def _enqueue_event(queue: asyncio.Queue[dict[str, Any]], msg: dict[str, Any]) -> None:
+        # Slow callbacks cannot block RPC replies or other subscribers.
+        if queue.full():
+            queue.get_nowait()
+        queue.put_nowait(msg)
+
+    def add_listener(self) -> asyncio.Queue[dict[str, Any]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        self._listeners.add(queue)
+        return queue
+
+    def remove_listener(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        self._listeners.discard(queue)
+
     async def next_event(self) -> dict[str, Any]:
         return await self._events_queue.get()
 
     async def close(self) -> None:
         self._closing = True
         self._emit_state("disconnected")
-        pipe = self._pipe
+        pipe, writer = self._pipe, self._writer
         if pipe is not None:
             pipe.request_close()
         if self._reader_task is not None:
@@ -695,10 +718,10 @@ class DaemonTransport:
         if pipe is not None:
             await asyncio.to_thread(pipe.close)
             self._pipe = None
-        if self._writer is not None:
-            self._writer.close()
+        if writer is not None:
+            writer.close()
             try:
-                await self._writer.wait_closed()
+                await writer.wait_closed()
             except OSError:
                 pass
             self._writer = None
