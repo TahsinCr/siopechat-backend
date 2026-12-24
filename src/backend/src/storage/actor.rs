@@ -13,6 +13,10 @@ use std::time::Duration;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::Connection;
 use siopechat_protocol::{ErrorCode, RpcError};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use tokio::sync::oneshot;
 
 use crate::paths::set_private_file_perms;
@@ -54,6 +58,7 @@ enum ActorCmd {
 pub struct StorageActor {
     tx: std_mpsc::Sender<ActorCmd>,
     db_path: PathBuf,
+    revision: Arc<AtomicU64>,
 }
 
 impl StorageActor {
@@ -123,13 +128,22 @@ impl StorageActor {
             })?;
 
         match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self { tx, db_path }),
+            Ok(Ok(())) => Ok(Self {
+                tx,
+                db_path,
+                revision: Arc::default(),
+            }),
             Ok(Err(msg)) => Err(RpcError::new(ErrorCode::StorageError, msg)),
             Err(_) => Err(RpcError::new(
                 ErrorCode::StorageError,
                 "SQLite actor exited during initialization",
             )),
         }
+    }
+
+    // Includes cascading changes from other services. Publish before replying to the writer.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 
     pub fn db_path(&self) -> &Path {
@@ -143,8 +157,14 @@ impl StorageActor {
         F: FnOnce(&mut Connection) -> Result<T, RpcError> + Send + 'static,
     {
         let (done_tx, done_rx) = oneshot::channel();
+        let revision = Arc::clone(&self.revision);
         let job: DbJob = Box::new(move |conn| {
-            let _ = done_tx.send(f(conn));
+            let before = conn.total_changes();
+            let result = f(conn);
+            if conn.total_changes() != before {
+                revision.fetch_add(1, Ordering::Release);
+            }
+            let _ = done_tx.send(result);
         });
         self.tx
             .send(ActorCmd::Exec(job))

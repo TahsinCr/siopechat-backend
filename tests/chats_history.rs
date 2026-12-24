@@ -118,7 +118,6 @@ async fn chat_sync_window_filters_temp_branch_and_ownership() {
         .unwrap();
     assert_eq!(only_user.messages.len(), 2);
     assert!(only_user.messages.iter().all(|m| m.role == Role::User));
-
     // sync_chat merges remote messages while preserving existing local rows.
     state.remote_chat_json.lock().await.insert(
         "conv-1".into(),
@@ -135,6 +134,26 @@ async fn chat_sync_window_filters_temp_branch_and_ownership() {
     assert_eq!(
         engine.chats.get_all_messages(&chat.id).await.unwrap().len(),
         7
+    );
+
+    // Remote catalog IDs differ from the local draft ID even after binding.
+    let mut remote = engine.chats.get_summary(&chat.id).await.unwrap();
+    remote.id = format!("{}::conv-1", a1.key);
+    state.remote_chats.lock().await.push(remote);
+    engine.chats.sync_account(&a1.key).await.unwrap();
+    assert_eq!(
+        engine.chats.get_all_messages(&chat.id).await.unwrap().len(),
+        7
+    );
+    assert_eq!(
+        engine
+            .chats
+            .list(Some(&a1.key), None, 0, None)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
     );
 
     // Custom branch title.
@@ -158,5 +177,35 @@ async fn chat_sync_window_filters_temp_branch_and_ownership() {
         .unwrap_err();
     assert_eq!(mv_err.code, ErrorCode::ValidationError);
 
+    let mut foreign = local_msgs[0].clone();
+    foreign.chat_id = branched.id.clone();
+    let mut first = foreign.clone();
+    first.id = "must-rollback".into();
+    assert!(engine
+        .chats
+        .save_messages(&branched.id, &[first, foreign])
+        .await
+        .is_err());
+    assert!(engine
+        .chats
+        .get_all_messages(&branched.id)
+        .await
+        .unwrap()
+        .iter()
+        .all(|m| m.id != "must-rollback"));
+    assert_eq!(
+        engine.chats.get_all_messages(&chat.id).await.unwrap().len(),
+        7
+    );
+    engine.chats.get_summary(&chat.id).await.unwrap();
+    engine.accounts.remove(&a1.key).await.unwrap();
+    assert_eq!(
+        engine.chats.get_summary(&tmp.id).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        engine.chats.get_summary(&chat.id).await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
     engine.shutdown().await;
 }

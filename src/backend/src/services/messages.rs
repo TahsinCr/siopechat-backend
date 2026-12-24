@@ -348,15 +348,19 @@ impl MessagesService {
                     format!("Stream not active: {stream_id}"),
                 )
             })?;
+        // Capture the live cursor and replay window at the same sequence boundary.
+        let ring = stream.ring.lock().await;
+        if ring
+            .front()
+            .is_some_and(|c| c.seq > last_seq.saturating_add(1))
+        {
+            return Err(RpcError::new(
+                ErrorCode::ProtocolError,
+                "Stream replay window expired",
+            ));
+        }
         let rx = stream.live_tx.subscribe();
-        let replay: Vec<StreamChunk> = stream
-            .ring
-            .lock()
-            .await
-            .iter()
-            .filter(|c| c.seq > last_seq)
-            .cloned()
-            .collect();
+        let replay: Vec<StreamChunk> = ring.iter().filter(|c| c.seq > last_seq).cloned().collect();
         Ok((replay, rx))
     }
 
@@ -434,6 +438,13 @@ impl MessagesService {
             ));
         }
 
+        let edit_ordinal = if action.as_deref() == Some("edit") {
+            self.chats
+                .prepare_edit_turn(&chat_id, target_message_id.as_deref().unwrap_or_default())
+                .await?
+        } else {
+            None
+        };
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (live_tx, live_rx) = broadcast::channel(128);
@@ -483,14 +494,17 @@ impl MessagesService {
             let lock = svc.chats.chat_lock(&chat_id).await;
             let _guard = lock.lock().await;
 
-            let mut user_ord = svc.chats.next_ordinal(&chat_id).await.unwrap_or(0);
-            if action.as_deref() == Some("edit") {
-                if let Some(ref target_id) = target_message_id {
-                    if let Ok(Some(ord)) = svc.chats.prepare_edit_turn(&chat_id, target_id).await {
-                        user_ord = ord;
+            let user_ord = match edit_ordinal {
+                Some(ord) => ord,
+                None => match svc.chats.next_ordinal(&chat_id).await {
+                    Ok(ord) => ord,
+                    Err(err) => {
+                        push_chunk(1, stream_error_update(&chat_id, &err), true).await;
+                        svc.finish_stream(stream_id, &chat_id).await;
+                        return;
                     }
-                }
-            }
+                },
+            };
             if action.as_deref() != Some("retry") {
                 let mut user_attachments = Vec::with_capacity(attachments.len());
                 for path_str in &attachments {
@@ -538,19 +552,16 @@ impl MessagesService {
                     actions: vec!["copy".into(), "edit".into()],
                     created_at: now_unix(),
                 };
-                if let Err(err) = svc.chats.save_messages(&chat_id, &[user_msg]).await {
-                    tracing::warn!(chat_id = %chat_id, error = %err.message, "Failed to persist user message");
-                }
-            }
-
-            let sess = match svc.accounts.session_for(&chat.account_key).await {
-                Ok(s) => s,
-                Err(err) => {
+                if let Err(err) = svc
+                    .chats
+                    .persist_messages(&chat_id, vec![user_msg], edit_ordinal.is_some(), Vec::new())
+                    .await
+                {
                     push_chunk(1, stream_error_update(&chat_id, &err), true).await;
                     svc.finish_stream(stream_id, &chat_id).await;
                     return;
                 }
-            };
+            }
 
             let (ev_tx, mut ev_rx) = mpsc::channel::<StreamUpdate>(64);
             let req = ProviderSendRequest {
@@ -604,7 +615,9 @@ impl MessagesService {
                 Ok(Ok(out)) => {
                     if let Some(ref rid) = out.remote_chat_id {
                         if let Err(err) = svc.chats.bind_remote_id(&chat_id, rid).await {
-                            tracing::warn!(chat_id = %chat_id, remote_id = %rid, error = %err.message, "Failed to bind remote chat ID");
+                            push_chunk(seq + 1, stream_error_update(&chat_id, &err), true).await;
+                            svc.finish_stream(stream_id, &chat_id).await;
+                            return;
                         }
                     }
                     let final_mid = if !out.message_id.is_empty() {
@@ -637,7 +650,9 @@ impl MessagesService {
                             );
                         }
                         Err(err) => {
-                            tracing::warn!(chat_id = %chat_id, message_id = %msg.id, error = %err.message, "Failed to persist assistant message");
+                            push_chunk(seq + 1, stream_error_update(&chat_id, &err), true).await;
+                            svc.finish_stream(stream_id, &chat_id).await;
+                            return;
                         }
                     }
                     let mut done_upd = StreamUpdate::simple(StreamEventKind::Completed, &chat_id);

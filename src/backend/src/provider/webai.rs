@@ -536,7 +536,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                         }
                                     })
                                 };
-                                for _ in 0..20 {
+                                for page_index in 0..20 {
                                     match client.chats().list_page(&cursor, page_limit).await {
                                         Ok(page) => {
                                             let now = crate::concurrency::now_unix();
@@ -566,10 +566,11 @@ impl ProviderBackend for WebAiProviderBackend {
                                                 });
                                             }
                                             match page.next_cursor.filter(|c| !c.is_empty()) {
-                                                Some(next) if seen_cursors.insert(next.clone()) => {
+                                                Some(next) if page_index < 19 && seen_cursors.insert(next.clone()) => {
                                                     cursor = next;
                                                 }
-                                                _ => break,
+                                                Some(_) => { err_opt=Some(incomplete_catalog()); break; }
+                                                None => break,
                                             }
                                         }
                                         Err(e) => {
@@ -581,7 +582,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                 if err_opt.is_none() {
                                     match fetch_all_projects(&client, &acc_key, &prov).await {
                                         Ok(projects) => {
-                                            for proj in projects {
+                                            'projects: for proj in projects {
                                                 let Some(proj_rid) = proj.remote_id else {
                                                     continue;
                                                 };
@@ -589,7 +590,7 @@ impl ProviderBackend for WebAiProviderBackend {
                                                 let mut pcursor = String::new();
                                                 let mut pseen =
                                                     std::collections::HashSet::<String>::new();
-                                                for _ in 0..10 {
+                                                for project_page in 0..10 {
                                                     match client
                                                         .projects()
                                                         .project(&proj_rid)
@@ -645,16 +646,12 @@ impl ProviderBackend for WebAiProviderBackend {
                                                                 .next_cursor
                                                                 .filter(|c| !c.is_empty())
                                                             {
-                                                                Some(next)
-                                                                    if pseen
-                                                                        .insert(next.clone()) =>
-                                                                {
-                                                                    pcursor = next;
-                                                                }
-                                                                _ => break,
+                                                                Some(next) if project_page < 9 && pseen.insert(next.clone())=>pcursor=next,
+                                                                None=>break,
+                                                                Some(_)=>{err_opt=Some(incomplete_catalog());break 'projects;}
                                                             }
                                                         }
-                                                        Err(_) => break,
+                                                        Err(e)=>{err_opt=Some(map_wp_error(e,&prov));break 'projects;}
                                                     }
                                                 }
                                             }
@@ -1701,6 +1698,14 @@ fn parse_updated_at(raw_json: &str) -> f64 {
     }
 }
 
+// A partial catalog must never be mistaken for remote deletions.
+fn incomplete_catalog() -> RpcError {
+    RpcError::new(
+        ErrorCode::BackendError,
+        "Provider catalog pagination incomplete",
+    )
+}
+
 async fn fetch_all_projects(
     client: &AsyncWebAIProvider<Generic>,
     acc_key: &str,
@@ -1710,7 +1715,7 @@ async fn fetch_all_projects(
     let mut seen_ids = std::collections::HashSet::<String>::new();
     let mut seen_cursors = std::collections::HashSet::<String>::new();
     let mut cursor = String::new();
-    for _ in 0..20 {
+    for page_index in 0..20 {
         let page = client
             .projects()
             .list_page(&cursor, 100)
@@ -1737,8 +1742,9 @@ async fn fetch_all_projects(
             });
         }
         match page.next_cursor.filter(|c| !c.is_empty()) {
-            Some(next) if seen_cursors.insert(next.clone()) => cursor = next,
-            _ => break,
+            Some(next) if page_index < 19 && seen_cursors.insert(next.clone()) => cursor = next,
+            Some(_) => return Err(incomplete_catalog()),
+            None => break,
         }
     }
     Ok(out)

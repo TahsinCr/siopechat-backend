@@ -21,9 +21,7 @@ pub struct ChatsService {
     accounts: Arc<AccountsService>,
     events: broadcast::Sender<BroadcastEvent>,
     locks: KeyedLocks,
-    lru: Mutex<BoundedLruCache<String, ChatSummary>>,
-    temp_chats: Mutex<HashMap<String, ChatSummary>>,
-    temp_next_ord: Mutex<HashMap<String, i64>>,
+    lru: Mutex<BoundedLruCache<String, (u64, ChatSummary)>>,
     default_window_size: usize,
 }
 
@@ -41,8 +39,6 @@ impl ChatsService {
             events,
             locks: KeyedLocks::new(),
             lru: Mutex::new(BoundedLruCache::new(max_open_chats.max(1))),
-            temp_chats: Mutex::new(HashMap::new()),
-            temp_next_ord: Mutex::new(HashMap::new()),
             default_window_size: default_window_size.max(1),
         }
     }
@@ -101,11 +97,14 @@ impl ChatsService {
     }
 
     pub async fn get_summary(&self, chat_id: &str) -> Result<ChatSummary, RpcError> {
-        if let Some(tmp) = self.temp_chats.lock().await.get(chat_id) {
-            return Ok(tmp.clone());
+        if let Some(tmp) = self.accounts.temporary.lock().await.get(chat_id) {
+            return Ok(tmp.summary.clone());
         }
-        if let Some(cached) = self.lru.lock().await.get(&chat_id.to_owned()).cloned() {
-            return Ok(cached);
+        let revision = self.db.revision();
+        if let Some((version, cached)) = self.lru.lock().await.get(&chat_id.to_owned()) {
+            if *version == revision {
+                return Ok(cached.clone());
+            }
         }
         let cid = chat_id.to_owned();
         let err_cid = chat_id.to_owned();
@@ -126,7 +125,10 @@ impl ChatsService {
                 })
             })
             .await?;
-        self.lru.lock().await.put(chat_id.to_owned(), row.clone());
+        self.lru
+            .lock()
+            .await
+            .put(chat_id.to_owned(), (revision, row.clone()));
         Ok(row)
     }
 
@@ -198,7 +200,7 @@ impl ChatsService {
                 updated_at: now,
                 synced_at: 0.0,
             };
-            self.temp_chats.lock().await.insert(id, summary.clone());
+            self.accounts.register_temporary(summary.clone()).await?;
             return Ok(summary);
         }
 
@@ -227,7 +229,6 @@ impl ChatsService {
                 Ok(())
             })
             .await?;
-        self.lru.lock().await.put(id.clone(), summary.clone());
         let _ = self.events.send(
             BroadcastEvent::new(EventNames::CHAT_CREATED, now).with_data(
                 json!({ "chat_id": id, "account_key": account_key })
@@ -241,9 +242,9 @@ impl ChatsService {
 
     pub async fn bind_remote_id(&self, chat_id: &str, remote_id: &str) -> Result<(), RpcError> {
         {
-            let mut tmps = self.temp_chats.lock().await;
+            let mut tmps = self.accounts.temporary.lock().await;
             if let Some(tmp) = tmps.get_mut(chat_id) {
-                tmp.remote_id = Some(remote_id.to_owned());
+                tmp.summary.remote_id = Some(remote_id.to_owned());
                 return Ok(());
             }
         }
@@ -264,20 +265,17 @@ impl ChatsService {
     }
 
     pub async fn next_ordinal(&self, chat_id: &str) -> Result<i64, RpcError> {
-        if self.temp_chats.lock().await.contains_key(chat_id) {
-            return Ok(*self.temp_next_ord.lock().await.get(chat_id).unwrap_or(&0));
+        if let Some(temp) = self.accounts.temporary.lock().await.get(chat_id) {
+            return Ok(temp.next_ordinal);
         }
         let cid = chat_id.to_owned();
         self.db
             .query(move |conn| {
-                let res: Option<i64> = conn
-                    .query_row(
-                        "SELECT MAX(ordinal) FROM messages WHERE chat_id = ?1",
-                        params![cid],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                    .flatten();
+                let res: Option<i64> = conn.query_row(
+                    "SELECT MAX(ordinal) FROM messages WHERE chat_id = ?1",
+                    params![cid],
+                    |r| r.get(0),
+                )?;
                 Ok(res.map(|v| v + 1).unwrap_or(0))
             })
             .await
@@ -288,51 +286,61 @@ impl ChatsService {
         chat_id: &str,
         msgs: &[MessageRecord],
     ) -> Result<(), RpcError> {
+        self.persist_messages(chat_id, msgs.to_vec(), false, Vec::new())
+            .await
+    }
+
+    pub(crate) async fn persist_messages(
+        &self,
+        chat_id: &str,
+        msgs: Vec<MessageRecord>,
+        edit: bool,
+        stale: Vec<String>,
+    ) -> Result<(), RpcError> {
+        if msgs.iter().any(|m| m.chat_id != chat_id) {
+            return Err(RpcError::new(
+                ErrorCode::ValidationError,
+                "Message belongs to another chat",
+            ));
+        }
         if msgs.is_empty() {
             return Ok(());
         }
-        if self.temp_chats.lock().await.contains_key(chat_id) {
-            let mut ords = self.temp_next_ord.lock().await;
-            let entry = ords.entry(chat_id.to_owned()).or_insert(0);
-            for m in msgs {
-                if m.ordinal + 1 > *entry {
-                    *entry = m.ordinal + 1;
-                }
+        if let Some(temp) = self.accounts.temporary.lock().await.get_mut(chat_id) {
+            for message in msgs {
+                temp.next_ordinal = temp.next_ordinal.max(message.ordinal.saturating_add(1));
             }
             return Ok(());
         }
-        let cloned = msgs.to_vec();
         let cid = chat_id.to_owned();
         let now = now_unix();
         self.db
             .query(move |conn| {
                 let tx = conn.transaction()?;
-                for m in &cloned {
-                    let parts_j = serde_json::to_string(&m.parts).unwrap_or_else(|_| "[]".into());
-                    let sources_j =
-                        serde_json::to_string(&m.sources).unwrap_or_else(|_| "[]".into());
-                    let artifacts_j =
-                        serde_json::to_string(&m.artifacts).unwrap_or_else(|_| "[]".into());
-                    let research_j = m
-                        .research
-                        .as_ref()
-                        .and_then(|v| serde_json::to_string(v).ok());
-                    let actions_j =
-                        serde_json::to_string(&m.actions).unwrap_or_else(|_| "[]".into());
-                    let metrics_j = m
-                        .metrics
-                        .as_ref()
-                        .and_then(|v| serde_json::to_string(v).ok());
-                    let user_atts_j =
-                        serde_json::to_string(&m.attachments).unwrap_or_else(|_| "[]".into());
-                    tx.execute(
-                        "INSERT INTO messages(
+                if edit {
+                    let target = &msgs[0];
+                    // Only truncate after checking ownership again inside this transaction.
+                    let deleted = tx.execute(
+                        "DELETE FROM messages WHERE chat_id=?1 AND ordinal>=?2 AND EXISTS (
+                         SELECT 1 FROM messages WHERE chat_id=?1 AND ordinal=?2 AND id=?3 AND role='user')",
+                        params![cid, target.ordinal, target.id],
+                    )?;
+                    if deleted == 0 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    }
+                }
+                if !stale.is_empty() {
+                    let mut remove = tx.prepare_cached("DELETE FROM messages WHERE chat_id=?1 AND id=?2")?;
+                    for id in stale {
+                        remove.execute(params![cid, id])?;
+                    }
+                }
+                let mut insert = tx.prepare_cached("INSERT INTO messages(
                             id, chat_id, ordinal, role, text, parts_json, sources_json,
                             artifacts_json, research_json, model, effort, actions_json,
                             created_at, metrics_json, user_attachments_json
                         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
                         ON CONFLICT(id) DO UPDATE SET
-                            chat_id = excluded.chat_id,
                             ordinal = excluded.ordinal,
                             role = excluded.role,
                             text = excluded.text,
@@ -357,7 +365,26 @@ impl ChatsService {
                                 WHEN excluded.user_attachments_json = '[]' AND messages.user_attachments_json != '[]'
                                 THEN messages.user_attachments_json
                                 ELSE excluded.user_attachments_json
-                            END",
+                            END WHERE messages.chat_id = excluded.chat_id")?;
+                for m in msgs {
+                    let parts_j = serde_json::to_string(&m.parts).unwrap_or_else(|_| "[]".into());
+                    let sources_j =
+                        serde_json::to_string(&m.sources).unwrap_or_else(|_| "[]".into());
+                    let artifacts_j =
+                        serde_json::to_string(&m.artifacts).unwrap_or_else(|_| "[]".into());
+                    let research_j = m
+                        .research
+                        .as_ref()
+                        .and_then(|v| serde_json::to_string(v).ok());
+                    let actions_j =
+                        serde_json::to_string(&m.actions).unwrap_or_else(|_| "[]".into());
+                    let metrics_j = m
+                        .metrics
+                        .as_ref()
+                        .and_then(|v| serde_json::to_string(v).ok());
+                    let user_atts_j =
+                        serde_json::to_string(&m.attachments).unwrap_or_else(|_| "[]".into());
+                    let written = insert.execute(
                         params![
                             m.id,
                             m.chat_id,
@@ -380,7 +407,11 @@ impl ChatsService {
                             user_atts_j,
                         ],
                     )?;
+                    if written != 1 {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
                 }
+                drop(insert);
                 tx.execute(
                     "UPDATE chats SET updated_at = ?1 WHERE id = ?2",
                     params![now, cid],
@@ -465,6 +496,8 @@ impl ChatsService {
     }
 
     pub async fn sync_chat(&self, chat_id: &str) -> Result<bool, RpcError> {
+        let lock = self.chat_lock(chat_id).await;
+        let _guard = lock.lock().await;
         let chat = self.get_summary(chat_id).await?;
         if chat.temporary {
             return Ok(false);
@@ -475,16 +508,18 @@ impl ChatsService {
         let sess = self.accounts.session_for(&chat.account_key).await?;
         let raw_json = sess.get_chat_json(&rid).await?;
         let now = now_unix();
-        let parsed = parse_remote_chat_messages(chat_id, &raw_json, now);
+        let (parsed, is_full_tree) = {
+            let value = serde_json::from_str::<serde_json::Value>(&raw_json)
+                .map_err(|e| RpcError::new(ErrorCode::BackendError, e.to_string()))?;
+            (
+                parse_chat_value(chat_id, &value, now),
+                value.get("mapping").is_some_and(|v| v.is_object()),
+            )
+        };
+        drop(raw_json);
         let existing_msgs = self.get_all_messages(chat_id).await?;
-        let existing_by_id: std::collections::HashMap<String, &MessageRecord> =
-            existing_msgs.iter().map(|m| (m.id.clone(), m)).collect();
-        let parsed_ids: std::collections::HashSet<String> =
-            parsed.iter().map(|m| m.id.clone()).collect();
-        let is_full_tree = serde_json::from_str::<serde_json::Value>(&raw_json)
-            .ok()
-            .and_then(|v| v.as_object().map(|o| o.contains_key("mapping")))
-            .unwrap_or(false);
+        let existing_by_id: HashMap<_, _> = existing_msgs.iter().map(|m| (&m.id, m)).collect();
+        let parsed_ids: std::collections::HashSet<_> = parsed.iter().map(|m| &m.id).collect();
         let mut changed = parsed.iter().any(|m| match existing_by_id.get(&m.id) {
             None => true,
             Some(prev) => prev.text != m.text || prev.role != m.role || prev.ordinal != m.ordinal,
@@ -514,22 +549,8 @@ impl ChatsService {
                     .map(|m| m.id.clone())
                     .collect()
             };
-            if !stale.is_empty() {
-                changed = true;
-                let cid = chat_id.to_owned();
-                self.db
-                    .query(move |conn| {
-                        for sid in stale {
-                            conn.execute(
-                                "DELETE FROM messages WHERE chat_id = ?1 AND id = ?2",
-                                params![cid, sid],
-                            )?;
-                        }
-                        Ok(())
-                    })
-                    .await?;
-            }
-            self.save_messages(chat_id, &parsed).await?;
+            changed |= !stale.is_empty();
+            self.persist_messages(chat_id, parsed, false, stale).await?;
         }
         let cid = chat_id.to_owned();
         self.db
@@ -631,117 +652,99 @@ impl ChatsService {
         chat_id: &str,
         target_message_id: &str,
     ) -> Result<Option<i64>, RpcError> {
-        if self.temp_chats.lock().await.contains_key(chat_id) {
+        if self.accounts.temporary.lock().await.contains_key(chat_id) {
             return Ok(None);
         }
         let cid = chat_id.to_owned();
         let tid = target_message_id.to_owned();
-        let ord = self
-            .db
-            .query(move |conn| {
-                let found: Option<i64> = conn
-                    .query_row(
-                        "SELECT ordinal FROM messages WHERE chat_id = ?1 AND id = ?2",
-                        params![cid, tid],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                if let Some(target_ord) = found {
-                    conn.execute(
-                        "DELETE FROM messages WHERE chat_id = ?1 AND ordinal >= ?2",
-                        params![cid, target_ord],
-                    )?;
-                }
-                Ok(found)
+        self.db
+            .run(move |conn| {
+                conn.query_row(
+                    "SELECT ordinal FROM messages WHERE chat_id=?1 AND id=?2 AND role='user'",
+                    params![cid, tid],
+                    |r| r.get(0),
+                )
+                .map(Some)
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => RpcError::new(
+                        ErrorCode::ValidationError,
+                        "Edit target must be a user message in this chat",
+                    ),
+                    _ => RpcError::new(ErrorCode::StorageError, e.to_string()),
+                })
             })
-            .await?;
-        if ord.is_some() {
-            self.lru.lock().await.remove(&chat_id.to_owned());
-        }
-        Ok(ord)
+            .await
     }
 
     pub async fn sync_account(&self, account_key: &str) -> Result<bool, RpcError> {
         let sess = self.accounts.session_for(account_key).await?;
+        let started = now_unix();
         let remote = sess.list_chats(100).await?;
         let ak = account_key.to_owned();
-        let (changed, pruned_ids) = self
-            .db
-            .query(move |conn| {
-                let mut existing: std::collections::HashMap<String, (String, Option<String>)> =
-                    std::collections::HashMap::new();
-                {
-                    let mut stmt = conn.prepare(
-                        "SELECT id, title, project_id FROM chats WHERE account_key = ?1",
-                    )?;
-                    let rows = stmt.query_map(params![ak], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                        ))
-                    })?;
-                    for row in rows {
-                        let (id, title, proj) = row?;
-                        existing.insert(id, (title, proj));
-                    }
+        let changed = self.db.query(move |conn| {
+            let tx = conn.transaction()?;
+            // Preserve stable local IDs. A provider ID is scoped to its account.
+            let mut existing = HashMap::new();
+            {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT remote_id, id, title, project_id, updated_at FROM chats
+                     WHERE account_key = ?1 AND remote_id IS NOT NULL"
+                )?;
+                let mut rows = stmt.query(params![ak])?;
+                while let Some(row) = rows.next()? {
+                    let remote_id: String = row.get(0)?;
+                    let id: String = row.get(1)?;
+                    let title: String = row.get(2)?;
+                    let project: Option<String> = row.get(3)?;
+                    let updated: f64 = row.get(4)?;
+                    existing.insert(remote_id, (id, title, project, updated));
                 }
-                let mut changed = false;
-                let tx = conn.transaction()?;
-                let remote_ids: std::collections::HashSet<&str> =
-                    remote.iter().map(|c| c.id.as_str()).collect();
-                for c in &remote {
-                    let is_changed = match existing.get(&c.id) {
-                        None => true,
-                        Some((t, p)) => t != &c.title || p != &c.project_id,
-                    };
-                    if is_changed {
-                        changed = true;
-                    }
-                    tx.execute(
-                        "INSERT INTO chats(id, account_key, remote_id, title, project_id, updated_at, synced_at)
-                         VALUES(?1,?2,?3,?4,?5,?6,?7)
-                         ON CONFLICT(id) DO UPDATE SET
-                            title = excluded.title,
-                            project_id = excluded.project_id,
-                            updated_at = CASE WHEN excluded.updated_at > 0 THEN excluded.updated_at ELSE chats.updated_at END,
-                            synced_at = excluded.synced_at",
-                        params![c.id, c.account_key, c.remote_id, c.title, c.project_id, c.updated_at, c.synced_at],
-                    )?;
-                }
-                // Prune deleted remote-backed chats while preserving local-only unsent drafts (remote_id IS NULL).
-                let stale: Vec<String> = {
-                    let mut stmt = tx.prepare(
-                        "SELECT id FROM chats WHERE account_key = ?1 AND remote_id IS NOT NULL",
-                    )?;
-                    let rows = stmt.query_map(params![ak], |r| r.get::<_, String>(0))?;
-                    let mut ids = Vec::new();
-                    for r in rows {
-                        let id = r?;
-                        if !remote_ids.contains(id.as_str()) {
-                            ids.push(id);
-                        }
-                    }
-                    ids
-                };
-                for id in &stale {
-                    tx.execute(
-                        "UPDATE accounts SET active_chat_id = NULL WHERE active_chat_id = ?1",
-                        params![id],
-                    )?;
-                    tx.execute("DELETE FROM chats WHERE id = ?1", params![id])?;
-                    changed = true;
-                }
-                tx.commit()?;
-                Ok((changed, stale))
-            })
-            .await?;
-        if !pruned_ids.is_empty() {
-            let mut lru = self.lru.lock().await;
-            for id in &pruned_ids {
-                lru.remove(id);
             }
-        }
+            let mut changed = false;
+            {
+                let mut upsert = tx.prepare_cached(
+                    "INSERT INTO chats(id, account_key, remote_id, title, project_id, updated_at, synced_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(id) DO UPDATE SET
+                        title = excluded.title,
+                        project_id = excluded.project_id,
+                        updated_at = CASE WHEN excluded.updated_at > 0 THEN excluded.updated_at ELSE chats.updated_at END,
+                        synced_at = excluded.synced_at
+                     WHERE chats.account_key = excluded.account_key AND chats.remote_id IS excluded.remote_id"
+                )?;
+                for chat in remote {
+                    if chat.account_key != ak {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                    let previous = chat.remote_id.as_ref().and_then(|rid| existing.remove(rid));
+                    let id = match previous {
+                        Some((local, title, project, updated)) => {
+                            if updated > started { continue; }
+                            changed |= title != chat.title || project != chat.project_id;
+                            local
+                        }
+                        None => {
+                            changed = true;
+                            chat.id
+                        }
+                    };
+                    let count = upsert.execute(params![
+                        id, ak, chat.remote_id, chat.title, chat.project_id, chat.updated_at, chat.synced_at
+                    ])?;
+                    if count != 1 {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                }
+            }
+            for (id, _, _, updated) in existing.into_values() {
+                if updated > started { continue; }
+                tx.execute("UPDATE accounts SET active_chat_id = NULL WHERE active_chat_id = ?1", params![id])?;
+                tx.execute("DELETE FROM chats WHERE id = ?1", params![id])?;
+                changed = true;
+            }
+            tx.commit()?;
+            Ok(changed)
+        }).await?;
         if changed {
             let _ = self.events.send(
                 BroadcastEvent::new(EventNames::CHAT_SYNCED, now_unix()).with_data(
@@ -764,9 +767,9 @@ impl ChatsService {
             }
         }
         if chat.temporary {
-            if let Some(tmp) = self.temp_chats.lock().await.get_mut(chat_id) {
-                tmp.title = title.to_owned();
-                return Ok(tmp.clone());
+            if let Some(tmp) = self.accounts.temporary.lock().await.get_mut(chat_id) {
+                tmp.summary.title = title.to_owned();
+                return Ok(tmp.summary.clone());
             }
         }
         let cid = chat_id.to_owned();
@@ -805,8 +808,7 @@ impl ChatsService {
             }
         }
         if chat.temporary {
-            self.temp_chats.lock().await.remove(chat_id);
-            self.temp_next_ord.lock().await.remove(chat_id);
+            self.release_temporary(chat_id).await;
             return Ok(());
         }
         let cid = chat_id.to_owned();
@@ -962,6 +964,11 @@ impl ChatsService {
             ),
         );
         Ok(updated)
+    }
+
+    /// Release in-memory context without deleting any provider conversation.
+    pub async fn release_temporary(&self, chat_id: &str) {
+        self.accounts.temporary.lock().await.remove(chat_id);
     }
 
     pub async fn evict(&self, chat_id: &str) {
@@ -1304,7 +1311,11 @@ pub fn parse_remote_chat_messages(chat_id: &str, raw_json: &str, now: f64) -> Ve
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
         return Vec::new();
     };
-    if let serde_json::Value::Array(arr) = &val {
+    parse_chat_value(chat_id, &val, now)
+}
+
+fn parse_chat_value(chat_id: &str, val: &serde_json::Value, now: f64) -> Vec<MessageRecord> {
+    if let serde_json::Value::Array(arr) = val {
         return extract_gemini_messages(chat_id, arr, now);
     }
     let Some(obj) = val.as_object() else {

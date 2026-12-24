@@ -215,6 +215,39 @@ async fn user_attachments_persist_on_send_and_edit_replaces_turn() {
     assert_eq!(after_edit[0].text, "updated prompt");
     assert_eq!(after_edit[1].text, "reply:updated prompt");
 
+    let other = engine
+        .chats
+        .create(&acc.key, Some("Other"), None, false)
+        .await
+        .unwrap();
+    for (cid, mid) in [(&other.id, &user_msg_id), (&chat.id, &after_edit[1].id)] {
+        let result = engine
+            .messages
+            .start_send(
+                cid.clone(),
+                "invalid edit".into(),
+                None,
+                None,
+                None,
+                Some("edit".into()),
+                Some(mid.clone()),
+                vec![],
+                None,
+            )
+            .await;
+        assert!(matches!(result,Err(e) if e.code==siopechat_protocol::ErrorCode::ValidationError));
+    }
+    assert_eq!(
+        engine.chats.get_all_messages(&chat.id).await.unwrap(),
+        after_edit
+    );
+    assert!(engine
+        .chats
+        .get_all_messages(&other.id)
+        .await
+        .unwrap()
+        .is_empty());
+
     // Pre-stream validation rejects unknown tool names without allocating a stream.
     let bad_tool = engine
         .messages
