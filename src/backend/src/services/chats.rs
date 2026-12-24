@@ -455,33 +455,52 @@ impl ChatsService {
         if !has_advanced {
             return self.get_messages(chat_id, limit, before_ordinal).await;
         }
-        let mut all = self.get_all_messages(chat_id).await?;
-        if let Some(before) = before_ordinal {
-            all.retain(|m| m.ordinal < before);
-        }
-        if let Some(from) = from_ordinal {
-            all.retain(|m| m.ordinal >= from);
-        }
-        if let Some(to) = to_ordinal {
-            all.retain(|m| m.ordinal <= to);
-        }
-        if let Some(role_filter) = roles.filter(|r| !r.is_empty()) {
-            all.retain(|m| {
-                role_filter
-                    .iter()
-                    .any(|rf| rf.eq_ignore_ascii_case(m.role.as_str()))
-            });
-        }
-        let mut has_older = false;
-        if let Some(h) = head {
-            let take = h.max(1);
-            all.truncate(take);
-        } else if let Some(t) = tail.or(limit) {
-            let take = t.max(1);
-            if all.len() > take {
-                has_older = true;
-                all = all.split_off(all.len() - take);
-            }
+        // Keep filtering in SQLite so a five-row window never decodes the entire archive.
+        let cid = chat_id.to_owned();
+        let limit = head
+            .or(tail)
+            .or(limit)
+            .map(|n| n.max(1))
+            .unwrap_or(usize::MAX);
+        let descending = head.is_none();
+        let order = if descending { "DESC" } else { "ASC" };
+        let fetch =
+            i64::try_from(limit.saturating_add(usize::from(descending))).unwrap_or(i64::MAX);
+        let roles = roles.filter(|r| !r.is_empty()).map(|r| {
+            let names: Vec<_> = r.iter().map(|name| name.to_ascii_lowercase()).collect();
+            serde_json::Value::from(names).to_string()
+        });
+        let mut all = self
+            .db
+            .query(move |conn| {
+                let sql = format!(
+                    "SELECT id, chat_id, ordinal, role, text, parts_json, sources_json,
+                        artifacts_json, research_json, model, effort, actions_json,
+                        created_at, metrics_json, user_attachments_json
+                 FROM messages WHERE chat_id = ?1 AND ordinal >= ?2 AND ordinal <= ?3
+                   AND (?4 IS NULL OR ordinal < ?4)
+                   AND (?5 IS NULL OR role IN (SELECT value FROM json_each(?5)))
+                 ORDER BY ordinal {order} LIMIT ?6"
+                );
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let rows = stmt.query_map(
+                    params![
+                        cid,
+                        from_ordinal.unwrap_or(i64::MIN),
+                        to_ordinal.unwrap_or(i64::MAX),
+                        before_ordinal,
+                        roles,
+                        fetch
+                    ],
+                    Self::row_to_message,
+                )?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await?;
+        let has_older = descending && all.len() > limit;
+        if descending {
+            all.truncate(limit);
+            all.reverse();
         }
         let oldest_ordinal = all.first().map(|m| m.ordinal);
         let newest_ordinal = all.last().map(|m| m.ordinal);

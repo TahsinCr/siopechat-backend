@@ -118,6 +118,23 @@ async fn chat_sync_window_filters_temp_branch_and_ownership() {
         .unwrap();
     assert_eq!(only_user.messages.len(), 2);
     assert!(only_user.messages.iter().all(|m| m.role == Role::User));
+    let bounded = engine
+        .chats
+        .get_messages_filtered(
+            &chat.id,
+            Some(1),
+            Some(5),
+            None,
+            None,
+            Some(1),
+            Some(4),
+            Some(&["UsEr".into()]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bounded.messages[0].ordinal, 4);
+    assert!(bounded.has_older);
+
     // sync_chat merges remote messages while preserving existing local rows.
     state.remote_chat_json.lock().await.insert(
         "conv-1".into(),
