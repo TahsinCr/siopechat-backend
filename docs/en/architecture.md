@@ -37,7 +37,7 @@ Clients **never** kill, overwrite, or restart a running daemon directly:
 2. If the running daemon speaks a compatible protocol range, the client works immediately without waiting.
 3. The daemon verifies that the candidate is strictly newer (forward-only semver check) and stores it as a pending upgrade.
 4. Once idle and drained, the daemon safely transitions to the newer binary.
-5. Passive update checks run at most daily and **only emit a notification** (`update_notice` / `update.available`)—binaries are never downloaded silently.
+5. `updater.check` reports installation details and suggested commands offline. Clients handle remote version checks.
 
 ## Storage & Encryption
 
@@ -69,7 +69,7 @@ The Rust `webai-provider` async client contains raw C pointers and is `!Send`. R
 
 ## Zero-Polling Scheduler (`src/backend/src/services/scheduler.rs`)
 
-- Uses `croner` to calculate the exact next trigger instant and sleeps with `tokio::time::sleep_until`—zero periodic polling loops.
+- Cron expressions use the selected IANA time zone. The scheduler sleeps until the next deadline for up to 24 hours and wakes when schedules change.
 - Supports explicit misfire policies when the machine was asleep or powered off:
   - `skip` — skip missed runs and schedule the next future occurrence.
   - `run_once` — fire once on wake to catch up, then resume the normal schedule.

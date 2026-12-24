@@ -17,7 +17,7 @@ Every message over Unix Domain Socket (`0600`) or Windows Named Pipe (`\\.\pipe\
    - Optional `candidate_daemon_version` and `candidate_daemon_path` (forward-only upgrade hint)
 2. Daemon replies with:
    - `ServerHello`: `protocol_version`, `daemon_version`, `daemon_pid`, `state`, `capabilities`, optional `update_notice`, `active_clients`, `active_jobs`
-   - Or `HelloError`: `client_upgrade_required` or `daemon_upgrade_required`
+   - Or `HelloError`: `client_upgrade_required` or `daemon_incompatible`
 
 ### Stream Ordering Guarantee
 
@@ -29,7 +29,7 @@ For both message streaming (`messages.send`) and live audio dictation (`audio.se
 | --- | --- |
 | `protocol_error` | Invalid frame length, malformed JSON, or unexpected frame kind |
 | `client_upgrade_required` | Running daemon speaks a newer protocol than the client supports |
-| `daemon_upgrade_required` | Running daemon is older than the client's minimum protocol version |
+| `daemon_incompatible` | Running daemon is older than the client's minimum protocol version |
 | `daemon_unavailable` | Could not connect to or spawn `siopechat-daemon` |
 | `not_found` | Requested account, chat, project, schedule, or audio session does not exist |
 | `validation_error` | Missing or invalid RPC parameter / oversized frame |
@@ -38,7 +38,7 @@ For both message streaming (`messages.send`) and live audio dictation (`audio.se
 
 ## RPC Services Surface
 
-Both `SiopeClient` (Rust) and `SiopeBackend` (Python `asyncio`) expose the same 12 logical service groups:
+The following groups describe daemon RPCs. Rust and Python expose different sets of typed helpers.
 
 | Service | Operations |
 | --- | --- |
@@ -99,3 +99,7 @@ let hits = client.search("istanbul").await?;
 
 - `siopechat-daemon --root <dir> [--mock]` — start or attach to the single-instance local daemon (`--mock` runs offline with deterministic fake providers).
 - `siopechat-daemon auth-extract <provider> [options]` — one-shot local browser cookie extraction emitting JSON for remote-server import workflows.
+
+## Sync and event delivery
+
+The optional `errors` field maps failed service names to error codes in `sync.account` and `sync.all` results. If every service fails, `sync.account` returns an RPC error. Each Python event subscriber has a 256-item queue that drops its oldest entry on overflow. Reload history if `last_seq` predates the replay window.

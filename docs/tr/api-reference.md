@@ -17,7 +17,7 @@ Unix Domain Socket (`0600`) veya Windows Named Pipe (`\\.\pipe\siopechat-daemon-
    - İsteğe bağlı `candidate_daemon_version` ve `candidate_daemon_path` (ileri yönlü güncelleme ipucu)
 2. Daemon yanıt verir:
    - `ServerHello`: `protocol_version`, `daemon_version`, `daemon_pid`, `state`, `capabilities`, isteğe bağlı `update_notice`, `active_clients`, `active_jobs`
-   - Veya `HelloError`: `client_upgrade_required` / `daemon_upgrade_required`
+   - Veya `HelloError`: `client_upgrade_required` / `daemon_incompatible`
 
 ### Akış Sıralama Garantisi
 
@@ -29,7 +29,7 @@ Hem mesaj akışında (`messages.send`) hem canlı ses diktesinde (`audio.sessio
 | --- | --- |
 | `protocol_error` | Geçersiz çerçeve uzunluğu, bozuk JSON veya beklenmeyen çerçeve türü |
 | `client_upgrade_required` | Çalışan daemon istemcinin desteklediğinden daha yeni bir protokol konuşuyor |
-| `daemon_upgrade_required` | Çalışan daemon istemcinin desteklediği en düşük protokolün altında |
+| `daemon_incompatible` | Çalışan daemon istemcinin desteklediği en düşük protokolün altında |
 | `daemon_unavailable` | `siopechat-daemon` başlatılamadı veya bağlantı kurulamadı |
 | `not_found` | İstenen hesap, sohbet, proje, zamanlayıcı veya ses oturumu bulunamadı |
 | `validation_error` | Eksik/geçersiz RPC parametresi veya aşırı büyük çerçeve |
@@ -38,7 +38,7 @@ Hem mesaj akışında (`messages.send`) hem canlı ses diktesinde (`audio.sessio
 
 ## RPC Servis Yüzeyi
 
-Hem `SiopeClient` (Rust) hem `SiopeBackend` (Python `asyncio`) aynı 12 mantıksal servis grubunu sunar:
+Aşağıdaki gruplar daemon RPC yüzeyidir. Python ve Rust SDK’larının sunduğu yardımcı metotlar farklılık gösterir.
 
 | Servis | İşlemler |
 | --- | --- |
@@ -99,3 +99,7 @@ let hits = client.search("istanbul").await?;
 
 - `siopechat-daemon --root <dizin> [--mock]` — tekil yerel daemon’ı başlatır veya ona bağlanır (`--mock` deterministik sahte sağlayıcılarla çevrimdışı çalışır).
 - `siopechat-daemon auth-extract <sağlayıcı> [seçenekler]` — uzak sunucu içe aktarma akışları için yerel tarayıcıdan tek seferlik JSON çerez çıktısı üretir.
+
+## Eşitleme ve olay teslimi
+
+`sync.account` ve `sync.all` sonuçlarında `errors` alanı başarısız servis adlarını hata kodlarıyla eşler. Tümü başarısız olursa `sync.account` RPC hatası döndürür. Python SDK her olay abonesi için 256 öğelik ayrı kuyruk kullanır. Kuyruk dolduğunda en eski öğe düşer. Akışta `last_seq` saklanan aralığın gerisindeyse geçmişi yeniden okuyun.

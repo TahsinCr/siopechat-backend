@@ -37,7 +37,7 @@ stateDiagram-v2
 2. Çalışan daemon uyumlu protokol aralığındaysa istemci beklemeden çalışmaya devam eder.
 3. Daemon adayın yalnızca daha yeni bir sürüm olduğunu doğrular (ileri yönlü semver kontrolü) ve bekleyen güncelleme olarak kaydeder.
 4. Boşta ve güvenli duruma geçtiğinde daemon yeni ikiliye geçer.
-5. Pasif güncelleme kontrolleri günde en fazla bir kez yapılır ve **yalnızca bildirim üretir** (`update_notice` / `update.available`) — sessiz binary indirmesi yapılmaz.
+5. `updater.check` kurulum yöntemini ve önerilen komutu çevrimdışı döndürür. Uzak sürüm kontrolü istemciye aittir.
 
 ## Depolama ve Şifreleme
 
@@ -69,7 +69,7 @@ Rust `webai-provider` async istemcisi ham C işaretçileri barındırdığı iç
 
 ## Sıfır Polling Zamanlayıcı (`src/backend/src/services/scheduler.rs`)
 
-- `croner` ile tam bir sonraki tetikleme anını hesaplar ve `tokio::time::sleep_until` ile uyur — arka planda sürekli yoklama döngüsü yoktur.
+- Cron ifadeleri seçilen IANA saat diliminde hesaplanır. Zamanlayıcı bir sonraki işe kadar en fazla 24 saat uyur ve takvim değişince uyanır.
 - Bilgisayar uykudayken veya kapalıyken kaçırılan işler için açık misfire politikaları desteklenir:
   - `skip` — kaçırılan çalıştırmayı atlar ve bir sonraki gelecek zamana planlar.
   - `run_once` — uyanınca tek bir telafi çalıştırması yapar ve normal takvime devam eder.
