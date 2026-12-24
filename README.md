@@ -17,7 +17,7 @@
 Rebuilt from scratch in **v2.0.0** as a lightweight Rust workspace powered by [WebAI Provider][webai-provider] (`v3`). Instead of embedding duplicate database and provider engines inside every app, a single shared `siopechat-daemon` process coordinates storage, encrypted credentials, streaming, binary PCM16 audio dictation, and a zero-polling cron scheduler across [SiopeChat][siopechat], [SiopeChat MCP][siopechat-mcp], and future desktop, mobile, bridge, and server clients.
 
 > **Scope note:** SiopeChat Backend is an independent engine for web chat sessions. It uses your existing browser sessions via [WebAI Provider][webai-provider] and requires **no official developer API keys**. Available models, features, and usage limits depend on your web AI subscription and account tier. Provider web protocols can change without notice; this project is not affiliated with OpenAI, Anthropic, Google, or xAI.
->
+
 > **Gemini note:** Because Google tightened bot checks on Gemini's newer web flow and this backend does not run a hidden browser or try to bypass those checks, it continues using the established direct web method. Temporary Gemini chats usually feel fast, while saved chats and follow-ups can occasionally be slower than in a browser or ask you to refresh your login (for example after `code=1097`).
 
 [Highlights][features] · [Workspace Crates][crates] · [SiopeChat Ecosystem][ecosystem] · [Installation][install] · [Quick Start][quickstart] · [Core Architecture][architecture] · [Development][development] · [Dependencies][dependencies]

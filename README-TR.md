@@ -17,7 +17,7 @@
 **v2.0.0** ile [WebAI Provider][webai-provider] (`v3`) üzerine sıfırdan hafif bir Rust workspace olarak yeniden inşa edildi. Her uygulamaya ayrı veritabanı ve sağlayıcı motoru gömmek yerine tek bir ortak `siopechat-daemon` süreci; depolamayı, şifreli kimlik bilgilerini, canlı akışı, ikili PCM16 ses diktesini ve sıfır polling zamanlayıcıyı [SiopeChat][siopechat], [SiopeChat MCP][siopechat-mcp] ve gelecekteki masaüstü, mobil, bridge ve sunucu istemcileri için eşgüdümler.
 
 > **Kapsam notu:** SiopeChat Backend, web sohbet oturumları için bağımsız bir motordur. [WebAI Provider][webai-provider] aracılığıyla mevcut tarayıcı oturumlarınızı kullanır; **resmî geliştirici API anahtarı gerektirmez**. Kullanılabilen modeller, özellikler ve kullanım sınırları ilgili web AI aboneliğinize ve hesap düzeyinize göre değişiklik gösterir. Sağlayıcı web protokolleri önceden haber verilmeksizin değişebilir; bu proje OpenAI, Anthropic, Google veya xAI ile ilişkili değildir.
->
+
 > **Gemini notu:** Google, Gemini'nin yeni web akışında bot kontrollerini sıkılaştırdığı ve bu backend arka planda gizli tarayıcı çalıştırmadığı / bu kontrolleri aşmaya çalışmadığı için oturmuş eski doğrudan web yöntemini kullanmaya devam eder. Geçici Gemini sohbetleri genelde hızlıdır; kayıtlı sohbetler ve devam mesajları zaman zaman tarayıcıdan daha yavaş dönebilir veya oturum yenileme (ör. `code=1097` sonrası) gerektirebilir.
 
 [Öne Çıkan Özellikler][features] · [Workspace Crate’leri][crates] · [SiopeChat Ailesi][ecosystem] · [Kurulum][install] · [Hızlı Başlangıç][quickstart] · [Çekirdek Mimari][architecture] · [Geliştirme][development] · [Bağımlılıklar][dependencies]
