@@ -59,7 +59,22 @@ impl DownloadsService {
                 }
             })
             .collect();
-        let trimmed = cleaned.trim().trim_matches('.');
+        let trimmed = cleaned.trim_matches([' ', '.']);
+        // Keep names portable when downloads are shared with a Windows client.
+        let stem = trimmed
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        if matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN")
+            || ["LPT", "COM"].iter().any(|prefix| {
+                stem.strip_prefix(prefix)
+                    .is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+            })
+        {
+            return format!("_{trimmed}");
+        }
         if trimmed.is_empty() {
             fallback.to_owned()
         } else {
@@ -67,35 +82,46 @@ impl DownloadsService {
         }
     }
 
-    async fn unique_dest(&self, dir: &Path, desired: &str) -> Result<PathBuf, RpcError> {
-        let safe_name = Self::sanitize_filename(desired, "file.bin");
-        let base =
-            safe_join(dir, &safe_name).map_err(|e| RpcError::new(ErrorCode::ValidationError, e))?;
-        if !tokio::fs::try_exists(&base).await.unwrap_or(false) {
-            return Ok(base);
-        }
-        let stem = Path::new(&safe_name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file");
-        let ext = Path::new(&safe_name)
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        for idx in 1..10_000 {
-            let candidate_name = if ext.is_empty() {
-                format!("{stem}-{idx}")
-            } else {
-                format!("{stem}-{idx}.{ext}")
-            };
-            let candidate = safe_join(dir, &candidate_name)
-                .map_err(|e| RpcError::new(ErrorCode::ValidationError, e))?;
-            if !tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
-                return Ok(candidate);
+    async fn write_unique(&self, desired: &str, bytes: Vec<u8>) -> Result<PathBuf, RpcError> {
+        let name = Self::sanitize_filename(desired, "file.bin");
+        let dir = self.paths.downloads_dir.clone();
+        // One blocking job per file. Exclusive creation also arbitrates between processes.
+        tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
+            use std::io::{ErrorKind, Write};
+            let path = Path::new(&name);
+            let stem = path.file_stem().and_then(|v| v.to_str()).unwrap_or("file");
+            let ext = &name[stem.len()..];
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
             }
-        }
-        let unique = format!("{}-{}", uuid::Uuid::new_v4().simple(), safe_name);
-        safe_join(dir, &unique).map_err(|e| RpcError::new(ErrorCode::ValidationError, e))
+            for index in 0..=32 {
+                let candidate = match index {
+                    0 => name.clone(),
+                    32 => format!("{stem}-{}{ext}", uuid::Uuid::new_v4().simple()),
+                    _ => format!("{stem}-{index}{ext}"),
+                };
+                let dest = safe_join(&dir, &candidate).map_err(std::io::Error::other)?;
+                let mut file = match options.open(&dest) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                };
+                if let Err(e) = file.write_all(&bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(e);
+                }
+                return Ok(dest);
+            }
+            Err(ErrorKind::AlreadyExists.into())
+        })
+        .await
+        .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?
+        .map_err(|e| RpcError::new(ErrorCode::StorageError, format!("File write failed: {e}")))
     }
 
     fn is_within_allowed_dirs(&self, candidate: &Path) -> bool {
@@ -233,7 +259,6 @@ impl DownloadsService {
         let desired = filename
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&art.name);
-        let dest = self.unique_dest(&self.paths.downloads_dir, desired).await?;
 
         let (bytes, mime) = if let Some(lp) = &art.local_path {
             let p = Path::new(lp);
@@ -260,12 +285,8 @@ impl DownloadsService {
             ));
         };
 
-        tokio::fs::write(&dest, &bytes).await.map_err(|e| {
-            RpcError::new(
-                ErrorCode::StorageError,
-                format!("Download write failed: {e}"),
-            )
-        })?;
+        let size_bytes = bytes.len() as u64;
+        let dest = self.write_unique(desired, bytes).await?;
         let final_name = dest
             .file_name()
             .and_then(|s| s.to_str())
@@ -279,7 +300,7 @@ impl DownloadsService {
             name: final_name,
             path: dest.to_string_lossy().into_owned(),
             mime_type: if mime.is_empty() { art.mime_type } else { mime },
-            size_bytes: bytes.len() as u64,
+            size_bytes,
             state: DownloadState::Completed,
             error: None,
             created_at: now_unix(),
@@ -322,7 +343,6 @@ impl DownloadsService {
         let desired = filename
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&att.name);
-        let dest = self.unique_dest(&self.paths.downloads_dir, desired).await?;
 
         let (bytes, mime) = if let Some(lp) = &att.local_path {
             let data = tokio::fs::read(lp).await.map_err(|e| {
@@ -337,12 +357,8 @@ impl DownloadsService {
             sess.download_resource(&rid, &att.id).await?
         };
 
-        tokio::fs::write(&dest, &bytes).await.map_err(|e| {
-            RpcError::new(
-                ErrorCode::StorageError,
-                format!("Download write failed: {e}"),
-            )
-        })?;
+        let size_bytes = bytes.len() as u64;
+        let dest = self.write_unique(desired, bytes).await?;
         let final_name = dest
             .file_name()
             .and_then(|s| s.to_str())
@@ -356,7 +372,7 @@ impl DownloadsService {
             name: final_name,
             path: dest.to_string_lossy().into_owned(),
             mime_type: if mime.is_empty() { att.mime_type } else { mime },
-            size_bytes: bytes.len() as u64,
+            size_bytes,
             state: DownloadState::Completed,
             error: None,
             created_at: now_unix(),
@@ -412,18 +428,22 @@ impl DownloadsService {
                 "Preview path is outside allowed downloads/artifacts directories",
             ));
         }
-        let meta = tokio::fs::metadata(path)
+        use tokio::io::AsyncReadExt;
+        let file = tokio::fs::File::open(path)
             .await
-            .map_err(|e| RpcError::new(ErrorCode::NotFound, format!("File not found: {e}")))?;
-        let data = tokio::fs::read(path).await.map_err(|e| {
-            RpcError::new(ErrorCode::StorageError, format!("Failed reading file: {e}"))
-        })?;
-        let byte_cap = max_bytes.clamp(1, MAX_PREVIEW_BYTES);
-        let slice = if data.len() > byte_cap {
-            &data[..byte_cap]
-        } else {
-            &data[..]
-        };
+            .map_err(|e| RpcError::new(ErrorCode::NotFound, e.to_string()))?;
+        let meta = file
+            .metadata()
+            .await
+            .map_err(|e| RpcError::new(ErrorCode::StorageError, e.to_string()))?;
+        let cap = max_bytes.clamp(1, MAX_PREVIEW_BYTES) as u64;
+        let mut data = Vec::with_capacity(meta.len().min(cap) as usize);
+        file.take(cap)
+            .read_to_end(&mut data)
+            .await
+            .map_err(|e| RpcError::new(ErrorCode::StorageError, e.to_string()))?;
+        let slice = data.as_slice();
+        let truncated = meta.len() > data.len() as u64;
         let is_binary = slice.contains(&0);
         let name = path
             .file_name()
@@ -442,22 +462,19 @@ impl DownloadsService {
                 mime_type: detected_mime,
                 language: ext,
                 text: String::new(),
-                truncated: data.len() > slice.len(),
+                truncated,
                 is_binary: true,
                 size_bytes: meta.len(),
             });
         }
         // Respect UTF-8 character boundaries when slicing raw bytes.
-        let mut valid_len = slice.len();
-        while valid_len > 0 && std::str::from_utf8(&slice[..valid_len]).is_err() {
-            valid_len -= 1;
-        }
-        let text = if valid_len > 0 {
-            String::from_utf8_lossy(&slice[..valid_len]).into_owned()
-        } else {
-            String::new()
+        let text = match std::str::from_utf8(slice) {
+            Ok(valid) => valid.to_owned(),
+            Err(e) if e.error_len().is_none() && truncated => {
+                String::from_utf8_lossy(&slice[..e.valid_up_to()]).into_owned()
+            }
+            Err(_) => String::from_utf8_lossy(slice).into_owned(),
         };
-        let truncated = data.len() > slice.len();
         let text_mime = if detected_mime == "application/octet-stream" {
             "text/plain".to_owned()
         } else {
@@ -491,10 +508,6 @@ impl DownloadsService {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}.{}", summary.title, ext));
-        let dest = self
-            .unique_dest(&self.paths.downloads_dir, &desired)
-            .await?;
-
         let content = match format {
             ExportFormat::Json => serde_json::to_string_pretty(&serde_json::json!({
                 "chat": summary,
@@ -509,9 +522,7 @@ impl DownloadsService {
                 md
             }
         };
-        tokio::fs::write(&dest, content.as_bytes())
-            .await
-            .map_err(|e| RpcError::new(ErrorCode::StorageError, format!("Export failed: {e}")))?;
+        let dest = self.write_unique(&desired, content.into_bytes()).await?;
         Ok(dest.to_string_lossy().into_owned())
     }
 }

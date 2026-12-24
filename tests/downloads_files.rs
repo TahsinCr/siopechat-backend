@@ -175,6 +175,36 @@ async fn downloads_attachments_confined_preview_and_unique_exports() {
         .await
         .unwrap();
     assert_ne!(e1, e2);
+    let reserved = engine
+        .downloads
+        .export_chat(&chat.id, ExportFormat::Markdown, Some("CoM1.md"))
+        .await
+        .unwrap();
+    assert!(reserved.ends_with("_CoM1.md"));
+    let mut exports = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let downloads = engine.downloads.clone();
+        let id = chat.id.clone();
+        exports.spawn(async move {
+            downloads
+                .export_chat(&id, ExportFormat::Markdown, Some("same.md"))
+                .await
+                .unwrap()
+        });
+    }
+    let mut paths = std::collections::HashSet::new();
+    while let Some(result) = exports.join_next().await {
+        let path = result.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), std::fs::read(&e1).unwrap());
+        assert!(paths.insert(path));
+    }
+    assert_eq!(paths.len(), 32);
+    let large = engine.paths.downloads_dir.join("large.txt");
+    let file = std::fs::File::create(&large).unwrap();
+    file.set_len(16 * 1024 * 1024).unwrap();
+    let preview = engine.downloads.read_preview(&large, 64).await.unwrap();
+    assert!(preview.is_binary && preview.truncated);
+    assert_eq!(preview.size_bytes, 16 * 1024 * 1024);
 
     // Remove with delete_file=true removes file from disk.
     assert!(engine.downloads.remove(&d1.id, true).await.unwrap());
