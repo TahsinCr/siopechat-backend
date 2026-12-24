@@ -1,6 +1,7 @@
 //! Account lifecycle, at-rest encrypted cookies, dedupe, and atomic idempotent imports.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use rusqlite::{params, Row};
@@ -12,7 +13,7 @@ use siopechat_protocol::{
 };
 use tokio::sync::{broadcast, RwLock};
 
-use crate::concurrency::now_unix;
+use crate::concurrency::{now_unix, KeyedLocks};
 use crate::crypto::SecretBox;
 use crate::provider::{
     extract_browser_cookies, list_browser_profiles, login_interactive_desktop, login_with_host,
@@ -25,6 +26,9 @@ pub struct AccountsService {
     secrets: SecretBox,
     backend: Arc<dyn ProviderBackend>,
     events: broadcast::Sender<BroadcastEvent>,
+    credentials_revision: AtomicU64,
+    imports: tokio::sync::Mutex<()>,
+    session_locks: KeyedLocks,
     sessions: RwLock<HashMap<String, Arc<dyn ProviderSession>>>,
     verification_errors: RwLock<HashMap<String, String>>,
     cached_caps: RwLock<HashMap<String, Vec<String>>>,
@@ -42,6 +46,9 @@ impl AccountsService {
             secrets,
             backend,
             events,
+            credentials_revision: AtomicU64::new(0),
+            imports: tokio::sync::Mutex::new(()),
+            session_locks: KeyedLocks::new(),
             sessions: RwLock::new(HashMap::new()),
             verification_errors: RwLock::new(HashMap::new()),
             cached_caps: RwLock::new(HashMap::new()),
@@ -120,7 +127,7 @@ impl AccountsService {
             provider: r.get(1)?,
             label: r.get(2)?,
             enabled: r.get::<_, i64>(3)? != 0,
-            authenticated: false,
+            authenticated: r.get(11)?,
             requires_verification: false,
             session_state: "unknown".into(),
             reason: None,
@@ -136,21 +143,7 @@ impl AccountsService {
     }
 
     async fn enrich(&self, mut info: AccountInfo) -> AccountInfo {
-        let has_secret: bool = {
-            let k = info.key.clone();
-            self.db
-                .query(move |conn| {
-                    let c: i64 = conn.query_row(
-                        "SELECT COUNT(*) FROM account_secrets WHERE account_key = ?1",
-                        params![k],
-                        |r| r.get(0),
-                    )?;
-                    Ok(c > 0)
-                })
-                .await
-                .unwrap_or(false)
-        };
-        info.authenticated = has_secret;
+        let has_secret = info.authenticated;
         info.session_state = if has_secret { "ready" } else { "missing" }.into();
         if let Some(sess) = self.sessions.read().await.get(&info.key) {
             info.capabilities = sess.capabilities();
@@ -174,7 +167,8 @@ impl AccountsService {
             .query(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT key, provider, label, enabled, active_chat_id, default_model,
-                            default_effort, updated_at, auth_method, auth_browser, auth_profile
+                            default_effort, updated_at, auth_method, auth_browser, auth_profile,
+                            EXISTS(SELECT 1 FROM account_secrets WHERE account_key = accounts.key)
                      FROM accounts ORDER BY provider ASC, label ASC",
                 )?;
                 let out = stmt
@@ -198,7 +192,8 @@ impl AccountsService {
             .run(move |conn| {
                 conn.query_row(
                     "SELECT key, provider, label, enabled, active_chat_id, default_model,
-                            default_effort, updated_at, auth_method, auth_browser, auth_profile
+                            default_effort, updated_at, auth_method, auth_browser, auth_profile,
+                            EXISTS(SELECT 1 FROM account_secrets WHERE account_key = accounts.key)
                      FROM accounts WHERE key = ?1",
                     params![k],
                     Self::row_to_info,
@@ -278,6 +273,8 @@ impl AccountsService {
             ));
         }
 
+        // Key selection, duplicate detection and response caching form one operation.
+        let _import = self.imports.lock().await;
         // Idempotency replay guard for remote/retrying clients.
         if let Some(req_id) = client_req_id.filter(|s| !s.is_empty()) {
             let rid = req_id.to_owned();
@@ -442,11 +439,17 @@ impl AccountsService {
         Ok(info)
     }
 
+    pub(crate) fn credentials_revision(&self) -> u64 {
+        self.credentials_revision.load(Ordering::Acquire)
+    }
+
     pub async fn update_credentials(
         &self,
         account_key: &str,
         cookies: Vec<RawCookie>,
     ) -> Result<AccountInfo, RpcError> {
+        let lock = self.session_locks.get(account_key).await;
+        let _guard = lock.lock().await;
         let _existing = self.get(account_key).await?;
         let raw_json = serde_json::to_string(&cookies)
             .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
@@ -455,15 +458,19 @@ impl AccountsService {
         let k = account_key.to_owned();
         self.db
             .query(move |conn| {
-                conn.execute(
+                let tx = conn.transaction()?;
+                tx.execute(
                     "INSERT INTO account_secrets(account_key, ciphertext, updated_at)
                      VALUES(?1, ?2, ?3)
                      ON CONFLICT(account_key) DO UPDATE SET ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
                     params![k, ciphertext, now],
                 )?;
-                Ok(())
+                tx.execute("DELETE FROM model_cache WHERE account_key = ?1", params![k])?;
+                tx.commit()
             })
             .await?;
+        self.credentials_revision.fetch_add(1, Ordering::Release);
+        self.cached_caps.write().await.remove(account_key);
         self.sessions.write().await.remove(account_key);
         self.verification_errors.write().await.remove(account_key);
         let _ = self.events.send(
@@ -722,6 +729,8 @@ impl AccountsService {
     }
 
     pub async fn set_enabled(&self, key: &str, enabled: bool) -> Result<AccountInfo, RpcError> {
+        let lock = self.session_locks.get(key).await;
+        let _guard = lock.lock().await;
         let k = key.to_owned();
         let now = now_unix();
         let n = self
@@ -844,11 +853,16 @@ impl AccountsService {
     }
 
     pub async fn remove(&self, key: &str) -> Result<(), RpcError> {
+        let lock = self.session_locks.get(key).await;
+        let _guard = lock.lock().await;
+        self.cached_caps.write().await.remove(key);
+        self.verification_errors.write().await.remove(key);
         self.sessions.write().await.remove(key);
         let k = key.to_owned();
         self.db
             .query(move |conn| conn.execute("DELETE FROM accounts WHERE key = ?1", params![k]))
             .await?;
+        self.credentials_revision.fetch_add(1, Ordering::Release);
         let _ = self.events.send(
             BroadcastEvent::new(EventNames::ACCOUNT_REMOVED, now_unix()).with_data(
                 json!({ "account_key": key })
@@ -861,15 +875,17 @@ impl AccountsService {
     }
 
     pub async fn session_for(&self, key: &str) -> Result<Arc<dyn ProviderSession>, RpcError> {
+        let lock = self.session_locks.get(key).await;
+        let _guard = lock.lock().await;
+        if let Some(sess) = self.sessions.read().await.get(key) {
+            return Ok(Arc::clone(sess));
+        }
         let info = self.get(key).await?;
         if !info.enabled {
             return Err(RpcError::new(
                 ErrorCode::ValidationError,
                 format!("Account '{key}' is disabled"),
             ));
-        }
-        if let Some(sess) = self.sessions.read().await.get(key) {
-            return Ok(Arc::clone(sess));
         }
         let k = key.to_owned();
         let ct_opt: Option<String> = self

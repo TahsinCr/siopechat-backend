@@ -99,6 +99,19 @@ async fn account_dedupe_cookie_file_disabled_guard_and_model_cache() {
         .unwrap();
     assert_eq!(state.models_calls.load(Ordering::Relaxed), 2);
 
+    engine.models.clear_cache().await;
+    engine
+        .db
+        .query(|db| db.execute("UPDATE model_cache SET updated_at = 1", []))
+        .await
+        .unwrap();
+    engine
+        .models
+        .list(&acc.key, false, false, false)
+        .await
+        .unwrap();
+    assert_eq!(state.models_calls.load(Ordering::Relaxed), 3);
+
     // Credentials rotation updates cleanly; verify returns VerifyAccountResult.
     let rotated = engine
         .accounts
@@ -106,6 +119,12 @@ async fn account_dedupe_cookie_file_disabled_guard_and_model_cache() {
         .await
         .unwrap();
     assert!(rotated.authenticated);
+    engine
+        .models
+        .list(&acc.key, false, false, false)
+        .await
+        .unwrap();
+    assert_eq!(state.models_calls.load(Ordering::Relaxed), 4);
     let ver = engine.accounts.verify(&acc.key).await.unwrap();
     assert_eq!(ver.account.key, acc.key);
 
@@ -114,5 +133,24 @@ async fn account_dedupe_cookie_file_disabled_guard_and_model_cache() {
     let dis_err = engine.accounts.session_for(&acc.key).await.err().unwrap();
     assert_eq!(dis_err.code, ErrorCode::ValidationError);
 
+    engine.accounts.remove(&acc.key).await.unwrap();
+    assert!(engine
+        .models
+        .list(&acc.key, false, false, false)
+        .await
+        .is_err());
+    let import = || {
+        engine.accounts.import_cookies(
+            "chatgpt",
+            Some("concurrent"),
+            vec![sample_cookie("concurrent")],
+            None,
+            None,
+            None,
+            Some("parallel-request"),
+        )
+    };
+    let (first, second) = tokio::join!(import(), import());
+    assert_eq!(first.unwrap().key, second.unwrap().key);
     engine.shutdown().await;
 }

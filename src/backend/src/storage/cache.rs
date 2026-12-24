@@ -101,6 +101,15 @@ impl<K: Eq + Hash, V: Clone> TtlCache<K, V> {
         self.entries.insert(key, (Instant::now(), value));
     }
 
+    pub fn put_with_age(&mut self, key: K, value: V, age: Duration) {
+        let now = Instant::now();
+        if age < self.ttl {
+            if let Some(created) = now.checked_sub(age) {
+                self.entries.insert(key, (created, value));
+            }
+        }
+    }
+
     pub fn invalidate(&mut self, key: &K) {
         self.entries.remove(key);
     }

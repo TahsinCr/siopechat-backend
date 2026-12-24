@@ -16,7 +16,8 @@ pub struct ModelsService {
     db: StorageActor,
     accounts: Arc<AccountsService>,
     events: broadcast::Sender<BroadcastEvent>,
-    cache: Mutex<TtlCache<String, Vec<ModelInfo>>>,
+    ttl_seconds: f64,
+    cache: Mutex<TtlCache<String, (u64, Vec<ModelInfo>)>>,
 }
 
 impl ModelsService {
@@ -26,11 +27,13 @@ impl ModelsService {
         events: broadcast::Sender<BroadcastEvent>,
         ttl_seconds: f64,
     ) -> Self {
+        let ttl = Duration::try_from_secs_f64(ttl_seconds.max(1.0)).unwrap_or(Duration::MAX);
         Self {
             db,
             accounts,
             events,
-            cache: Mutex::new(TtlCache::new(Duration::from_secs_f64(ttl_seconds.max(1.0)))),
+            ttl_seconds: ttl.as_secs_f64(),
+            cache: Mutex::new(TtlCache::new(ttl)),
         }
     }
 
@@ -64,18 +67,26 @@ impl ModelsService {
         project_only: bool,
     ) -> Result<Vec<ModelInfo>, RpcError> {
         if !force_refresh {
-            if let Some(cached) = self.cache.lock().await.get(&account_key.to_owned()) {
-                return Ok(Self::filter_for_context(cached, temporary, project_only));
+            let revision = self.accounts.credentials_revision();
+            if let Some((cached_revision, cached)) =
+                self.cache.lock().await.get(&account_key.to_owned())
+            {
+                if revision == cached_revision {
+                    return Ok(Self::filter_for_context(cached, temporary, project_only));
+                }
             }
             let k = account_key.to_owned();
-            if let Some(raw) = self
+            let now = now_unix();
+            let cutoff = now - self.ttl_seconds;
+            if let Some((raw, updated_at)) = self
                 .db
                 .query(move |conn| {
                     Ok(conn
                         .query_row(
-                            "SELECT payload_json FROM model_cache WHERE account_key = ?1",
-                            params![k],
-                            |r| r.get::<_, String>(0),
+                            "SELECT payload_json, updated_at FROM model_cache
+                             WHERE account_key = ?1 AND updated_at > ?2 AND updated_at <= ?3",
+                            params![k, cutoff, now],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
                         )
                         .ok())
                 })
@@ -83,10 +94,11 @@ impl ModelsService {
             {
                 if let Ok(models) = serde_json::from_str::<Vec<ModelInfo>>(&raw) {
                     if !models.is_empty() {
-                        self.cache
-                            .lock()
-                            .await
-                            .put(account_key.to_owned(), models.clone());
+                        self.cache.lock().await.put_with_age(
+                            account_key.to_owned(),
+                            (revision, models.clone()),
+                            Duration::try_from_secs_f64(now - updated_at).unwrap_or(Duration::MAX),
+                        );
                         return Ok(Self::filter_for_context(models, temporary, project_only));
                     }
                 }
@@ -97,14 +109,19 @@ impl ModelsService {
     }
 
     pub async fn sync_account(&self, account_key: &str) -> Result<Vec<ModelInfo>, RpcError> {
+        let revision = self.accounts.credentials_revision();
         let sess = self.accounts.session_for(account_key).await?;
         let models = sess.list_models(true).await?;
         let payload = serde_json::to_string(&models)
             .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
         let k = account_key.to_owned();
         let now = now_unix();
+        let accounts = Arc::clone(&self.accounts);
         self.db
             .query(move |conn| {
+                if revision != accounts.credentials_revision() {
+                    return Ok(());
+                }
                 conn.execute(
                     "INSERT INTO model_cache(account_key, payload_json, updated_at)
                      VALUES(?1, ?2, ?3)
@@ -119,7 +136,7 @@ impl ModelsService {
         self.cache
             .lock()
             .await
-            .put(account_key.to_owned(), models.clone());
+            .put(account_key.to_owned(), (revision, models.clone()));
         let _ = self.events.send(
             BroadcastEvent::new(EventNames::MODELS_REFRESHED, now).with_data(
                 json!({ "account_key": account_key, "count": models.len() })
