@@ -501,6 +501,18 @@ impl ProviderBackend for WebAiProviderBackend {
                     let _ = init_tx.send(Ok((caps, limits)));
 
                     while let Some(cmd) = rx.recv().await {
+                        if let SessionCmd::Close(done) = cmd {
+                            let _ = client.close().await;
+                            let _ = done.send(());
+                            break;
+                        }
+                        let client = client.clone();
+                        let acc_key = acc_key.clone();
+                        let prov = prov.clone();
+                        // Dispatch each command concurrently on the LocalSet so slow operations
+                        // (paginated ListChats, TranscribeFile, GetChatJson) never block fast
+                        // actions such as DeleteChat, RenameChat, or SendStream startup.
+                        tokio::task::spawn_local(async move {
                         match cmd {
                             SessionCmd::Verify(reply) => {
                                 let res = client
@@ -1112,12 +1124,9 @@ impl ProviderBackend for WebAiProviderBackend {
                                     }
                                 }
                             }
-                            SessionCmd::Close(done) => {
-                                let _ = client.close().await;
-                                let _ = done.send(());
-                                break;
-                            }
+                            SessionCmd::Close(_) => unreachable!("Close handled before spawn_local"),
                         }
+                        });
                     }
                 });
             })
