@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rusqlite::{params, Row};
+use rusqlite::{params, OptionalExtension, Row};
 use serde_json::json;
 use siopechat_protocol::{
     ArtifactRecord, BroadcastEvent, ChatPage, ChatSummary, ChatWindow, ErrorCode, EventNames,
@@ -15,6 +15,13 @@ use tokio::sync::{broadcast, Mutex};
 use crate::concurrency::{now_unix, KeyedLocks};
 use crate::services::accounts::AccountsService;
 use crate::storage::{BoundedLruCache, StorageActor};
+
+pub(crate) struct ResearchTarget {
+    pub text: String,
+    pub model: Option<String>,
+    pub research_json: Option<String>,
+    created_at: f64,
+}
 
 pub struct ChatsService {
     db: StorageActor,
@@ -685,6 +692,67 @@ impl ChatsService {
                 Ok(rows)
             })
             .await
+    }
+
+    pub(crate) async fn research_target(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+    ) -> Result<ResearchTarget, RpcError> {
+        let cid = chat_id.to_owned();
+        let mid = message_id.to_owned();
+        self.db.query(move |conn| {
+            conn.query_row("SELECT text, model, research_json, created_at FROM messages WHERE chat_id=?1 AND id=?2",
+                params![cid,mid], |r| Ok(ResearchTarget {
+                    text: r.get(0)?, model: r.get(1)?, research_json: r.get(2)?, created_at: r.get(3)?,
+                })).optional()
+        }).await?.ok_or_else(|| RpcError::new(ErrorCode::NotFound, format!("Message not found in chat '{chat_id}': {message_id}")))
+    }
+
+    pub(crate) async fn update_research(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        original: ResearchTarget,
+        research: &ResearchRecord,
+    ) -> Result<(), RpcError> {
+        let cid = chat_id.to_owned();
+        let mid = message_id.to_owned();
+        let payload = serde_json::to_string(research)
+            .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
+        // A provider poll may outlive a cancellation, an edit or the chat itself.
+        let changed = self
+            .db
+            .query(move |conn| {
+                let tx = conn.transaction()?;
+                let updated = tx.execute(
+                    "UPDATE messages SET research_json=?1
+                WHERE chat_id=?2 AND id=?3 AND created_at=?4 AND research_json IS ?5",
+                    params![
+                        payload,
+                        cid,
+                        mid,
+                        original.created_at,
+                        original.research_json
+                    ],
+                )?;
+                if updated == 1 {
+                    tx.execute(
+                        "UPDATE chats SET updated_at=?1 WHERE id=?2",
+                        params![now_unix(), cid],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(updated)
+            })
+            .await?;
+        if changed == 0 {
+            return Err(RpcError::new(
+                ErrorCode::ValidationError,
+                "Research target changed while the request was running",
+            ));
+        }
+        Ok(())
     }
 
     pub async fn prepare_edit_turn(

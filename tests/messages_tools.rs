@@ -101,6 +101,31 @@ async fn parallel_streams_empty_text_end_sources_and_research_lifecycle() {
     assert_eq!(started.status, "waiting_for_approval");
     assert_eq!(started.session_id.as_deref(), Some("rs-1"));
 
+    for (cid, action, timeout, code) in [
+        (
+            &c2.id,
+            "status",
+            None,
+            siopechat_protocol::ErrorCode::NotFound,
+        ),
+        (
+            &c1.id,
+            "wait",
+            Some(f64::MAX),
+            siopechat_protocol::ErrorCode::ValidationError,
+        ),
+    ] {
+        assert_eq!(
+            engine
+                .messages
+                .research_action(cid, &m1.id, action, timeout)
+                .await
+                .unwrap_err()
+                .code,
+            code
+        );
+    }
+
     let done = engine
         .messages
         .research_action(&c1.id, &m1.id, "wait", Some(5.0))
@@ -123,6 +148,12 @@ async fn parallel_streams_empty_text_end_sources_and_research_lifecycle() {
         .unwrap();
     assert_eq!(cancelled.status, "cancelled");
     assert_eq!(state.research_cancelled.load(Ordering::Relaxed), 1);
+
+    let history = engine.chats.get_all_messages(&c1.id).await.unwrap();
+    let saved = history.iter().find(|m| m.id == m1.id).unwrap();
+    assert_eq!(saved.research.as_ref(), Some(&cancelled));
+    assert_eq!(saved.sources, m1.sources);
+    assert_eq!(saved.text, m1.text);
 
     engine.shutdown().await;
 }

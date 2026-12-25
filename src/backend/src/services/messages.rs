@@ -717,26 +717,21 @@ impl MessagesService {
         timeout_seconds: Option<f64>,
     ) -> Result<ResearchRecord, RpcError> {
         let chat = self.chats.get_summary(chat_id).await?;
-        let mut msgs = self.chats.get_all_messages(chat_id).await?;
-        let pos = msgs
-            .iter()
-            .position(|m| m.id == message_id)
-            .ok_or_else(|| {
-                RpcError::new(
-                    ErrorCode::NotFound,
-                    format!("Message not found in chat '{chat_id}': {message_id}"),
-                )
-            })?;
-        let mut rec = msgs[pos].research.clone().unwrap_or(ResearchRecord {
-            status: "idle".into(),
-            session_id: None,
-            plan_id: None,
-            plan_title: None,
-            plan_steps: Vec::new(),
-            countdown_seconds: None,
-            conversation_id: chat.remote_id.clone(),
-            message_id: Some(message_id.to_owned()),
-        });
+        let target = self.chats.research_target(chat_id, message_id).await?;
+        let mut rec = target
+            .research_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or(ResearchRecord {
+                status: "idle".into(),
+                session_id: None,
+                plan_id: None,
+                plan_title: None,
+                plan_steps: Vec::new(),
+                countdown_seconds: None,
+                conversation_id: chat.remote_id.clone(),
+                message_id: Some(message_id.to_owned()),
+            });
         let act = action.trim().to_ascii_lowercase();
         if act == "status" {
             return Ok(rec);
@@ -759,12 +754,8 @@ impl MessagesService {
                 if rec.session_id.is_some() {
                     sess.research_approve(&sid, &rid).await?
                 } else {
-                    sess.research_start(
-                        &msgs[pos].text,
-                        &rid,
-                        msgs[pos].model.as_deref().unwrap_or(""),
-                    )
-                    .await?
+                    sess.research_start(&target.text, &rid, target.model.as_deref().unwrap_or(""))
+                        .await?
                 }
             }
             "pause" => {
@@ -779,8 +770,14 @@ impl MessagesService {
                 cancelled
             }
             "wait" | "poll" => {
-                let deadline = Instant::now()
-                    + std::time::Duration::from_secs_f64(timeout_seconds.unwrap_or(120.0).max(0.5));
+                let deadline = std::time::Duration::try_from_secs_f64(
+                    timeout_seconds.unwrap_or(120.0).max(0.5),
+                )
+                .ok()
+                .and_then(|duration| Instant::now().checked_add(duration))
+                .ok_or_else(|| {
+                    RpcError::new(ErrorCode::ValidationError, "Invalid research timeout")
+                })?;
                 let mut cur = sess.research_poll(&sid, &rid).await?;
                 while matches!(
                     cur.status.as_str(),
@@ -801,11 +798,9 @@ impl MessagesService {
         };
         rec = updated;
         rec.message_id = Some(message_id.to_owned());
-        msgs[pos].research = Some(rec.clone());
-        let _ = self
-            .chats
-            .save_messages(chat_id, std::slice::from_ref(&msgs[pos]))
-            .await;
+        self.chats
+            .update_research(chat_id, message_id, target, &rec)
+            .await?;
         let _ = self.events.send(
             BroadcastEvent::new(EventNames::RESEARCH_UPDATED, now_unix()).with_data(
                 json!({
