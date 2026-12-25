@@ -11,6 +11,10 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Validate retry ownership and replace edited or retried turns atomically on success. Return the saved user ID with completion and signal message changes on chat sync.
+- Apply history limits, cache settings, tool timeouts and idle grace to subsequent operations. Invalidate import receipts when accounts are removed.
+- Report interrupted Python message streams and avoid resending prompts after a lost acknowledgement. Protect research updates from stale writes.
+
 - Retain local chat IDs and history when matching remote catalogs. Reject incomplete pagination, cross-chat writes and invalid edits. Keep edit truncation and history replacement transactional.
 - Reserve download and export destinations exclusively, handle Windows device names and bound preview reads. Filter message windows in SQLite.
 - Honor IANA time zones and DST for cron jobs, prevent duplicate claims and release one-shot temporary chat state.
@@ -19,6 +23,8 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Align portable root selection, refresh the Python lockfile and check out companion sources for packaging.
 
 ### Changed
+
+- Index only messages with files in SQLite schema v8. Read file metadata and research targets directly and compare synced messages without decoding the entire local history.
 
 - Sync results include optional per-service error codes. A stream reports storage failures and replay gaps explicitly.
 
