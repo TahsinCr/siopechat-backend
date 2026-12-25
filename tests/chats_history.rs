@@ -93,6 +93,27 @@ async fn chat_sync_window_filters_temp_branch_and_ownership() {
         .await
         .unwrap();
 
+    let mut patch = serde_json::Map::new();
+    patch.insert("history_window_size".into(), 1.into());
+    engine.settings.update(patch).await.unwrap();
+    let window = engine
+        .chats
+        .get_messages_filtered(&chat.id, None, None, None, None, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(window.messages, local_msgs[5..]);
+    assert!(window.has_older);
+    assert_eq!(
+        engine
+            .chats
+            .get_messages(&chat.id, Some(3), None)
+            .await
+            .unwrap()
+            .messages
+            .len(),
+        3
+    );
+
     let tail = engine
         .chats
         .get_messages_filtered(&chat.id, None, None, Some(2), None, None, None, None)

@@ -70,7 +70,6 @@ impl SiopeEngine {
         let (events, _) = broadcast::channel(256);
 
         let settings = Arc::new(SettingsService::new(paths.clone(), events.clone()));
-        let cfg = settings.get().await;
 
         let accounts = Arc::new(AccountsService::new(
             db.clone(),
@@ -78,24 +77,23 @@ impl SiopeEngine {
             provider_backend,
             events.clone(),
         ));
-        let models = Arc::new(ModelsService::new(
+        let models = Arc::new(ModelsService::with_config(
             db.clone(),
             Arc::clone(&accounts),
             events.clone(),
-            cfg.model_cache_ttl_seconds,
+            settings.subscribe(),
         ));
-        let chats = Arc::new(ChatsService::new(
+        let chats = Arc::new(ChatsService::with_config(
             db.clone(),
             Arc::clone(&accounts),
             events.clone(),
-            cfg.max_open_chats,
-            cfg.history_window_size,
+            settings.subscribe(),
         ));
-        let messages = Arc::new(MessagesService::new(
+        let messages = Arc::new(MessagesService::with_config(
             Arc::clone(&accounts),
             Arc::clone(&chats),
             events.clone(),
-            cfg.tool_timeout_seconds,
+            settings.subscribe(),
         ));
         let audio = Arc::new(AudioService::new(Arc::clone(&accounts)));
         let projects = Arc::new(ProjectsService::new(

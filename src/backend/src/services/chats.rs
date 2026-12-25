@@ -22,7 +22,7 @@ pub struct ChatsService {
     events: broadcast::Sender<BroadcastEvent>,
     locks: KeyedLocks,
     lru: Mutex<BoundedLruCache<String, (u64, ChatSummary)>>,
-    default_window_size: usize,
+    config: tokio::sync::watch::Receiver<siopechat_protocol::AppSettings>,
 }
 
 impl ChatsService {
@@ -33,13 +33,28 @@ impl ChatsService {
         max_open_chats: usize,
         default_window_size: usize,
     ) -> Self {
+        let config = siopechat_protocol::AppSettings {
+            max_open_chats,
+            history_window_size: default_window_size,
+            ..Default::default()
+        };
+        Self::with_config(db, accounts, events, tokio::sync::watch::channel(config).1)
+    }
+
+    pub(crate) fn with_config(
+        db: StorageActor,
+        accounts: Arc<AccountsService>,
+        events: broadcast::Sender<BroadcastEvent>,
+        config: tokio::sync::watch::Receiver<siopechat_protocol::AppSettings>,
+    ) -> Self {
+        let max_open_chats = config.borrow().max_open_chats;
         Self {
             db,
             accounts,
             events,
             locks: KeyedLocks::new(),
-            lru: Mutex::new(BoundedLruCache::new(max_open_chats.max(1))),
-            default_window_size: default_window_size.max(1),
+            lru: Mutex::new(BoundedLruCache::new(max_open_chats)),
+            config,
         }
     }
 
@@ -101,9 +116,13 @@ impl ChatsService {
             return Ok(tmp.summary.clone());
         }
         let revision = self.db.revision();
-        if let Some((version, cached)) = self.lru.lock().await.get(&chat_id.to_owned()) {
-            if *version == revision {
-                return Ok(cached.clone());
+        {
+            let mut lru = self.lru.lock().await;
+            lru.resize(self.config.borrow().max_open_chats);
+            if let Some((version, cached)) = lru.get(&chat_id.to_owned()) {
+                if *version == revision {
+                    return Ok(cached.clone());
+                }
             }
         }
         let cid = chat_id.to_owned();
@@ -436,6 +455,14 @@ impl ChatsService {
         to_ordinal: Option<i64>,
         roles: Option<&[String]>,
     ) -> Result<ChatWindow, RpcError> {
+        let has_advanced = tail.is_some()
+            || head.is_some()
+            || from_ordinal.is_some()
+            || to_ordinal.is_some()
+            || roles.is_some_and(|r| !r.is_empty());
+        if !has_advanced {
+            return self.get_messages(chat_id, limit, before_ordinal).await;
+        }
         let chat = self.get_summary(chat_id).await?;
         if chat.temporary {
             return Ok(ChatWindow {
@@ -446,14 +473,6 @@ impl ChatsService {
                 newest_ordinal: None,
                 from_cache: true,
             });
-        }
-        let has_advanced = tail.is_some()
-            || head.is_some()
-            || from_ordinal.is_some()
-            || to_ordinal.is_some()
-            || roles.is_some_and(|r| !r.is_empty());
-        if !has_advanced {
-            return self.get_messages(chat_id, limit, before_ordinal).await;
         }
         // Keep filtering in SQLite so a five-row window never decodes the entire archive.
         let cid = chat_id.to_owned();
@@ -612,7 +631,9 @@ impl ChatsService {
                 from_cache: true,
             });
         }
-        let lim = limit.unwrap_or(self.default_window_size).clamp(1, 500);
+        let lim = limit
+            .unwrap_or_else(|| self.config.borrow().history_window_size)
+            .clamp(1, 500);
         let fetch = (lim + 1) as i64;
         let cid = chat_id.to_owned();
         let mut msgs = self

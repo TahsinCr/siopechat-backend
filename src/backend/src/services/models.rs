@@ -16,7 +16,7 @@ pub struct ModelsService {
     db: StorageActor,
     accounts: Arc<AccountsService>,
     events: broadcast::Sender<BroadcastEvent>,
-    ttl_seconds: f64,
+    config: tokio::sync::watch::Receiver<siopechat_protocol::AppSettings>,
     cache: Mutex<TtlCache<String, (u64, Vec<ModelInfo>)>>,
 }
 
@@ -27,13 +27,25 @@ impl ModelsService {
         events: broadcast::Sender<BroadcastEvent>,
         ttl_seconds: f64,
     ) -> Self {
-        let ttl = Duration::try_from_secs_f64(ttl_seconds.max(1.0)).unwrap_or(Duration::MAX);
+        let config = siopechat_protocol::AppSettings {
+            model_cache_ttl_seconds: ttl_seconds,
+            ..Default::default()
+        };
+        Self::with_config(db, accounts, events, tokio::sync::watch::channel(config).1)
+    }
+
+    pub(crate) fn with_config(
+        db: StorageActor,
+        accounts: Arc<AccountsService>,
+        events: broadcast::Sender<BroadcastEvent>,
+        config: tokio::sync::watch::Receiver<siopechat_protocol::AppSettings>,
+    ) -> Self {
         Self {
             db,
             accounts,
             events,
-            ttl_seconds: ttl.as_secs_f64(),
-            cache: Mutex::new(TtlCache::new(ttl)),
+            config,
+            cache: Mutex::new(TtlCache::new(Duration::MAX)),
         }
     }
 
@@ -68,16 +80,22 @@ impl ModelsService {
     ) -> Result<Vec<ModelInfo>, RpcError> {
         if !force_refresh {
             let revision = self.accounts.credentials_revision();
-            if let Some((cached_revision, cached)) =
-                self.cache.lock().await.get(&account_key.to_owned())
-            {
+            let ttl =
+                Duration::try_from_secs_f64(self.config.borrow().model_cache_ttl_seconds.max(1.0))
+                    .unwrap_or(Duration::MAX);
+            let cached_entry = {
+                let mut cache = self.cache.lock().await;
+                cache.set_ttl(ttl);
+                cache.get(&account_key.to_owned())
+            };
+            if let Some((cached_revision, cached)) = cached_entry {
                 if revision == cached_revision {
                     return Ok(Self::filter_for_context(cached, temporary, project_only));
                 }
             }
             let k = account_key.to_owned();
             let now = now_unix();
-            let cutoff = now - self.ttl_seconds;
+            let cutoff = now - ttl.as_secs_f64();
             if let Some((raw, updated_at)) = self
                 .db
                 .query(move |conn| {

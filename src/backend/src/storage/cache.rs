@@ -47,6 +47,15 @@ impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
         evicted
     }
 
+    pub fn resize(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        while self.order.len() > self.capacity {
+            if let Some(key) = self.order.pop_front() {
+                self.map.remove(&key);
+            }
+        }
+    }
+
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.order.retain(|k| k != key);
         self.map.remove(key)
@@ -66,6 +75,9 @@ impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
     }
 
     fn touch(&mut self, key: &K) {
+        if self.order.back() == Some(key) {
+            return;
+        }
         self.order.retain(|k| k != key);
         self.order.push_back(key.clone());
     }

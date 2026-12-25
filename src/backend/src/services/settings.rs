@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value};
 use siopechat_protocol::{AppSettings, BroadcastEvent, ErrorCode, EventNames, RpcError};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, watch, Mutex};
 
 use crate::concurrency::now_unix;
 use crate::paths::{atomic_write_private, AppPaths};
@@ -10,7 +10,8 @@ use crate::paths::{atomic_write_private, AppPaths};
 pub struct SettingsService {
     paths: AppPaths,
     events: broadcast::Sender<BroadcastEvent>,
-    current: RwLock<AppSettings>,
+    current: watch::Sender<AppSettings>,
+    writer: Mutex<()>,
 }
 
 impl SettingsService {
@@ -19,7 +20,8 @@ impl SettingsService {
         Self {
             paths,
             events,
-            current: RwLock::new(loaded),
+            current: watch::channel(loaded).0,
+            writer: Mutex::new(()),
         }
     }
 
@@ -28,14 +30,18 @@ impl SettingsService {
         serde_json::from_slice(&raw).ok()
     }
 
+    pub(crate) fn subscribe(&self) -> watch::Receiver<AppSettings> {
+        self.current.subscribe()
+    }
+
     pub async fn get(&self) -> AppSettings {
-        self.current.read().await.clone()
+        self.current.borrow().clone()
     }
 
     pub async fn update(&self, patch: Map<String, Value>) -> Result<AppSettings, RpcError> {
         let updated = {
-            let mut guard = self.current.write().await;
-            let mut merged = serde_json::to_value(&*guard)
+            let _guard = self.writer.lock().await;
+            let mut merged = serde_json::to_value(&*self.current.borrow())
                 .map_err(|e| RpcError::new(ErrorCode::InternalError, e.to_string()))?;
             if let Value::Object(ref mut obj) = merged {
                 for (k, v) in patch {
@@ -56,7 +62,7 @@ impl SettingsService {
                         format!("Failed saving settings: {e}"),
                     )
                 })?;
-            *guard = next.clone();
+            self.current.send_replace(next.clone());
             next
         };
         let _ = self.events.send(BroadcastEvent::new(

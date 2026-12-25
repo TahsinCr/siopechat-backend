@@ -290,7 +290,7 @@ pub struct MessagesService {
     next_stream_id: AtomicU64,
     active_by_id: RwLock<HashMap<u64, Arc<ActiveStream>>>,
     active_by_chat: RwLock<HashMap<String, u64>>,
-    default_tool_timeout: f64,
+    config: tokio::sync::watch::Receiver<siopechat_protocol::AppSettings>,
 }
 
 impl MessagesService {
@@ -300,6 +300,24 @@ impl MessagesService {
         events: broadcast::Sender<BroadcastEvent>,
         default_tool_timeout: f64,
     ) -> Self {
+        let config = siopechat_protocol::AppSettings {
+            tool_timeout_seconds: default_tool_timeout,
+            ..Default::default()
+        };
+        Self::with_config(
+            accounts,
+            chats,
+            events,
+            tokio::sync::watch::channel(config).1,
+        )
+    }
+
+    pub(crate) fn with_config(
+        accounts: Arc<AccountsService>,
+        chats: Arc<ChatsService>,
+        events: broadcast::Sender<BroadcastEvent>,
+        config: tokio::sync::watch::Receiver<siopechat_protocol::AppSettings>,
+    ) -> Self {
         Self {
             accounts,
             chats,
@@ -307,7 +325,7 @@ impl MessagesService {
             next_stream_id: AtomicU64::new(1),
             active_by_id: RwLock::new(HashMap::new()),
             active_by_chat: RwLock::new(HashMap::new()),
-            default_tool_timeout,
+            config,
         }
     }
 
@@ -471,7 +489,8 @@ impl MessagesService {
             .insert(stream_id, Arc::clone(&active));
 
         let svc = Arc::clone(self);
-        let timeout = tool_timeout_seconds.unwrap_or(self.default_tool_timeout);
+        let timeout =
+            tool_timeout_seconds.unwrap_or_else(|| self.config.borrow().tool_timeout_seconds);
         tokio::spawn(async move {
             let push_chunk = |seq: u64, update: StreamUpdate, done: bool| {
                 let chunk = StreamChunk {

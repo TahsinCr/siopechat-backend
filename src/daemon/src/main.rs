@@ -208,11 +208,6 @@ async fn run_serve(args: CliArgs) {
         let _ = legacy_migrate::migrate_sessions_once(&engine).await;
     }
 
-    let idle_grace = Duration::from_secs(
-        args.idle_grace_override
-            .unwrap_or(engine.settings.get().await.daemon_idle_grace_seconds)
-            .max(1),
-    );
     let lifecycle = Lifecycle::new(engine.events.clone());
     lifecycle.set_state(DaemonState::Active).await;
 
@@ -444,6 +439,11 @@ async fn run_serve(args: CliArgs) {
 
         if clients == 0 && jobs == 0 {
             if engine.active_jobs().await == 0 && lifecycle.enter_idle_grace_if_idle().await {
+                let idle_grace = Duration::from_secs(
+                    args.idle_grace_override
+                        .unwrap_or(engine.settings.get().await.daemon_idle_grace_seconds)
+                        .max(1),
+                );
                 let notified = lifecycle.notified();
                 tokio::select! {
                     _ = tokio::time::sleep(idle_grace) => {
