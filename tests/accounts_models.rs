@@ -239,3 +239,24 @@ async fn cold_accounts_list_matches_webai_capability_names() {
 
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn deleted_account_cannot_be_replayed_from_import_cache() {
+    let (_dir, engine, _) = open_fake_engine().await;
+    let import = || {
+        engine.accounts.import_cookies(
+            "chatgpt",
+            Some("main"),
+            vec![sample_cookie("tok")],
+            None,
+            None,
+            None,
+            Some("same-request"),
+        )
+    };
+    let acc = import().await.unwrap();
+    assert_eq!(import().await.unwrap().key, acc.key);
+    engine.accounts.remove(&acc.key).await.unwrap();
+    let restored = import().await.unwrap();
+    assert_eq!(engine.accounts.list().await.unwrap()[0].key, restored.key);
+}

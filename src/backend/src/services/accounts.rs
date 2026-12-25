@@ -306,7 +306,9 @@ impl AccountsService {
                 .query(move |conn| {
                     let res: Option<String> = conn
                         .query_row(
-                            "SELECT response_json FROM idempotency_keys WHERE req_id = ?1 AND expires_at > ?2",
+                            "SELECT response_json FROM idempotency_keys
+                             WHERE req_id = ?1 AND expires_at > ?2 AND scope='accounts.import_cookies'
+                             AND json_extract(response_json, '$.key') IN (SELECT key FROM accounts)",
                             params![rid, now],
                             |r| r.get(0),
                         )
@@ -440,6 +442,8 @@ impl AccountsService {
             let _ = self
                 .db
                 .query(move |conn| {
+                    conn.execute(
+                        "DELETE FROM idempotency_keys WHERE expires_at <= ?1", params![now])?;
                     conn.execute(
                         "INSERT OR REPLACE INTO idempotency_keys(req_id, scope, response_json, expires_at)
                          VALUES(?1, 'accounts.import_cookies', ?2, ?3)",
@@ -889,6 +893,7 @@ impl AccountsService {
     }
 
     pub async fn remove(&self, key: &str) -> Result<(), RpcError> {
+        let _import = self.imports.lock().await;
         let lock = self.session_locks.get(key).await;
         let _guard = lock.lock().await;
         self.cached_caps.write().await.remove(key);
@@ -896,7 +901,16 @@ impl AccountsService {
         self.sessions.write().await.remove(key);
         let k = key.to_owned();
         self.db
-            .query(move |conn| conn.execute("DELETE FROM accounts WHERE key = ?1", params![k]))
+            .query(move |conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "DELETE FROM idempotency_keys WHERE scope='accounts.import_cookies'
+                    AND json_extract(response_json, '$.key') = ?1",
+                    params![k],
+                )?;
+                tx.execute("DELETE FROM accounts WHERE key = ?1", params![k])?;
+                tx.commit()
+            })
             .await?;
         self.credentials_revision.fetch_add(1, Ordering::Release);
         self.temporary
