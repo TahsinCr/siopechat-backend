@@ -16,6 +16,7 @@ from .types import (
     AudioInfo,
     AudioLimits,
     AudioStreamEvent,
+    BackendError,
     BroadcastEvent,
     BrowserAuthReport,
     BrowserProfileInfo,
@@ -409,6 +410,18 @@ class _MessagesClient:
     def __init__(self, t: DaemonTransport) -> None:
         self._t = t
 
+    @staticmethod
+    async def _updates(q: asyncio.Queue[dict[str, Any] | None]) -> AsyncIterator[StreamUpdate]:
+        while True:
+            item = await q.get()
+            if item is None:
+                raise BackendError(
+                    "Connection closed before the final stream frame", code="stream_interrupted"
+                )
+            yield StreamUpdate.from_dict(item["update"])
+            if item.get("done"):
+                return
+
     async def send(
         self,
         chat_id: str,
@@ -421,7 +434,7 @@ class _MessagesClient:
         tool_timeout: float | None = None,
     ) -> AsyncIterator[StreamUpdate]:
         tool_name = getattr(tool, "kind", tool)
-        _sid, q = await self._t.open_stream(
+        sid, q = await self._t.open_stream(
             "messages.send",
             {
                 "chat_id": chat_id,
@@ -433,11 +446,11 @@ class _MessagesClient:
                 "tool_timeout": tool_timeout,
             },
         )
-        while True:
-            item = await q.get()
-            if item is None:
-                break
-            yield StreamUpdate.from_dict(item["update"])
+        try:
+            async for update in self._updates(q):
+                yield update
+        finally:
+            self._t.release_stream(sid, q)
 
     async def edit(
         self,
@@ -448,7 +461,7 @@ class _MessagesClient:
         model: str | None = None,
         effort: str | None = None,
     ) -> AsyncIterator[StreamUpdate]:
-        _sid, q = await self._t.open_stream(
+        sid, q = await self._t.open_stream(
             "messages.edit",
             {
                 "chat_id": chat_id,
@@ -458,11 +471,11 @@ class _MessagesClient:
                 "effort": effort,
             },
         )
-        while True:
-            item = await q.get()
-            if item is None:
-                break
-            yield StreamUpdate.from_dict(item["update"])
+        try:
+            async for update in self._updates(q):
+                yield update
+        finally:
+            self._t.release_stream(sid, q)
 
     async def retry(
         self,
@@ -472,7 +485,7 @@ class _MessagesClient:
         model: str | None = None,
         effort: str | None = None,
     ) -> AsyncIterator[StreamUpdate]:
-        _sid, q = await self._t.open_stream(
+        sid, q = await self._t.open_stream(
             "messages.retry",
             {
                 "chat_id": chat_id,
@@ -481,11 +494,11 @@ class _MessagesClient:
                 "effort": effort,
             },
         )
-        while True:
-            item = await q.get()
-            if item is None:
-                break
-            yield StreamUpdate.from_dict(item["update"])
+        try:
+            async for update in self._updates(q):
+                yield update
+        finally:
+            self._t.release_stream(sid, q)
 
     async def cancel(self, chat_id: str | None = None, *, stream_id: int | None = None) -> bool:
         params: dict[str, Any] = {}

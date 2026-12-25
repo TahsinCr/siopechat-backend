@@ -149,6 +149,54 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await tr.close()
 
+    async def test_lost_stream_ack_does_not_resend_prompt(self) -> None:
+        requests = []
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self._hello_handshake(reader, writer)
+            _, raw = await _read_frame(reader)
+            requests.append(json.loads(raw)["method"])
+            writer.close()
+            await writer.wait_closed()
+
+        root, _ = await self._start_server(handle)
+        async with SiopeBackend.open(
+            root=root, auto_spawn=False, retry_timeout_seconds=0.3
+        ) as backend:
+            with self.assertRaises(BackendError) as ctx:
+                await asyncio.wait_for(anext(backend.messages.send("c", "prompt")), 2)
+            self.assertEqual(ctx.exception.code, "daemon_unavailable")
+        self.assertEqual(requests, ["messages.send"])
+
+    async def test_eof_after_stream_response_never_silently_completes(self) -> None:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self._hello_handshake(reader, writer)
+            _, raw = await _read_frame(reader)
+            req = json.loads(raw)
+            await _write_json(
+                writer,
+                {"frame": "response", "id": req["id"], "ok": True, "result": {"stream_id": 4}},
+            )
+            await _write_json(
+                writer,
+                {
+                    "frame": "stream",
+                    "stream_id": 4,
+                    "done": False,
+                    "update": {"kind": "text_delta", "chat_id": "c", "delta": "partial"},
+                },
+            )
+            writer.close()
+            await writer.wait_closed()
+
+        root, _ = await self._start_server(handle)
+        async with SiopeBackend.open(root=root, auto_spawn=False) as backend:
+            stream = backend.messages.send("c", "question")
+            self.assertEqual((await asyncio.wait_for(anext(stream), 2)).delta, "partial")
+            with self.assertRaises(BackendError) as ctx:
+                await asyncio.wait_for(anext(stream), 2)
+            self.assertEqual(ctx.exception.code, "stream_interrupted")
+
     async def test_request_timeout_isolates_stalled_call(self) -> None:
         async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             await self._hello_handshake(reader, writer)

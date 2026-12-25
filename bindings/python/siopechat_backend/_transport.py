@@ -355,7 +355,7 @@ class DaemonTransport:
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._streams: dict[int, asyncio.Queue[dict[str, Any] | None]] = {}
-        self._early_streams: dict[int, list[dict[str, Any]]] = {}
+        self._pending_streams: dict[int, asyncio.Queue[dict[str, Any] | None]] = {}
         self._audio_events: dict[int, asyncio.Queue[dict[str, Any] | None]] = {}
         self._early_audio: dict[int, list[dict[str, Any]]] = {}
         self._events_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
@@ -438,7 +438,10 @@ class DaemonTransport:
             kwargs["creationflags"] = new_group | no_window
         else:
             kwargs["start_new_session"] = True
-        subprocess.Popen(cmd, **kwargs)
+        process = subprocess.Popen(cmd, **kwargs)
+        # The daemon may outlive the client. Reap it if it exits first, without
+        # tying its lifetime to the event loop or delaying interpreter shutdown.
+        threading.Thread(target=process.wait, name="siopechat-daemon-wait", daemon=True).start()
 
     async def _send_raw_frame(self, kind: int, payload: bytes, *, drain: bool = True) -> None:
         total = len(payload) + 1
@@ -522,7 +525,20 @@ class DaemonTransport:
                                 # The caller may clear traceback frames while this reader is still running.
                                 fut.set_exception(exc.with_traceback(None))
                         else:
-                            fut.set_result(msg.get("result"))
+                            result = msg.get("result")
+                            stream = self._pending_streams.pop(rid, None)
+                            if stream is not None:
+                                # The daemon queues the response before forwarding chunks.
+                                # Bind here, before another frame or EOF can arrive.
+                                if not isinstance(result, dict) or not isinstance(
+                                    result.get("stream_id"), int
+                                ):
+                                    fut.set_exception(
+                                        BackendError("Missing stream id", code="protocol_error")
+                                    )
+                                    continue
+                                self._streams[result["stream_id"]] = stream
+                            fut.set_result(result)
                 elif ftype == "stream":
                     sid = int(msg["stream_id"])
                     q = self._streams.get(sid)
@@ -531,8 +547,6 @@ class DaemonTransport:
                         if msg.get("done"):
                             self._streams.pop(sid, None)
                             await q.put(None)
-                    else:
-                        self._early_streams.setdefault(sid, []).append(msg)
                 elif ftype == "audio_event":
                     sid = int(msg["stream_id"])
                     q = self._audio_events.get(sid)
@@ -569,7 +583,7 @@ class DaemonTransport:
                         )
                     )
             self._pending.clear()
-            self._early_streams.clear()
+            self._pending_streams.clear()
             self._early_audio.clear()
             for q in self._streams.values():
                 await q.put(None)
@@ -584,12 +598,15 @@ class DaemonTransport:
         params: dict[str, Any] | None = None,
         *,
         client_req_id: str | None = None,
+        stream: asyncio.Queue[dict[str, Any] | None] | None = None,
     ) -> Any:
         self._next_id += 1
         rid = self._next_id
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
         self._pending[rid] = fut
+        if stream is not None:
+            self._pending_streams[rid] = stream
         req: dict[str, Any] = {
             "frame": "request",
             "id": rid,
@@ -616,6 +633,7 @@ class DaemonTransport:
                 ) from exc
         finally:
             self._pending.pop(rid, None)
+            self._pending_streams.pop(rid, None)
 
     async def call(
         self,
@@ -647,19 +665,21 @@ class DaemonTransport:
     async def open_stream(
         self, method: str, params: dict[str, Any]
     ) -> tuple[int, asyncio.Queue[dict[str, Any] | None]]:
-        res = await self.call(method, params)
-        sid = int(res["stream_id"])
+        # A lost acknowledgement does not mean the daemon failed to send the prompt.
+        await self._ensure_connected()
         q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-        done = False
-        for buffered in self._early_streams.pop(sid, ()):
-            await q.put(buffered)
-            if buffered.get("done"):
-                done = True
-        if done:
-            await q.put(None)
-        else:
-            self._streams[sid] = q
-        return sid, q
+        try:
+            res = await self._call_once(method, params, stream=q)
+        except asyncio.CancelledError:
+            for sid, current in tuple(self._streams.items()):
+                if current is q:
+                    self._streams.pop(sid)
+            raise
+        return int(res["stream_id"]), q
+
+    def release_stream(self, sid: int, q: asyncio.Queue[dict[str, Any] | None]) -> None:
+        if self._streams.get(sid) is q:
+            self._streams.pop(sid)
 
     async def open_audio_stream(
         self, params: dict[str, Any]
