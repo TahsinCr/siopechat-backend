@@ -84,6 +84,7 @@ pub struct FakeProviderState {
     pub remote_projects: Mutex<Vec<ProjectRecord>>,
     pub remote_attachments: Mutex<HashMap<String, Vec<ProjectAttachmentRecord>>>,
     pub remote_resources: Mutex<HashMap<String, (Vec<u8>, String)>>,
+    pub fail_send: Mutex<Option<RpcError>>,
     pub fail_list_models: Mutex<Option<RpcError>>,
     pub emit_empty_text_end: Mutex<bool>,
     pub research_polls: AtomicUsize,
@@ -313,6 +314,9 @@ impl ProviderSession for FakeSession {
         events: mpsc::Sender<StreamUpdate>,
         _cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<ProviderStreamOutput, RpcError> {
+        if let Some(err) = self.state.fail_send.lock().await.take() {
+            return Err(err);
+        }
         let rid = req
             .remote_chat_id
             .unwrap_or_else(|| format!("conv-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));

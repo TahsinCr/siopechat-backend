@@ -160,7 +160,7 @@ async fn parallel_streams_empty_text_end_sources_and_research_lifecycle() {
 
 #[tokio::test]
 async fn user_attachments_persist_on_send_and_edit_replaces_turn() {
-    let (dir, engine, _state) = open_fake_engine().await;
+    let (dir, engine, state) = open_fake_engine().await;
     let acc = engine
         .accounts
         .import_cookies(
@@ -278,6 +278,80 @@ async fn user_attachments_persist_on_send_and_edit_replaces_turn() {
         .await
         .unwrap()
         .is_empty());
+
+    for (action, target) in [("edit", &user_msg_id), ("retry", &after_edit[1].id)] {
+        *state.fail_send.lock().await = Some(siopechat_protocol::RpcError::new(
+            siopechat_protocol::ErrorCode::BackendError,
+            "offline",
+        ));
+        let (_, mut rx) = engine
+            .messages
+            .start_send(
+                chat.id.clone(),
+                "failed".into(),
+                None,
+                None,
+                None,
+                Some(action.into()),
+                Some(target.clone()),
+                vec![],
+                None,
+            )
+            .await
+            .unwrap();
+        let chunk = rx.recv().await.unwrap();
+        assert!(chunk.done);
+        assert_eq!(engine.messages.active_count().await, 0);
+        assert_eq!(chunk.update.kind, StreamEventKind::Error);
+        assert_eq!(
+            engine.chats.get_all_messages(&chat.id).await.unwrap(),
+            after_edit
+        );
+    }
+    let retry = |cid: String, mid: String| {
+        engine.messages.start_send(
+            cid,
+            String::new(),
+            None,
+            None,
+            None,
+            Some("retry".into()),
+            Some(mid),
+            vec![],
+            None,
+        )
+    };
+    for (cid, mid) in [
+        (&other.id, &after_edit[1].id),
+        (&chat.id, &user_msg_id),
+        (&chat.id, &"missing".to_owned()),
+    ] {
+        assert!(
+            matches!(retry(cid.clone(), mid.clone()).await, Err(e) if e.code == siopechat_protocol::ErrorCode::ValidationError)
+        );
+    }
+    let mut later = after_edit[0].clone();
+    later.ordinal = 2;
+    later.id = "later".into();
+    engine
+        .chats
+        .save_messages(&chat.id, &[later])
+        .await
+        .unwrap();
+    let (_, mut retry_rx) = retry(chat.id.clone(), after_edit[1].id.clone())
+        .await
+        .unwrap();
+    loop {
+        let chunk = retry_rx.recv().await.unwrap();
+        if chunk.done {
+            assert_eq!(chunk.update.message.unwrap().ordinal, 1);
+            break;
+        }
+    }
+    let history = engine.chats.get_all_messages(&chat.id).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0], after_edit[0]);
+    assert_eq!(history[1].ordinal, 1);
 
     // Pre-stream validation rejects unknown tool names without allocating a stream.
     let bad_tool = engine

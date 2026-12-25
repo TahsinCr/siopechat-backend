@@ -312,7 +312,7 @@ impl ChatsService {
         chat_id: &str,
         msgs: &[MessageRecord],
     ) -> Result<(), RpcError> {
-        self.persist_messages(chat_id, msgs.to_vec(), false, Vec::new())
+        self.persist_messages(chat_id, msgs.to_vec(), None, Vec::new())
             .await
     }
 
@@ -320,7 +320,7 @@ impl ChatsService {
         &self,
         chat_id: &str,
         msgs: Vec<MessageRecord>,
-        edit: bool,
+        replace_id: Option<String>,
         stale: Vec<String>,
     ) -> Result<(), RpcError> {
         if msgs.iter().any(|m| m.chat_id != chat_id) {
@@ -343,13 +343,13 @@ impl ChatsService {
         self.db
             .query(move |conn| {
                 let tx = conn.transaction()?;
-                if edit {
+                if let Some(original_id) = replace_id {
                     let target = &msgs[0];
                     // Only truncate after checking ownership again inside this transaction.
                     let deleted = tx.execute(
                         "DELETE FROM messages WHERE chat_id=?1 AND ordinal>=?2 AND EXISTS (
-                         SELECT 1 FROM messages WHERE chat_id=?1 AND ordinal=?2 AND id=?3 AND role='user')",
-                        params![cid, target.ordinal, target.id],
+                         SELECT 1 FROM messages WHERE chat_id=?1 AND ordinal=?2 AND id=?3 AND role=?4)",
+                        params![cid, target.ordinal, original_id, target.role.as_str()],
                     )?;
                     if deleted == 0 {
                         return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -562,40 +562,58 @@ impl ChatsService {
             )
         };
         drop(raw_json);
-        let existing_msgs = self.get_all_messages(chat_id).await?;
-        let existing_by_id: HashMap<_, _> = existing_msgs.iter().map(|m| (&m.id, m)).collect();
-        let parsed_ids: std::collections::HashSet<_> = parsed.iter().map(|m| &m.id).collect();
-        let mut changed = parsed.iter().any(|m| match existing_by_id.get(&m.id) {
-            None => true,
-            Some(prev) => prev.text != m.text || prev.role != m.role || prev.ordinal != m.ordinal,
-        });
+        let mut changed = false;
         if !parsed.is_empty() {
-            let stale: Vec<String> = if is_full_tree {
-                existing_msgs
-                    .iter()
-                    .filter(|m| !parsed_ids.contains(&m.id) && !m.id.starts_with("pending_"))
-                    .map(|m| m.id.clone())
-                    .collect()
-            } else {
-                // Non-full-tree providers (e.g. Gemini hNvQHb page window) may return only the
-                // latest N turns. Avoid wiping older history, but prune optimistic local UUID rows
-                // whose (role, text) duplicates a freshly synced remote message.
-                let remote_keys: std::collections::HashSet<(&str, &str)> = parsed
-                    .iter()
-                    .map(|m| (m.role.as_str(), m.text.trim()))
-                    .collect();
-                existing_msgs
-                    .iter()
-                    .filter(|m| {
-                        !parsed_ids.contains(&m.id)
-                            && uuid::Uuid::parse_str(&m.id).is_ok()
-                            && remote_keys.contains(&(m.role.as_str(), m.text.trim()))
-                    })
-                    .map(|m| m.id.clone())
-                    .collect()
-            };
-            changed |= !stale.is_empty();
-            self.persist_messages(chat_id, parsed, false, stale).await?;
+            let cid = chat_id.to_owned();
+            // Compare one local row at a time. History can be much larger than a provider page.
+            let (parsed, stale, differs) = self
+                .db
+                .query(move |conn| {
+                    let remote: HashMap<_, _> = parsed.iter().map(|m| (m.id.as_str(), m)).collect();
+                    let mut optimistic = std::collections::HashSet::new();
+                    if !is_full_tree {
+                        optimistic.extend(
+                            parsed
+                                .iter()
+                                .map(|m| (m.ordinal, m.role.as_str(), m.text.trim())),
+                        );
+                    }
+                    let mut stale = Vec::new();
+                    let mut matched = 0;
+                    let mut stmt = conn.prepare_cached(
+                        "SELECT id, ordinal, role, text FROM messages WHERE chat_id=?1",
+                    )?;
+                    let mut rows = stmt.query([cid])?;
+                    while let Some(row) = rows.next()? {
+                        let id: String = row.get(0)?;
+                        if let Some(m) = remote.get(id.as_str()) {
+                            if row.get::<_, i64>(1)? == m.ordinal
+                                && row.get::<_, String>(2)? == m.role.as_str()
+                                && row.get::<_, String>(3)? == m.text
+                            {
+                                matched += 1;
+                            }
+                        } else if is_full_tree {
+                            if !id.starts_with("pending_") {
+                                stale.push(id);
+                            }
+                        } else if uuid::Uuid::parse_str(&id).is_ok()
+                            && optimistic.contains(&(
+                                row.get(1)?,
+                                row.get::<_, String>(2)?.as_str(),
+                                row.get::<_, String>(3)?.trim(),
+                            ))
+                        {
+                            // Repeated prompts in older turns must survive a partial sync.
+                            stale.push(id);
+                        }
+                    }
+                    let differs = matched != parsed.len() || !stale.is_empty();
+                    Ok((parsed, stale, differs))
+                })
+                .await?;
+            changed = differs;
+            self.persist_messages(chat_id, parsed, None, stale).await?;
         }
         let cid = chat_id.to_owned();
         self.db
@@ -611,7 +629,7 @@ impl ChatsService {
         if changed {
             let _ = self.events.send(
                 BroadcastEvent::new(EventNames::CHAT_SYNCED, now).with_data(
-                    json!({ "chat_id": chat_id, "account_key": chat.account_key })
+                    json!({ "chat_id": chat_id, "account_key": chat.account_key, "messages_changed": true })
                         .as_object()
                         .cloned()
                         .unwrap_or_default(),
@@ -760,6 +778,16 @@ impl ChatsService {
         chat_id: &str,
         target_message_id: &str,
     ) -> Result<Option<i64>, RpcError> {
+        self.turn_ordinal(chat_id, target_message_id, Role::User)
+            .await
+    }
+
+    pub(crate) async fn turn_ordinal(
+        &self,
+        chat_id: &str,
+        target_message_id: &str,
+        role: Role,
+    ) -> Result<Option<i64>, RpcError> {
         if self.accounts.temporary.lock().await.contains_key(chat_id) {
             return Ok(None);
         }
@@ -768,15 +796,20 @@ impl ChatsService {
         self.db
             .run(move |conn| {
                 conn.query_row(
-                    "SELECT ordinal FROM messages WHERE chat_id=?1 AND id=?2 AND role='user'",
-                    params![cid, tid],
+                    "SELECT ordinal FROM messages WHERE chat_id=?1 AND id=?2 AND role=?3",
+                    params![cid, tid, role.as_str()],
                     |r| r.get(0),
                 )
                 .map(Some)
                 .map_err(|e| match e {
                     rusqlite::Error::QueryReturnedNoRows => RpcError::new(
                         ErrorCode::ValidationError,
-                        "Edit target must be a user message in this chat",
+                        match role {
+                            Role::Assistant => {
+                                "Retry target must be an assistant message in this chat"
+                            }
+                            _ => "Edit target must be a user message in this chat",
+                        },
                     ),
                     _ => RpcError::new(ErrorCode::StorageError, e.to_string()),
                 })

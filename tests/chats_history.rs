@@ -61,7 +61,11 @@ async fn chat_sync_window_filters_temp_branch_and_ownership() {
 
     let local_msgs: Vec<MessageRecord> = (0..6)
         .map(|i| MessageRecord {
-            id: format!("m{i}"),
+            id: if i == 1 {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                format!("m{i}")
+            },
             chat_id: chat.id.clone(),
             ordinal: i,
             role: if i % 2 == 0 {
@@ -162,12 +166,16 @@ async fn chat_sync_window_filters_temp_branch_and_ownership() {
         serde_json::json!({
             "id": "conv-1",
             "messages": [
-                { "id": "m6", "ordinal": 6, "role": "assistant", "text": "remote reply" }
+                { "id": "m6", "ordinal": 6, "role": "assistant", "text": "message 1" }
             ]
         })
         .to_string(),
     );
+    let mut events = engine.events.subscribe();
     assert!(engine.chats.sync_chat(&chat.id).await.unwrap());
+    let synced = events.try_recv().unwrap();
+    assert_eq!(synced.event_type, "chat.synced");
+    assert_eq!(synced.data["messages_changed"], true);
     assert!(!engine.chats.sync_chat(&chat.id).await.unwrap());
     assert_eq!(
         engine.chats.get_all_messages(&chat.id).await.unwrap().len(),

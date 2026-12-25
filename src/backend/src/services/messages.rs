@@ -463,6 +463,17 @@ impl MessagesService {
         } else {
             None
         };
+        let retry_ordinal = if action.as_deref() == Some("retry") {
+            self.chats
+                .turn_ordinal(
+                    &chat_id,
+                    target_message_id.as_deref().unwrap_or_default(),
+                    Role::Assistant,
+                )
+                .await?
+        } else {
+            None
+        };
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (live_tx, live_rx) = broadcast::channel(128);
@@ -470,7 +481,7 @@ impl MessagesService {
             stream_id,
             chat_id: chat_id.clone(),
             cancel_tx,
-            ring: Mutex::new(VecDeque::with_capacity(RING_CAPACITY)),
+            ring: Mutex::new(VecDeque::new()),
             live_tx,
         });
         {
@@ -499,8 +510,13 @@ impl MessagesService {
                     update,
                     done,
                 };
-                let act = Arc::clone(&active);
+                let act = &active;
+                let service = &svc;
                 async move {
+                    // A client can submit the next turn as soon as it receives the final frame.
+                    if done {
+                        service.finish_stream(stream_id, &act.chat_id).await;
+                    }
                     let mut ring = act.ring.lock().await;
                     if ring.len() >= RING_CAPACITY {
                         ring.pop_front();
@@ -513,18 +529,24 @@ impl MessagesService {
             let lock = svc.chats.chat_lock(&chat_id).await;
             let _guard = lock.lock().await;
 
-            let user_ord = match edit_ordinal {
+            let user_ord = match edit_ordinal.or(retry_ordinal) {
                 Some(ord) => ord,
                 None => match svc.chats.next_ordinal(&chat_id).await {
                     Ok(ord) => ord,
                     Err(err) => {
                         push_chunk(1, stream_error_update(&chat_id, &err), true).await;
-                        svc.finish_stream(stream_id, &chat_id).await;
                         return;
                     }
                 },
             };
-            if action.as_deref() != Some("retry") {
+            let retry = action.as_deref() == Some("retry");
+            let assistant_ord = if retry { user_ord } else { user_ord + 1 };
+            let replace_id = edit_ordinal
+                .or(retry_ordinal)
+                .and_then(|_| target_message_id.clone());
+            let mut edited_user = None;
+            let mut saved_user_id = None;
+            if !retry {
                 let mut user_attachments = Vec::with_capacity(attachments.len());
                 for path_str in &attachments {
                     let p = std::path::Path::new(path_str);
@@ -571,13 +593,16 @@ impl MessagesService {
                     actions: vec!["copy".into(), "edit".into()],
                     created_at: now_unix(),
                 };
-                if let Err(err) = svc
+                saved_user_id = Some(user_msg.id.clone());
+                // Keep the original turn intact on cancellation or provider failure.
+                if edit_ordinal.is_some() {
+                    edited_user = Some(user_msg);
+                } else if let Err(err) = svc
                     .chats
-                    .persist_messages(&chat_id, vec![user_msg], edit_ordinal.is_some(), Vec::new())
+                    .persist_messages(&chat_id, vec![user_msg], None, Vec::new())
                     .await
                 {
                     push_chunk(1, stream_error_update(&chat_id, &err), true).await;
-                    svc.finish_stream(stream_id, &chat_id).await;
                     return;
                 }
             }
@@ -620,7 +645,7 @@ impl MessagesService {
                     upd.message_id = Some(mid.clone());
                     upd.message = Some(acc.build_message(
                         mid,
-                        user_ord + 1,
+                        assistant_ord,
                         model.clone(),
                         effort.clone(),
                         None,
@@ -635,7 +660,6 @@ impl MessagesService {
                     if let Some(ref rid) = out.remote_chat_id {
                         if let Err(err) = svc.chats.bind_remote_id(&chat_id, rid).await {
                             push_chunk(seq + 1, stream_error_update(&chat_id, &err), true).await;
-                            svc.finish_stream(stream_id, &chat_id).await;
                             return;
                         }
                     }
@@ -647,10 +671,14 @@ impl MessagesService {
                             .unwrap_or_else(|| fallback_assistant_id.clone())
                     };
                     let msg =
-                        acc.build_message(final_mid, user_ord + 1, model, effort, Some(&out.text));
+                        acc.build_message(final_mid, assistant_ord, model, effort, Some(&out.text));
+                    let records = match edited_user {
+                        Some(user) => vec![user, msg.clone()],
+                        None => vec![msg.clone()],
+                    };
                     match svc
                         .chats
-                        .save_messages(&chat_id, std::slice::from_ref(&msg))
+                        .persist_messages(&chat_id, records, replace_id, Vec::new())
                         .await
                     {
                         Ok(()) => {
@@ -670,11 +698,15 @@ impl MessagesService {
                         }
                         Err(err) => {
                             push_chunk(seq + 1, stream_error_update(&chat_id, &err), true).await;
-                            svc.finish_stream(stream_id, &chat_id).await;
                             return;
                         }
                     }
                     let mut done_upd = StreamUpdate::simple(StreamEventKind::Completed, &chat_id);
+                    if let Some(id) = saved_user_id {
+                        done_upd
+                            .metadata
+                            .insert("user_message_id".into(), id.into());
+                    }
                     done_upd.message_id = Some(msg.id.clone());
                     done_upd.message = Some(msg);
                     seq += 1;
@@ -695,7 +727,6 @@ impl MessagesService {
                     push_chunk(seq, err_upd, true).await;
                 }
             }
-            svc.finish_stream(stream_id, &chat_id).await;
         });
 
         Ok((stream_id, live_rx))
