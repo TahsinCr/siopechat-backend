@@ -1,9 +1,9 @@
-//! SQLite schema migrations (`v1`–`v6` full backwards compatibility + `v7` v2.0 tables).
+//! SQLite schema migrations (`v1`–`v6` full backwards compatibility + `v7` v2.0 tables + `v8` file indexes).
 
 use rusqlite::{params, Connection};
 use std::collections::HashSet;
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const V1_DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -231,10 +231,61 @@ pub fn apply_migrations(conn: &mut Connection) -> rusqlite::Result<i64> {
         )?;
     }
 
+    if ver < 8 {
+        // Some legacy catalog-only databases have no local message history.
+        let cols = table_columns(&tx, "messages")?;
+        if cols.contains("user_attachments_json") {
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_attachments
+                ON messages(chat_id, ordinal) WHERE user_attachments_json != '[]'",
+                [],
+            )?;
+        }
+        if cols.contains("artifacts_json") {
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_artifacts
+                ON messages(chat_id, ordinal) WHERE artifacts_json != '[]'",
+                [],
+            )?;
+        }
+    }
+
     tx.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?1)",
         params![SCHEMA_VERSION.to_string()],
     )?;
     tx.commit()?;
     Ok(SCHEMA_VERSION)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_indexes_cover_existing_history_after_v7_upgrade() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO meta VALUES ('schema_version','7');
+            CREATE TABLE messages(chat_id TEXT, ordinal INTEGER, artifacts_json TEXT, user_attachments_json TEXT);
+            INSERT INTO messages VALUES ('c',0,'[]','[]'), ('c',1,'[{}]','[]'), ('c',2,'[]','[{}]');").unwrap();
+        for _ in 0..2 {
+            assert_eq!(apply_migrations(&mut db).unwrap(), SCHEMA_VERSION);
+            for (column, index, expected) in [
+                ("artifacts_json", "idx_messages_artifacts", 1),
+                ("user_attachments_json", "idx_messages_attachments", 2),
+            ] {
+                let sql = format!("SELECT ordinal FROM messages INDEXED BY {index} WHERE chat_id='c' AND {column} != '[]'");
+                assert_eq!(
+                    db.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(),
+                    expected
+                );
+            }
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                3
+            );
+        }
+    }
 }

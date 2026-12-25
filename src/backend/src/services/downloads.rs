@@ -6,8 +6,8 @@ use std::sync::Arc;
 use rusqlite::params;
 use serde_json::json;
 use siopechat_protocol::{
-    BroadcastEvent, DownloadRecord, DownloadState, ErrorCode, EventNames, ExportFormat,
-    FilePreview, RpcError, UserAttachmentRecord,
+    ArtifactRecord, BroadcastEvent, DownloadRecord, DownloadState, ErrorCode, EventNames,
+    ExportFormat, FilePreview, RpcError, UserAttachmentRecord,
 };
 use tokio::sync::broadcast;
 
@@ -243,12 +243,28 @@ impl DownloadsService {
         filename: Option<&str>,
     ) -> Result<DownloadRecord, RpcError> {
         let chat = self.chats.get_summary(chat_id).await?;
-        let msgs = self.chats.get_all_messages(chat_id).await?;
-        let art = msgs
-            .iter()
-            .flat_map(|m| m.artifacts.iter())
-            .find(|a| a.id == artifact_ref || a.name == artifact_ref)
-            .cloned()
+        let cid = chat_id.to_owned();
+        let key = artifact_ref.to_owned();
+        let art = self
+            .db
+            .query(move |conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT artifacts_json FROM messages
+                 WHERE chat_id=?1 AND artifacts_json != '[]' ORDER BY ordinal ASC",
+                )?;
+                let mut rows = stmt.query([cid])?;
+                while let Some(row) = rows.next()? {
+                    let artifacts =
+                        serde_json::from_str::<Vec<ArtifactRecord>>(&row.get::<_, String>(0)?)
+                            .unwrap_or_default();
+                    if let Some(art) = artifacts.into_iter().find(|a| a.id == key || a.name == key)
+                    {
+                        return Ok(Some(art));
+                    }
+                }
+                Ok(None)
+            })
+            .await?
             .ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::NotFound,
@@ -314,12 +330,38 @@ impl DownloadsService {
         chat_id: &str,
     ) -> Result<Vec<UserAttachmentRecord>, RpcError> {
         let _ = self.chats.get_summary(chat_id).await?;
-        let msgs = self.chats.get_all_messages(chat_id).await?;
-        let mut out = Vec::new();
-        for m in msgs {
-            out.extend(m.attachments);
-        }
-        Ok(out)
+        self.read_attachments(chat_id, None).await
+    }
+
+    async fn read_attachments(
+        &self,
+        chat_id: &str,
+        key: Option<&str>,
+    ) -> Result<Vec<UserAttachmentRecord>, RpcError> {
+        let cid = chat_id.to_owned();
+        let key = key.map(str::to_owned);
+        self.db.query(move |conn| {
+            // Newest matching attachment wins, including duplicates in a single turn.
+            let mut stmt = conn.prepare_cached(if key.is_some() {
+                "SELECT user_attachments_json FROM messages WHERE chat_id=?1 AND user_attachments_json != '[]' ORDER BY ordinal DESC"
+            } else {
+                "SELECT user_attachments_json FROM messages WHERE chat_id=?1 AND user_attachments_json != '[]' ORDER BY ordinal ASC"
+            })?;
+            let mut rows = stmt.query([cid])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let attachments = serde_json::from_str::<Vec<UserAttachmentRecord>>(&row.get::<_, String>(0)?).unwrap_or_default();
+                if let Some(key) = &key {
+                    if let Some(att) = attachments.into_iter().rev().find(|a| a.id == *key || a.name == *key) {
+                        out.push(att);
+                        break;
+                    }
+                } else {
+                    out.extend(attachments);
+                }
+            }
+            Ok(out)
+        }).await
     }
 
     pub async fn download_user_attachment(
@@ -329,11 +371,10 @@ impl DownloadsService {
         filename: Option<&str>,
     ) -> Result<DownloadRecord, RpcError> {
         let chat = self.chats.get_summary(chat_id).await?;
-        let atts = self.list_chat_attachments(chat_id).await?;
-        let att = atts
-            .into_iter()
-            .rev()
-            .find(|a| a.id == attachment_ref || a.name == attachment_ref)
+        let att = self
+            .read_attachments(chat_id, Some(attachment_ref))
+            .await?
+            .pop()
             .ok_or_else(|| {
                 RpcError::new(
                     ErrorCode::NotFound,
