@@ -24,7 +24,7 @@ from siopechat_backend import (
     UnsupportedFeatureError,
     ValidationError,
 )
-from siopechat_backend._transport import windows_pipe_name
+from siopechat_backend._transport import _normalize_windows_pipe_key, windows_pipe_name
 from siopechat_backend.types import AppPaths, raise_rpc_error
 
 
@@ -140,9 +140,23 @@ class PythonSdkContractTests(unittest.IsolatedAsyncioTestCase):
                 raise_rpc_error(payload)
 
     def test_windows_pipe_name_matches_rust_derivation(self) -> None:
-        sample = Path("/home/user/.siopechat")
-        expected = hashlib.sha256(str(sample).encode("utf-8")).hexdigest()[:16]
-        self.assertEqual(windows_pipe_name(sample), rf"\\.\pipe\siopechat-daemon-{expected}")
+        win_expected = hashlib.sha256(rb"c:\users\demo\.siopechat").hexdigest()[:16]
+        expected_pipe = rf"\\.\pipe\siopechat-daemon-{win_expected}"
+        for variant in (
+            r"\\?\C:\Users\Demo\.siopechat",
+            r"\\?\C:\Users\Demo\.siopechat\\",
+            r"C:\Users\Demo\.siopechat",
+            "C:/Users/Demo/.siopechat/",
+        ):
+            self.assertEqual(windows_pipe_name(variant), expected_pipe)
+
+        self.assertEqual(
+            _normalize_windows_pipe_key(r"\\?\UNC\Server\Share\App\\", force_windows=False),
+            r"\\server\share\app",
+        )
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            child = Path(tmp) / "nested-home"
+            self.assertEqual(windows_pipe_name(child), windows_pipe_name(str(child)))
 
 
 if __name__ == "__main__":

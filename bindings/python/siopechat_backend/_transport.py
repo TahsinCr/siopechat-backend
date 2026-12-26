@@ -32,9 +32,39 @@ _SYNC_RPC_METHODS = frozenset(
 )
 
 
-def windows_pipe_name(home_dir: Path) -> str:
+def _normalize_windows_pipe_key(raw: str, *, force_windows: bool) -> str:
+    had_verbatim = raw.startswith("\\\\?\\")
+    if had_verbatim and raw[4:8].upper() == "UNC\\":
+        stripped = "\\\\" + raw[8:]
+    elif had_verbatim:
+        stripped = raw[4:]
+    else:
+        stripped = raw
+    looks_win = stripped.startswith("\\\\") or (
+        len(stripped) >= 2 and stripped[0].isalpha() and stripped[1] == ":"
+    )
+    if force_windows or had_verbatim or looks_win:
+        norm = stripped.replace("/", "\\")
+        while norm.endswith("\\") and not (len(norm) == 3 and norm[1] == ":"):
+            norm = norm[:-1]
+        return norm.lower()
+    return stripped
+
+
+def windows_pipe_name(home_dir: Path | str) -> str:
     """Match `AppPaths::windows_pipe_name` in Rust (`src/backend/src/paths.rs`)."""
-    digest = hashlib.sha256(str(home_dir).encode("utf-8")).hexdigest()[:16]
+    raw = str(home_dir)
+    if os.name == "nt":
+        try:
+            resolved = str(Path(home_dir).resolve(strict=False))
+        except OSError:
+            resolved = raw
+    elif raw.startswith("\\\\") or (len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":"):
+        resolved = raw
+    else:
+        resolved = str(Path(home_dir).resolve(strict=False))
+    key = _normalize_windows_pipe_key(resolved, force_windows=(os.name == "nt"))
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return rf"\\.\pipe\siopechat-daemon-{digest}"
 
 

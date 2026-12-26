@@ -414,6 +414,8 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
             await tr.close()
         self.assertEqual(states[-1], "disconnected")
 
+
+class PythonRealDaemonIpcTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_daemon_full_duplex_ipc(self) -> None:
         """Smoke-test real siopechat-daemon IPC (UDS on POSIX, OVERLAPPED Named Pipe on Windows)."""
         from siopechat_backend._daemon_bin import find_daemon_binary

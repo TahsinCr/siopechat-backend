@@ -139,14 +139,73 @@ impl AppPaths {
     }
 
     pub fn windows_pipe_name(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let canonical =
-            std::fs::canonicalize(&self.home_dir).unwrap_or_else(|_| self.home_dir.clone());
-        let mut h = Sha256::new();
-        h.update(canonical.to_string_lossy().as_bytes());
-        let hex = format!("{:x}", h.finalize());
-        format!(r"\\.\pipe\siopechat-daemon-{}", &hex[..16])
+        windows_pipe_name_for_path(&self.home_dir)
     }
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(c) = std::fs::canonicalize(&abs) {
+        return c;
+    }
+    let mut cur = abs.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return abs;
+        };
+        tail.push(name.to_os_string());
+        if !cur.pop() {
+            return abs;
+        }
+    }
+    let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
+}
+
+fn looks_like_windows_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.starts_with(r"\\") || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+pub(crate) fn normalize_windows_pipe_key(raw: &str, force_windows: bool) -> String {
+    let had_verbatim = raw.starts_with(r"\\?\");
+    let stripped =
+        if raw.len() >= 8 && raw.starts_with(r"\\?\") && raw[4..8].eq_ignore_ascii_case(r"UNC\") {
+            format!(r"\\{}", &raw[8..])
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_owned()
+        } else {
+            raw.to_owned()
+        };
+    if force_windows || had_verbatim || looks_like_windows_path(&stripped) {
+        let mut norm = stripped.replace('/', r"\");
+        while norm.ends_with('\\') && !(norm.len() == 3 && norm.as_bytes()[1] == b':') {
+            norm.pop();
+        }
+        norm.to_lowercase()
+    } else {
+        stripped
+    }
+}
+
+pub fn windows_pipe_name_for_path(home_dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let resolved = canonicalize_best_effort(home_dir);
+    let key = normalize_windows_pipe_key(&resolved.to_string_lossy(), cfg!(windows));
+    let mut h = Sha256::new();
+    h.update(key.as_bytes());
+    let hex = format!("{:x}", h.finalize());
+    format!(r"\\.\pipe\siopechat-daemon-{}", &hex[..16])
 }
 
 #[cfg(unix)]
@@ -201,4 +260,29 @@ pub fn safe_join(base: &Path, name: &str) -> Result<PathBuf, String> {
         return Err("path escapes target directory".to_string());
     }
     Ok(candidate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_windows_pipe_key;
+
+    #[test]
+    fn normalizes_windows_verbatim_unc_and_case() {
+        assert_eq!(
+            normalize_windows_pipe_key(r"\\?\C:\Users\Demo\.siopechat\", false),
+            r"c:\users\demo\.siopechat"
+        );
+        assert_eq!(
+            normalize_windows_pipe_key("C:/Users/Demo/.siopechat/", false),
+            r"c:\users\demo\.siopechat"
+        );
+        assert_eq!(
+            normalize_windows_pipe_key(r"\\?\UNC\Server\Share\App\", false),
+            r"\\server\share\app"
+        );
+        assert_eq!(
+            normalize_windows_pipe_key("/home/user/.siopechat", false),
+            "/home/user/.siopechat"
+        );
+    }
 }
