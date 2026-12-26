@@ -215,7 +215,7 @@ fn parse_models_json(raw: &str, provider: &str) -> Vec<ModelInfo> {
                 .and_then(|v| v.as_str())
                 .unwrap_or(&id)
                 .to_owned();
-            let efforts: Vec<EffortOption> = item
+            let mut efforts: Vec<EffortOption> = item
                 .get("efforts")
                 .or_else(|| item.get("thinking_efforts"))
                 .and_then(|v| v.as_array())
@@ -224,14 +224,20 @@ fn parse_models_json(raw: &str, provider: &str) -> Vec<ModelInfo> {
                         .enumerate()
                         .filter_map(|(ei, e)| {
                             let eid = e
-                                .get("id")
+                                .get("thinking_effort")
+                                .or_else(|| e.get("id"))
+                                .or_else(|| e.get("effort"))
                                 .and_then(|v| v.as_str())
-                                .or_else(|| e.as_str())?
+                                .or_else(|| e.as_str())
+                                .filter(|s| !s.is_empty())?
                                 .to_owned();
                             let ename = e
-                                .get("name")
+                                .get("full_label")
                                 .or_else(|| e.get("title"))
+                                .or_else(|| e.get("short_label"))
+                                .or_else(|| e.get("name"))
                                 .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
                                 .unwrap_or(&eid)
                                 .to_owned();
                             Some(EffortOption {
@@ -247,7 +253,17 @@ fn parse_models_json(raw: &str, provider: &str) -> Vec<ModelInfo> {
                 .get("default_effort")
                 .or_else(|| item.get("default_thinking_effort"))
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            if efforts.is_empty() {
+                if let Some(ref def) = default_effort {
+                    efforts.push(EffortOption {
+                        id: def.clone(),
+                        name: def.clone(),
+                        rank: 0,
+                    });
+                }
+            }
             let work_mode = item
                 .get("work_mode")
                 .and_then(|v| v.as_bool())
@@ -1769,7 +1785,7 @@ fn file_transcription_timeout_ms(duration_seconds: Option<f64>) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::file_transcription_timeout_ms;
+    use super::{file_transcription_timeout_ms, parse_models_json};
 
     #[test]
     fn file_transcription_timeout_scales_with_duration_and_clamps() {
@@ -1779,5 +1795,44 @@ mod tests {
         assert_eq!(file_transcription_timeout_ms(Some(10.0)), 60_000);
         assert_eq!(file_transcription_timeout_ms(Some(90.0)), 120_000);
         assert_eq!(file_transcription_timeout_ms(Some(500.0)), 300_000);
+    }
+
+    #[test]
+    fn parse_models_json_extracts_chatgpt_thinking_effort_objects() {
+        let raw = r#"{
+            "models": [
+                {
+                    "slug": "gpt-6-thinking",
+                    "title": "GPT-6",
+                    "default_thinking_effort": "standard",
+                    "thinking_efforts": [
+                        {"thinking_effort": "standard", "full_label": "Thinking", "short_label": "Standard"},
+                        {"thinking_effort": "extended", "full_label": "Extended thinking", "short_label": "Extended"}
+                    ]
+                },
+                {
+                    "slug": "gpt-6-astra-wm",
+                    "title": "GPT-6 Astra",
+                    "default_thinking_effort": "min",
+                    "thinking_efforts": [
+                        {"thinking_effort": "min", "full_label": "Light thinking"},
+                        {"thinking_effort": "standard", "full_label": "Thinking"},
+                        {"thinking_effort": "extended", "full_label": "Extended thinking"},
+                        {"thinking_effort": "xhigh", "full_label": "Extra high thinking"},
+                        {"thinking_effort": "max", "full_label": "Heavy thinking"}
+                    ]
+                }
+            ]
+        }"#;
+        let models = parse_models_json(raw, "chatgpt");
+        assert_eq!(models.len(), 2);
+        let eff_ids: Vec<&str> = models[0].efforts.iter().map(|e| e.id.as_str()).collect();
+        let eff_names: Vec<&str> = models[0].efforts.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(eff_ids, vec!["standard", "extended"]);
+        assert_eq!(eff_names, vec!["Thinking", "Extended thinking"]);
+        assert_eq!(models[0].default_effort.as_deref(), Some("standard"));
+        assert_eq!(models[1].efforts.len(), 5);
+        assert_eq!(models[1].efforts[0].id, "min");
+        assert_eq!(models[1].efforts[4].id, "max");
     }
 }

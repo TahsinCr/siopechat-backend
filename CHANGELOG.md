@@ -11,6 +11,7 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- Parse ChatGPT `thinking_efforts` objects using `thinking_effort`/`effort` IDs and `full_label`/`short_label` display names (with `default_effort` fallback) in `parse_models_json` (`src/backend/src/provider/webai.rs`), restoring effort levels (`standard`/`extended`, and `min`..`max` on work-mode models) for grouped GPT chatmode and work-mode models.
 - Normalize Windows Named Pipe home paths consistently across `siopechat-daemon`, `siopechat-client`, and the Python SDK (resolving nearest existing ancestors, stripping `\\?\` / `\\?\UNC\` verbatim prefixes, and normalizing separators and case), and run `PythonRealDaemonIpcTests::test_real_daemon_full_duplex_ipc` on Windows as well as POSIX.
 - Validate retry ownership and replace edited or retried turns atomically on success. Return the saved user ID with completion and signal message changes on chat sync.
 - Apply history limits, cache settings, tool timeouts and idle grace to subsequent operations. Invalidate import receipts when accounts are removed.
