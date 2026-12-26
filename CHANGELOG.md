@@ -7,7 +7,25 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
-## [Unreleased]
+## [2.0.0] - 2026-12-26
+
+### Added
+
+- Greenfield Rust v2 workspace (`Cargo.toml`) structured into four focused crates under `src/`:
+  - `siopechat-protocol` (`src/protocol`): zero-I/O wire contract with 5-byte `0x01` JSON / `0x02` binary PCM16 framing, version-range handshake, RPC error codes, and secret-sanitized broadcast events.
+  - `siopechat-backend` (`src/backend`): pure Rust engine featuring a single-writer `rusqlite` actor with `v6`→`v8` migrations and Turkish Unicode case folding, ChaCha20-Poly1305 `SecretBox` credential encryption, `webai-provider` v3.3.0 integration isolated on a dedicated `LocalSet` worker thread (zero `unsafe`), unified `browser-auth` with desktop backends and mobile `WebViewHost` trait, `StreamAccumulator` preserving text on empty `OutputEnd`/`ThinkingEnd`, and a zero-polling `croner` scheduler (`sleep_until` + misfire policies).
+  - `siopechat-daemon` (`src/daemon`): single-instance local background service (`daemon.lock`, UDS `0600` / Windows Named Pipe) with `IdleGrace`→`Sleep`/`Exit` lifecycle, daemon-owned forward-only verified self-upgrade hints, OS autostart integration, desktop notifications, and one-shot `auth-extract` CLI.
+  - `siopechat-client` (`src/client`): thin async Rust IPC client SDK depending only on `siopechat-protocol`, with atomic FIFO stream/audio framing and end-to-end integration tests (`src/client/tests/ipc_e2e.rs`).
+- Thin zero-dependency Python asyncio client SDK under `bindings/python/siopechat_backend/` packaged with `maturin` (`bindings = "bin"`, `strip = true`, `dependencies = []`), bundling `siopechat-daemon` without SQLite or `webaiprovider` runtime dependencies, plus Windows Named Pipe transport (`_WindowsNamedPipe` via stdlib `ctypes`) and daemon contract tests (`bindings/python/tests/`).
+- GitHub Actions CI & release workflows updated for Rust workspace verification (`fmt`, `clippy`, `test` across Linux/macOS/Windows), cross-platform `maturin` wheel builds with native library repair (`auditwheel`/`delocate`/`delvewheel`), and a prepared-but-disabled `crates.yml` workflow ready to enable after the first manual crates.io publish.
+
+### Changed
+
+- Replaced the legacy in-process Python engine (`src/*.py`, `src/services/`, `src/storage/`) with the shared local Rust daemon architecture so CLI, TUI, MCP, and future server/bridge/mobile clients share one process and wire protocol.
+- Updated `pyproject.toml` build configuration from Python library packaging to `maturin` binary-bundle packaging for `siopechat-backend`.
+- Updated `run_tests.py`, all READMEs (`README.md`, `README-TR.md`, `README-RU.md`), and `docs/{en,tr}/` documentation to match the v2.0.0 Rust daemon architecture and SiopeChat/WebAI Provider badge templates.
+- Index only messages with files in SQLite schema v8. Read file metadata and research targets directly and compare synced messages without decoding the entire local history.
+- Sync results include optional per-service error codes. A stream reports storage failures and replay gaps explicitly.
 
 ### Fixed
 
@@ -16,39 +34,12 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - Validate retry ownership and replace edited or retried turns atomically on success. Return the saved user ID with completion and signal message changes on chat sync.
 - Apply history limits, cache settings, tool timeouts and idle grace to subsequent operations. Invalidate import receipts when accounts are removed.
 - Report interrupted Python message streams and avoid resending prompts after a lost acknowledgement. Protect research updates from stale writes.
-
 - Retain local chat IDs and history when matching remote catalogs. Reject incomplete pagination, cross-chat writes and invalid edits. Keep edit truncation and history replacement transactional.
 - Reserve download and export destinations exclusively, handle Windows device names and bound preview reads. Filter message windows in SQLite.
 - Honor IANA time zones and DST for cron jobs, prevent duplicate claims and release one-shot temporary chat state.
 - Invalidate stale chat and model cache entries, enforce disk TTL and serialize account imports and session initialization.
 - Deliver events independently to Python subscribers, detach RPC exception tracebacks on Python 3.10 and clean up disconnected streams and audio.
 - Align portable root selection, refresh the Python lockfile and check out companion sources for packaging.
-
-### Changed
-
-- Index only messages with files in SQLite schema v8. Read file metadata and research targets directly and compare synced messages without decoding the entire local history.
-
-- Sync results include optional per-service error codes. A stream reports storage failures and replay gaps explicitly.
-
-## [2.0.0] - 2026-12-24
-
-### Added
-
-- Greenfield Rust v2 workspace (`Cargo.toml`) structured into four focused crates under `src/`:
-  - `siopechat-protocol` (`src/protocol`): zero-I/O wire contract with 5-byte `0x01` JSON / `0x02` binary PCM16 framing, version-range handshake, RPC error codes, and secret-sanitized broadcast events.
-  - `siopechat-backend` (`src/backend`): pure Rust engine featuring a single-writer `rusqlite` actor with `v6`→`v7` migrations and Turkish Unicode case folding, ChaCha20-Poly1305 `SecretBox` credential encryption, `webai-provider` v3.2.6 integration isolated on a dedicated `LocalSet` worker thread (zero `unsafe`), unified `browser-auth` with desktop backends and mobile `WebViewHost` trait, `StreamAccumulator` preserving text on empty `OutputEnd`/`ThinkingEnd`, and a zero-polling `croner` scheduler (`sleep_until` + misfire policies).
-  - `siopechat-daemon` (`src/daemon`): single-instance local background service (`daemon.lock`, UDS `0600` / Windows Named Pipe) with `IdleGrace`→`Sleep`/`Exit` lifecycle, daemon-owned forward-only verified self-upgrade hints, OS autostart integration, desktop notifications, and one-shot `auth-extract` CLI.
-  - `siopechat-client` (`src/client`): thin async Rust IPC client SDK depending only on `siopechat-protocol`, with atomic FIFO stream/audio framing and end-to-end integration tests (`src/client/tests/ipc_e2e.rs`).
-- Thin zero-dependency Python asyncio client SDK under `bindings/python/siopechat_backend/` packaged with `maturin` (`bindings = "bin"`, `strip = true`, `dependencies = []`), bundling `siopechat-daemon` without SQLite or `webaiprovider` runtime dependencies, plus Windows Named Pipe transport (`_WindowsNamedPipe` via stdlib `ctypes`) and daemon contract tests (`tests/test_daemon_v2.py`).
-- GitHub Actions CI & release workflows updated for Rust workspace verification (`fmt`, `clippy`, `test` across Linux/macOS/Windows), cross-platform `maturin` wheel builds with native library repair (`auditwheel`/`delocate`/`delvewheel`), and a prepared-but-disabled `crates.yml` workflow ready to enable after the first manual crates.io publish.
-
-### Changed
-
-- Replaced the legacy in-process Python engine (`src/*.py`, `src/services/`, `src/storage/`) with the shared local Rust daemon architecture so CLI, TUI, MCP, and future server/bridge/mobile clients share one process and wire protocol.
-- Updated `pyproject.toml` build configuration from Python library packaging to `maturin` binary-bundle packaging for `siopechat-backend`.
-- Updated `run_tests.py`, all READMEs (`README.md`, `README-TR.md`, `README-RU.md`), and `docs/{en,tr}/` documentation to match the v2.0.0 Rust daemon architecture and SiopeChat/WebAI Provider badge templates.
-
-### Fixed
 
 - Prevented audio `finish` vs `drop(tx)` races in `MockSession::open_audio_stream` and WebAI `OpenAudioStream` by prioritizing `biased;` `select!`, checking `finish_rx.try_recv()` on channel close, and draining queued PCM chunks before finalizing.
 - Closed the two-lock registration gap between `early_streams`/`streams` and `early_audio`/`audio_events` in `siopechat-client`, guaranteeing atomic FIFO delivery of early stream and audio events.
