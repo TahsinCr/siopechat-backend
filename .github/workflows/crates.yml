@@ -44,9 +44,7 @@ jobs:
         working-directory: siopechat-backend
         run: |
           cargo package -p siopechat-protocol --allow-dirty
-          cargo package -p siopechat-client --allow-dirty --no-verify
-          cargo package -p siopechat-backend --allow-dirty --no-verify
-          cargo package -p siopechat-daemon --allow-dirty --no-verify
+          cargo package --workspace --exclude siopechat-tests --allow-dirty --no-verify
 
   publish:
     name: Publish to crates.io
