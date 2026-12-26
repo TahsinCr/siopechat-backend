@@ -77,10 +77,16 @@ jobs:
             cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DWP_BUILD_STATIC=ON -DWP_BUILD_ADDONS=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DWP_ALLOW_FETCH_DEPS=ON -DCMAKE_PREFIX_PATH="${OPENSSL_PREFIX};${LZ4_PREFIX};${SQLITE_PREFIX}"
             cmake --build build/release --target webaiprovider_static webaiprovider_browser_auth_static --parallel
           fi
+          STATIC_LIBS="$PWD/static-libs"
+          rm -rf "$STATIC_LIBS" && mkdir -p "$STATIC_LIBS"
+          test -f "${OPENSSL_PREFIX}/lib/libcrypto.a"
+          test -f "${LZ4_PREFIX}/lib/liblz4.a"
+          cp "${OPENSSL_PREFIX}/lib/libcrypto.a" "$STATIC_LIBS/"
+          cp "${LZ4_PREFIX}/lib/liblz4.a" "$STATIC_LIBS/"
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
           echo "WP_CORE_LIB_DIR=$PWD/build/release" >> "$GITHUB_ENV"
           echo "WP_EXTRA_INCLUDE_DIRS=${OPENSSL_PREFIX}/include:${LZ4_PREFIX}/include:${SQLITE_PREFIX}/include" >> "$GITHUB_ENV"
-          echo "WP_EXTRA_LIB_DIRS=${OPENSSL_PREFIX}/lib:${LZ4_PREFIX}/lib:${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
+          echo "WP_EXTRA_LIB_DIRS=${STATIC_LIBS}" >> "$GITHUB_ENV"
           echo "WP_ALLOW_FETCH_DEPS=1" >> "$GITHUB_ENV"
 
       - name: Cache Windows vcpkg packages
@@ -144,6 +150,18 @@ jobs:
       - name: Build siopechat-daemon
         working-directory: siopechat-backend
         run: cargo build --bin siopechat-daemon
+
+      - name: Verify self-contained macOS Mach-O linkage
+        if: runner.os == 'macOS'
+        working-directory: siopechat-backend
+        run: |
+          otool -L target/debug/siopechat-daemon
+          BAD="$(otool -L target/debug/siopechat-daemon | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)' || true)"
+          if [ -n "$BAD" ]; then
+            echo "Unexpected non-system macOS dylib dependencies:" >&2
+            echo "$BAD" >&2
+            exit 1
+          fi
 
       - name: Run Rust test suite
         working-directory: siopechat-backend
@@ -219,10 +237,16 @@ jobs:
             cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DWP_BUILD_STATIC=ON -DWP_BUILD_ADDONS=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DWP_ALLOW_FETCH_DEPS=ON -DCMAKE_PREFIX_PATH="${OPENSSL_PREFIX};${LZ4_PREFIX};${SQLITE_PREFIX}"
             cmake --build build/release --target webaiprovider_static webaiprovider_browser_auth_static --parallel
           fi
+          STATIC_LIBS="$PWD/static-libs"
+          rm -rf "$STATIC_LIBS" && mkdir -p "$STATIC_LIBS"
+          test -f "${OPENSSL_PREFIX}/lib/libcrypto.a"
+          test -f "${LZ4_PREFIX}/lib/liblz4.a"
+          cp "${OPENSSL_PREFIX}/lib/libcrypto.a" "$STATIC_LIBS/"
+          cp "${LZ4_PREFIX}/lib/liblz4.a" "$STATIC_LIBS/"
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
           echo "WP_CORE_LIB_DIR=$PWD/build/release" >> "$GITHUB_ENV"
           echo "WP_EXTRA_INCLUDE_DIRS=${OPENSSL_PREFIX}/include:${LZ4_PREFIX}/include:${SQLITE_PREFIX}/include" >> "$GITHUB_ENV"
-          echo "WP_EXTRA_LIB_DIRS=${OPENSSL_PREFIX}/lib:${LZ4_PREFIX}/lib:${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
+          echo "WP_EXTRA_LIB_DIRS=${STATIC_LIBS}" >> "$GITHUB_ENV"
           echo "WP_ALLOW_FETCH_DEPS=1" >> "$GITHUB_ENV"
 
       - name: Cache Windows vcpkg packages

@@ -72,6 +72,16 @@ jobs:
           mv dist-repaired/*.whl dist/
           ls -lh dist/*.whl
 
+      - name: Smoke-test installed wheel in isolated venv (Linux)
+        working-directory: siopechat-backend
+        run: |
+          PY="$(ls -d /opt/python/cp314-cp314/bin/python /opt/python/cp313-cp313/bin/python /opt/python/cp312-cp312/bin/python 2>/dev/null | head -n 1)"
+          WHEEL="$(ls "$PWD"/dist/*.whl | head -n 1)"
+          SMOKE="$PWD/bindings/python/tests/smoke_wheel.py"
+          "$PY" -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install --no-deps --disable-pip-version-check "$WHEEL"
+          (cd /tmp && /tmp/smoke-venv/bin/python "$SMOKE")
+
       - name: Upload wheel artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -125,10 +135,16 @@ jobs:
           export MACOSX_DEPLOYMENT_TARGET=15.0
           cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 -DWP_BUILD_TESTS=OFF -DWP_BUILD_BENCHMARKS=OFF -DWP_BUILD_SHARED=OFF -DWP_BUILD_STATIC=ON -DWP_BUILD_ADDONS=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DWP_ALLOW_FETCH_DEPS=ON -DCMAKE_PREFIX_PATH="${OPENSSL_PREFIX};${LZ4_PREFIX};${SQLITE_PREFIX}"
           cmake --build build/release --target webaiprovider_static webaiprovider_browser_auth_static --parallel
+          STATIC_LIBS="$PWD/static-libs"
+          rm -rf "$STATIC_LIBS" && mkdir -p "$STATIC_LIBS"
+          test -f "${OPENSSL_PREFIX}/lib/libcrypto.a"
+          test -f "${LZ4_PREFIX}/lib/liblz4.a"
+          cp "${OPENSSL_PREFIX}/lib/libcrypto.a" "$STATIC_LIBS/"
+          cp "${LZ4_PREFIX}/lib/liblz4.a" "$STATIC_LIBS/"
           echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
           echo "WP_CORE_LIB_DIR=$PWD/build/release" >> "$GITHUB_ENV"
           echo "WP_EXTRA_INCLUDE_DIRS=${OPENSSL_PREFIX}/include:${LZ4_PREFIX}/include:${SQLITE_PREFIX}/include" >> "$GITHUB_ENV"
-          echo "WP_EXTRA_LIB_DIRS=${OPENSSL_PREFIX}/lib:${LZ4_PREFIX}/lib:${SQLITE_PREFIX}/lib" >> "$GITHUB_ENV"
+          echo "WP_EXTRA_LIB_DIRS=${STATIC_LIBS}" >> "$GITHUB_ENV"
           echo "WP_ALLOW_FETCH_DEPS=1" >> "$GITHUB_ENV"
 
       - name: Cache Windows vcpkg packages
@@ -176,22 +192,30 @@ jobs:
           python -m pip install --disable-pip-version-check maturin
           maturin build --release --strip --auditwheel skip --out dist
 
-      - name: Repair native library dependencies (macOS)
+      - name: Verify self-contained wheel and smoke-test in isolated venv (macOS)
         if: runner.os == 'macOS'
         working-directory: siopechat-backend
         run: |
-          python -m pip install --disable-pip-version-check delocate
-          delocate-wheel -v -w dist-repaired dist/*.whl
-          if compgen -G "dist-repaired/*.whl" > /dev/null; then
-            rm -f dist/*.whl
-            mv dist-repaired/*.whl dist/
+          WHEEL="$(ls "$PWD"/dist/*.whl | head -n 1)"
+          SMOKE="$PWD/bindings/python/tests/smoke_wheel.py"
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install --no-deps --disable-pip-version-check "$WHEEL"
+          DAEMON="/tmp/smoke-venv/bin/siopechat-daemon"
+          otool -L "$DAEMON"
+          BAD="$(otool -L "$DAEMON" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)' || true)"
+          if [ -n "$BAD" ]; then
+            echo "Unexpected non-system macOS dylib dependencies in wheel:" >&2
+            echo "$BAD" >&2
+            exit 1
           fi
+          (cd /tmp && /tmp/smoke-venv/bin/python "$SMOKE")
 
-      - name: Repair native library dependencies (Windows)
+      - name: Repair native library dependencies and smoke-test wheel (Windows)
         if: runner.os == 'Windows'
         working-directory: siopechat-backend
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --disable-pip-version-check delvewheel
           Get-ChildItem dist/*.whl | ForEach-Object {
             delvewheel repair $_.FullName -w dist-repaired
@@ -199,6 +223,18 @@ jobs:
           if (Test-Path dist-repaired/*.whl) {
             Remove-Item dist/*.whl
             Move-Item dist-repaired/*.whl dist/
+          }
+          $wheel = (Get-ChildItem dist/*.whl | Select-Object -First 1).FullName
+          $smoke = (Resolve-Path "bindings\python\tests\smoke_wheel.py").Path
+          $venv = Join-Path $env:TEMP "smoke-venv"
+          if (Test-Path $venv) { Remove-Item -Recurse -Force $venv }
+          python -m venv $venv
+          & "$venv\Scripts\pip.exe" install --no-deps --disable-pip-version-check $wheel
+          Push-Location $env:TEMP
+          try {
+            & "$venv\Scripts\python.exe" $smoke
+          } finally {
+            Pop-Location
           }
 
       - name: Upload wheel artifact
