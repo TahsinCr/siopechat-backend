@@ -7,6 +7,12 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
+## [2.0.2] - 2026-12-27
+
+### Fixed
+
+- Upgraded `webai-provider` and `webai-provider-browser-auth` to `3.3.1` (and CI/release checkouts to `v3.3.1`), fixing Windows Chromium executable discovery (`Program Files (x86)` Edge, `%LOCALAPPDATA%` installs, `ProgramFiles`/`ProgramW6432`, Registry `App Paths`, `PATH`, and browser selector honoring), shared-read cookie DB snapshotting with explicit lock errors when Chromium holds an exclusive lock, UTF-8/UTF-16 Windows path handling, `CreateProcessW` interactive login, and dynamic Winsock loopback CDP port allocation.
+
 ## [2.0.1] - 2026-12-26
 
 ### Fixed
