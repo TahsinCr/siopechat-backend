@@ -7,6 +7,17 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
+## [2.0.1] - 2026-12-26
+
+### Fixed
+
+- Linked `libcrypto.a` and `liblz4.a` statically into `siopechat-daemon` on macOS (`arm64` and `x86_64`) by staging static archives in `WP_EXTRA_LIB_DIRS` instead of relocating Homebrew `.dylib` files via `delocate-wheel` (`.github/workflows/ci.yml`, `.github/workflows/release.yml`). This fixes `dyld: Library not loaded: @loader_path/../../siopechat_backend/.dylibs/...` crashes when `siopechat-daemon` is installed into `.venv/bin/` from the PyPI macOS wheel, leaving only built-in Apple OS libraries (`/usr/lib/*` and `/System/Library/*`).
+
+### Changed
+
+- Added strict macOS `otool -L` linkage verification in `ci.yml` and `release.yml`, plus clean isolated-venv wheel installation and real `siopechat-daemon --version` + `SiopeBackend.open(mock=True)` IPC smoke tests across all 5 wheel targets (Linux `x86_64`/`aarch64`, macOS `arm64`/`x86_64`, Windows `x86_64`) before PyPI upload.
+- Updated `maturin` build requirement to `>=1.16.0,<2` (`pyproject.toml`) and CodeQL actions to `v4.39.7` (`.github/workflows/codeql.yml`).
+
 ## [2.0.0] - 2026-12-26
 
 ### Added

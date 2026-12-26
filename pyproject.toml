@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "siopechat-backend"
-version = "2.0.0"
+version = "2.0.1"
 description = "Thin Python client SDK + single-instance Rust daemon (siopechat-daemon) for SiopeChat"
 requires-python = ">=3.10"
 license = "GPL-3.0-only"
