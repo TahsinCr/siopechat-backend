@@ -232,10 +232,10 @@ fn parse_models_json(raw: &str, provider: &str) -> Vec<ModelInfo> {
                                 .filter(|s| !s.is_empty())?
                                 .to_owned();
                             let ename = e
-                                .get("full_label")
+                                .get("short_label")
                                 .or_else(|| e.get("title"))
-                                .or_else(|| e.get("short_label"))
                                 .or_else(|| e.get("name"))
+                                .or_else(|| e.get("full_label"))
                                 .and_then(|v| v.as_str())
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or(&eid)
@@ -1815,11 +1815,11 @@ mod tests {
                     "title": "GPT-6 Astra",
                     "default_thinking_effort": "min",
                     "thinking_efforts": [
-                        {"thinking_effort": "min", "full_label": "Light thinking"},
-                        {"thinking_effort": "standard", "full_label": "Thinking"},
-                        {"thinking_effort": "extended", "full_label": "Extended thinking"},
-                        {"thinking_effort": "xhigh", "full_label": "Extra high thinking"},
-                        {"thinking_effort": "max", "full_label": "Heavy thinking"}
+                        {"thinking_effort": "min", "full_label": "Light thinking", "short_label": "Light"},
+                        {"thinking_effort": "standard", "full_label": "Thinking", "short_label": "Standard"},
+                        {"thinking_effort": "extended", "full_label": "Extended thinking", "short_label": "Extended"},
+                        {"thinking_effort": "xhigh", "full_label": "Extra high thinking", "short_label": "Extra High"},
+                        {"thinking_effort": "max", "full_label": "Heavy thinking", "short_label": "Heavy"}
                     ]
                 }
             ]
@@ -1829,9 +1829,13 @@ mod tests {
         let eff_ids: Vec<&str> = models[0].efforts.iter().map(|e| e.id.as_str()).collect();
         let eff_names: Vec<&str> = models[0].efforts.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(eff_ids, vec!["standard", "extended"]);
-        assert_eq!(eff_names, vec!["Thinking", "Extended thinking"]);
+        assert_eq!(eff_names, vec!["Standard", "Extended"]);
         assert_eq!(models[0].default_effort.as_deref(), Some("standard"));
-        assert_eq!(models[1].efforts.len(), 5);
+        let wm_names: Vec<&str> = models[1].efforts.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            wm_names,
+            vec!["Light", "Standard", "Extended", "Extra High", "Heavy"]
+        );
         assert_eq!(models[1].efforts[0].id, "min");
         assert_eq!(models[1].efforts[4].id, "max");
     }
