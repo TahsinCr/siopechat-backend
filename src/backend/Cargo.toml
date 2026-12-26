@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
 description = "Pure Rust core engine for SiopeChat (SQLite actor, WebAI providers, streaming, scheduler)"
+keywords = ["siopechat", "chatgpt", "claude", "gemini", "grok"]
+categories = ["asynchronous", "api-bindings"]
 
 [dependencies]
 async-trait.workspace = true

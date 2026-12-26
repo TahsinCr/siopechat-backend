@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
 description = "Single-instance local background service for SiopeChat Backend v2"
+keywords = ["siopechat", "daemon", "ipc", "ai", "chat"]
+categories = ["command-line-utilities", "asynchronous"]
 
 [[bin]]
 name = "siopechat-daemon"

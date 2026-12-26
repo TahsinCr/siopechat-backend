@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
 description = "Shared wire protocol, framing, handshake, error codes, and domain types for SiopeChat Backend v2"
+keywords = ["siopechat", "ipc", "protocol", "ai", "chat"]
+categories = ["network-programming", "encoding"]
 
 [dependencies]
 bytes.workspace = true

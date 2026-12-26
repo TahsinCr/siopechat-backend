@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+documentation.workspace = true
+readme.workspace = true
 description = "Lightweight async Rust client SDK for siopechat-daemon (zero DB or provider dependencies)"
+keywords = ["siopechat", "ipc", "client", "ai", "async"]
+categories = ["api-bindings", "asynchronous"]
 
 [dependencies]
 bytes.workspace = true
