@@ -20,14 +20,22 @@ from .types import PROTOCOL_VERSION, AppPaths, BackendError, raise_rpc_error
 FRAME_JSON = 0x01
 FRAME_AUDIO = 0x02
 MAX_FRAME_LEN = 16 * 1024 * 1024
+_UNSET: Any = object()
 _SYNC_RPC_METHODS = frozenset(
     {
         "sync.all",
         "sync.account",
         "chats.sync_account",
         "chats.sync_chat",
+        "projects.sync",
         "projects.sync_account",
         "models.sync_account",
+        "accounts.auth_from_browser",
+        "accounts.add_from_browser",
+        "accounts.verify",
+        "downloads.artifact",
+        "downloads.user_attachment",
+        "audio.transcribe",
     }
 )
 
@@ -629,6 +637,7 @@ class DaemonTransport:
         *,
         client_req_id: str | None = None,
         stream: asyncio.Queue[dict[str, Any] | None] | None = None,
+        timeout: float | None = _UNSET,
     ) -> Any:
         self._next_id += 1
         rid = self._next_id
@@ -647,13 +656,16 @@ class DaemonTransport:
             req["client_req_id"] = client_req_id
         try:
             await self._send_json(req)
-            if self.retry_timeout_seconds <= 0:
+            if timeout is None or (timeout is _UNSET and self.retry_timeout_seconds <= 0):
                 return await fut
-            timeout_s = (
-                max(self.retry_timeout_seconds, 60.0)
-                if method in _SYNC_RPC_METHODS
-                else self.retry_timeout_seconds
-            )
+            if timeout is not _UNSET:
+                timeout_s = float(timeout)
+            else:
+                timeout_s = (
+                    max(self.retry_timeout_seconds, 60.0)
+                    if method in _SYNC_RPC_METHODS
+                    else self.retry_timeout_seconds
+                )
             try:
                 return await asyncio.wait_for(fut, timeout=timeout_s)
             except asyncio.TimeoutError as exc:
@@ -671,6 +683,7 @@ class DaemonTransport:
         params: dict[str, Any] | None = None,
         *,
         client_req_id: str | None = None,
+        timeout: float | None = _UNSET,
     ) -> Any:
         if method == "events.subscribe":
             self._events_subscribed = True
@@ -681,7 +694,12 @@ class DaemonTransport:
         while True:
             try:
                 await self._ensure_connected()
-                return await self._call_once(method, params, client_req_id=client_req_id)
+                return await self._call_once(
+                    method,
+                    params,
+                    client_req_id=client_req_id,
+                    timeout=timeout,
+                )
             except (BackendError, OSError) as exc:
                 retryable = isinstance(exc, OSError) or (
                     isinstance(exc, BackendError) and exc.code == "daemon_unavailable"

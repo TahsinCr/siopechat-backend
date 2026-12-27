@@ -7,6 +7,14 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
+## [2.0.3] - 2026-12-27
+
+### Fixed
+
+- Remove the 10-second client RPC timeout on interactive `accounts.auth_login` and `messages.research_action(action="wait")` calls in the Python SDK (`bindings/python/siopechat_backend/_transport.py`, `client.py`) and bump the daemon's default `accounts.auth_login` browser timeout from 2 minutes (`120_000 ms`) to 10 minutes (`600_000 ms`) in `src/daemon/src/router.rs` and `src/daemon/src/main.rs`.
+- Extend `_SYNC_RPC_METHODS` in `_transport.py` to cover `"projects.sync"`, `"accounts.auth_from_browser"`, `"accounts.add_from_browser"`, `"accounts.verify"`, `"downloads.artifact"`, `"downloads.user_attachment"`, and `"audio.transcribe"` so slower provider/browser operations use the extended 60s RPC budget instead of timing out at 10s.
+- Add `--target` `bin/` and `Scripts/` fallback locations to `find_daemon_binary()` (`bindings/python/siopechat_backend/_daemon_bin.py`).
+
 ## [2.0.2] - 2026-12-27
 
 ### Fixed

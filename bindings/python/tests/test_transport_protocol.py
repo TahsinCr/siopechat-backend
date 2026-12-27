@@ -230,6 +230,39 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await tr.close()
 
+    async def test_auth_login_skips_client_rpc_timeout(self) -> None:
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self._hello_handshake(reader, writer)
+            while True:
+                try:
+                    _, raw = await _read_frame(reader)
+                except asyncio.IncompleteReadError:
+                    break
+                req = json.loads(raw.decode("utf-8"))
+                if req["method"] == "accounts.auth_login":
+                    await asyncio.sleep(0.30)
+                    await _write_json(
+                        writer,
+                        {
+                            "frame": "response",
+                            "id": req["id"],
+                            "ok": True,
+                            "result": {
+                                "key": "chatgpt:personal",
+                                "provider": "chatgpt",
+                                "label": "personal",
+                                "enabled": True,
+                            },
+                        },
+                    )
+            writer.close()
+
+        root, _ = await self._start_server(handle)
+        async with SiopeBackend.open(root, client_name="login-test", auto_spawn=False) as backend:
+            backend.accounts._t.retry_timeout_seconds = 0.08
+            acc = await backend.accounts.auth_login("chatgpt", browser="edge")
+            self.assertEqual(acc.key, "chatgpt:personal")
+
     async def test_push_events_and_unsubscribe_do_not_stall_rpcs(self) -> None:
         async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             await self._hello_handshake(reader, writer)
@@ -413,6 +446,55 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await tr.close()
         self.assertEqual(states[-1], "disconnected")
+
+    async def test_wait_research_skips_client_rpc_timeout_and_slow_methods_registered(self) -> None:
+        from siopechat_backend._transport import _SYNC_RPC_METHODS
+
+        for method in (
+            "projects.sync",
+            "accounts.auth_from_browser",
+            "accounts.verify",
+            "downloads.artifact",
+            "audio.transcribe",
+        ):
+            self.assertIn(method, _SYNC_RPC_METHODS)
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await self._hello_handshake(reader, writer)
+            _, raw = await _read_frame(reader)
+            req = json.loads(raw.decode("utf-8"))
+            await asyncio.sleep(0.15)
+            await _write_json(
+                writer,
+                {
+                    "frame": "response",
+                    "id": req["id"],
+                    "ok": True,
+                    "result": {
+                        "status": "completed",
+                        "session_id": "s1",
+                        "plan_id": "p1",
+                        "plan_title": "Plan",
+                        "plan_steps": [],
+                    },
+                },
+            )
+
+        root, _ = await self._start_server(handle)
+        tr = DaemonTransport(
+            paths=AppPaths.resolve(root),
+            client_name="research-timeout-test",
+            client_version="2.0.3",
+            auto_spawn=False,
+            retry_timeout_seconds=0.05,
+        )
+        await tr.connect()
+        try:
+            backend = SiopeBackend(tr)
+            rec = await backend.messages.wait_research("c1", "m1", timeout=300.0)
+            self.assertEqual(rec.status, "completed")
+        finally:
+            await tr.close()
 
 
 class PythonRealDaemonIpcTests(unittest.IsolatedAsyncioTestCase):

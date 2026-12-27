@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Generator
 from types import TracebackType
 from typing import Any
 
-from ._transport import DaemonTransport
+from ._transport import _UNSET, DaemonTransport
 from .types import (
     AccountInfo,
     AppPaths,
@@ -199,7 +199,7 @@ class _AccountsClient:
         label: str | None = None,
         browser: str | None = None,
         profile_id: str | None = None,
-        timeout_ms: int = 120_000,
+        timeout_ms: int = 600_000,
     ) -> AccountInfo:
         return AccountInfo.from_dict(
             await self._t.call(
@@ -211,6 +211,8 @@ class _AccountsClient:
                     "profile_id": profile_id,
                     "timeout_ms": timeout_ms,
                 },
+                # Interactive browser login can take minutes (2FA/SSO); let the daemon enforce timeout_ms / browser close.
+                timeout=None,
             )
         )
 
@@ -525,6 +527,7 @@ class _MessagesClient:
                 "action": action,
                 "timeout_seconds": timeout_seconds,
             },
+            timeout=None if action == "wait" else _UNSET,
         )
         return ResearchRecord(
             status=d["status"],
@@ -1096,7 +1099,7 @@ class SiopeBackend:
         root: str | os.PathLike[str] | None = None,
         *,
         client_name: str = "siopechat-python",
-        client_version: str = "2.0.2",
+        client_version: str = "2.0.3",
         daemon_bin: str | None = None,
         auto_spawn: bool = True,
         mock: bool = False,

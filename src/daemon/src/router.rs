@@ -445,7 +445,7 @@ async fn dispatch_rpc(
                 let timeout_ms = p
                     .get("timeout_ms")
                     .and_then(Value::as_u64)
-                    .unwrap_or(120_000) as u32;
+                    .unwrap_or(600_000) as u32;
                 engine
                     .accounts
                     .auth_login_desktop(

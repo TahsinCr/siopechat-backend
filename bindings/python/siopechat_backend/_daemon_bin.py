@@ -24,6 +24,8 @@ def find_daemon_binary() -> str:
     pkg_dir = Path(__file__).resolve().parent
     for cand in (
         pkg_dir / exe_name,
+        pkg_dir.parent / "bin" / exe_name,
+        pkg_dir.parent / "Scripts" / exe_name,
         Path(sysconfig.get_path("scripts")) / exe_name,
         pkg_dir.parents[2] / "target" / "release" / exe_name,
         pkg_dir.parents[2] / "target" / "debug" / exe_name,

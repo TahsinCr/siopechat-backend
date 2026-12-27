@@ -146,7 +146,7 @@ async fn run_auth_extract(args: CliArgs) -> i32 {
             provider,
             args.browser.as_deref(),
             args.profile_id.as_deref(),
-            120_000,
+            600_000,
         )
         .await
     } else {
