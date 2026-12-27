@@ -8,5 +8,5 @@ resolution-markers = [
 
 [[package]]
 name = "siopechat-backend"
-version = "2.0.0"
+version = "2.0.4"
 source = { editable = "." }

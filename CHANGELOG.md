@@ -7,6 +7,13 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
+## [2.0.4] - 2026-12-27
+
+### Fixed
+
+- Upgraded `webai-provider` and `webai-provider-browser-auth` to `3.3.2` (and CI/release checkouts to `v3.3.2`), fixing interactive browser login (`/auth login`) hanging after sign-in when providers use chunked session cookies (such as ChatGPT's `__Secure-next-auth.session-token.0`/`.1`) or alternative cookie names (`__Secure-authjs.session-token`, Grok's `sso-rw`), adding post-login companion cookie settle polling, `--remote-allow-origins=*`, `Network.getAllCookies` fallback, and graceful CDP `Browser.close` cleanup.
+- Updated `AccountsService::auth_login_desktop` and `auth_login_mobile` to refresh credentials in place on `DuplicateSession` (matching `auth_from_browser`) instead of failing when re-authenticating an already-saved account.
+
 ## [2.0.3] - 2026-12-27
 
 ### Fixed

@@ -702,16 +702,28 @@ impl AccountsService {
     ) -> Result<AccountInfo, RpcError> {
         let cookies =
             login_interactive_desktop(provider, browser_selector, profile_id, timeout_ms).await?;
-        self.import_cookies(
-            provider,
-            label,
-            cookies,
-            Some("login"),
-            browser_selector,
-            profile_id,
-            None,
-        )
-        .await
+        match self
+            .import_cookies(
+                provider,
+                label,
+                cookies.clone(),
+                Some("login"),
+                browser_selector,
+                profile_id,
+                None,
+            )
+            .await
+        {
+            Ok(acc) => Ok(acc),
+            Err(err) if err.code == ErrorCode::DuplicateSession => {
+                if let Some(existing_key) = err.existing_account_key {
+                    self.update_credentials(&existing_key, cookies).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn auth_login_mobile(
@@ -721,8 +733,28 @@ impl AccountsService {
         host: &dyn WebViewHost,
     ) -> Result<AccountInfo, RpcError> {
         let cookies = login_with_host(provider, host).await?;
-        self.import_cookies(provider, label, cookies, Some("webview"), None, None, None)
+        match self
+            .import_cookies(
+                provider,
+                label,
+                cookies.clone(),
+                Some("webview"),
+                None,
+                None,
+                None,
+            )
             .await
+        {
+            Ok(acc) => Ok(acc),
+            Err(err) if err.code == ErrorCode::DuplicateSession => {
+                if let Some(existing_key) = err.existing_account_key {
+                    self.update_credentials(&existing_key, cookies).await
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn rename(&self, key: &str, new_label: &str) -> Result<AccountInfo, RpcError> {
