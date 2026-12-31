@@ -1733,14 +1733,18 @@ fn incomplete_catalog() -> RpcError {
 }
 
 fn parse_project_memory_scope(v: &serde_json::Value) -> Option<String> {
-    ["/memory_scope", "/gizmo/memory_scope", "/gizmo/gizmo/memory_scope"]
-        .into_iter()
-        .find_map(|ptr| {
-            v.pointer(ptr)
-                .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
+    [
+        "/memory_scope",
+        "/gizmo/memory_scope",
+        "/gizmo/gizmo/memory_scope",
+    ]
+    .into_iter()
+    .find_map(|ptr| {
+        v.pointer(ptr)
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 async fn fetch_all_projects(
