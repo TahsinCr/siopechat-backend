@@ -1732,6 +1732,17 @@ fn incomplete_catalog() -> RpcError {
     )
 }
 
+fn parse_project_memory_scope(v: &serde_json::Value) -> Option<String> {
+    ["/memory_scope", "/gizmo/memory_scope", "/gizmo/gizmo/memory_scope"]
+        .into_iter()
+        .find_map(|ptr| {
+            v.pointer(ptr)
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
 async fn fetch_all_projects(
     client: &AsyncWebAIProvider<Generic>,
     acc_key: &str,
@@ -1761,10 +1772,7 @@ async fn fetch_all_projects(
                 name: if info.name.is_empty() { rid } else { info.name },
                 instructions: info.instructions,
                 updated_at,
-                memory_scope: v
-                    .get("memory_scope")
-                    .and_then(|x| x.as_str())
-                    .map(str::to_owned),
+                memory_scope: parse_project_memory_scope(&v),
             });
         }
         match page.next_cursor.filter(|c| !c.is_empty()) {
@@ -1786,7 +1794,32 @@ fn file_transcription_timeout_ms(duration_seconds: Option<f64>) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_transcription_timeout_ms, parse_models_json};
+    use super::{file_transcription_timeout_ms, parse_models_json, parse_project_memory_scope};
+
+    #[test]
+    fn parse_project_memory_scope_reads_top_and_nested_gizmo_fields() {
+        assert_eq!(
+            parse_project_memory_scope(&serde_json::json!({ "memory_scope": "project_only" })),
+            Some("project_only".to_owned())
+        );
+        assert_eq!(
+            parse_project_memory_scope(
+                &serde_json::json!({ "gizmo": { "memory_scope": "global" } })
+            ),
+            Some("global".to_owned())
+        );
+        assert_eq!(
+            parse_project_memory_scope(
+                &serde_json::json!({ "gizmo": { "gizmo": { "memory_scope": "project_only" } } })
+            ),
+            Some("project_only".to_owned())
+        );
+        assert_eq!(
+            parse_project_memory_scope(&serde_json::json!({ "memory_scope": "" })),
+            None
+        );
+        assert_eq!(parse_project_memory_scope(&serde_json::json!({})), None);
+    }
 
     #[test]
     fn file_transcription_timeout_scales_with_duration_and_clamps() {

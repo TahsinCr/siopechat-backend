@@ -740,7 +740,9 @@ class _ProjectsClient:
         self._t = t
 
     async def list(self, account_key: str, *, sync: bool = False) -> tuple[ProjectRecord, ...]:
-        rows = await self._t.call("projects.list", {"account_key": account_key, "sync": sync})
+        if sync:
+            await self.sync_account(account_key)
+        rows = await self._t.call("projects.list", {"account_key": account_key, "sync": False})
         return tuple(ProjectRecord.from_dict(p) for p in rows)
 
     async def get(self, project_id: str) -> ProjectRecord:

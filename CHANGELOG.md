@@ -7,6 +7,13 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
+## [Unreleased]
+
+### Fixed
+
+- Extract `memory_scope` from nested `gizmo.memory_scope` and `gizmo.gizmo.memory_scope` fields in `fetch_all_projects` (`src/backend/src/provider/webai.rs`) with a unit test (`parse_project_memory_scope_reads_top_and_nested_gizmo_fields`).
+- Route `ProjectsClient.list(..., sync=True)` through `sync_account` first (`bindings/python/siopechat_backend/client.py`) so project sync uses the 60-second `_SYNC_RPC_METHODS` budget instead of timing out at 10 seconds, while preserving sorted local query order.
+
 ## [2.0.5] - 2026-12-30
 
 ### Fixed
