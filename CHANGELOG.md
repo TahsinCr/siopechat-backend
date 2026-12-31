@@ -7,6 +7,15 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 > **Origin note:** `siopechat-backend` was extracted and rebuilt from scratch from [SiopeChat](https://github.com/TahsinCr/siopechat) as an independent, pure-asyncio application backend powered by [WebAI Provider](https://github.com/TahsinCr/webai-provider) (`>=2.1.4,<3`), removing all terminal UI coupling and legacy compatibility layers.
 
+## [2.0.5] - 2026-12-30
+
+### Fixed
+
+- Upgraded `webai-provider` and `webai-provider-browser-auth` to `3.3.3` (and CI/release/crates workflow checkouts and cache keys to `v3.3.3`), bringing HTTP `message_submitted` tristate propagation across policy aborts, Grok `POST /rest/modes` account verification, flat Grok workspace attachment upload JSON, and ChatGPT conversation listing `limit <= 50` clamping.
+- Added optional, backward-compatible `message_submitted` field on `RpcError` (`src/protocol/src/error.rs`), forwarded it from `WebAIError` in `provider/webai.rs`, and included it in `stream_error_update` metadata in `services/messages.rs`.
+- Added `ChatsService::parse_branch_response` (`src/backend/src/services/chats.rs`) to extract real chat IDs from JSON branch responses instead of persisting raw JSON strings, and marked ChatGPT `pending_branch` records with `remote_id: None` so local deletion succeeds cleanly.
+- Added regression tests covering branch response parsing (`chats.rs`), `message_submitted` stream error metadata (`messages.rs`), and end-to-end C++ → Rust `message_submitted` mapping (`tests/webai_bridge.rs`).
+
 ## [2.0.4] - 2026-12-27
 
 ### Fixed

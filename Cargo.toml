@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.4"
+version = "2.0.5"
 edition = "2021"
 license = "GPL-3.0-only"
 authors = ["TahsinCr"]
@@ -18,10 +18,10 @@ documentation = "https://github.com/TahsinCr/siopechat-backend/tree/main/docs"
 readme = "README.md"
 
 [workspace.dependencies]
-siopechat-protocol = { path = "src/protocol", version = "2.0.4" }
-siopechat-backend = { path = "src/backend", version = "2.0.4" }
+siopechat-protocol = { path = "src/protocol", version = "2.0.5" }
+siopechat-backend = { path = "src/backend", version = "2.0.5" }
 
-webai-provider = { path = "../webapi-provider/bindings/rust/webaiprovider", version = "3.3.2" }
+webai-provider = { path = "../webapi-provider/bindings/rust/webaiprovider", version = "3.3.3" }
 
 tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util", "macros", "signal", "process", "fs"] }
 serde = { version = "1", features = ["derive"] }

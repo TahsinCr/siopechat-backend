@@ -1099,7 +1099,7 @@ class SiopeBackend:
         root: str | os.PathLike[str] | None = None,
         *,
         client_name: str = "siopechat-python",
-        client_version: str = "2.0.4",
+        client_version: str = "2.0.5",
         daemon_bin: str | None = None,
         auto_spawn: bool = True,
         mock: bool = False,

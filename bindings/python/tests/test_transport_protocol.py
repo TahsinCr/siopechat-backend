@@ -484,7 +484,7 @@ class PythonTransportProtocolTests(unittest.IsolatedAsyncioTestCase):
         tr = DaemonTransport(
             paths=AppPaths.resolve(root),
             client_name="research-timeout-test",
-            client_version="2.0.4",
+            client_version="2.0.5",
             auto_spawn=False,
             retry_timeout_seconds=0.05,
         )
