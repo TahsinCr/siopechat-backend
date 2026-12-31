@@ -57,6 +57,8 @@ pub struct RpcError {
     pub existing_account_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_submitted: Option<bool>,
 }
 
 impl RpcError {
@@ -68,6 +70,7 @@ impl RpcError {
             provider: None,
             existing_account_key: None,
             retry_after: None,
+            message_submitted: None,
         }
     }
 

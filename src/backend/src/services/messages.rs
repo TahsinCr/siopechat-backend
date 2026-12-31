@@ -74,6 +74,10 @@ fn stream_error_update(chat_id: &str, err: &RpcError) -> StreamUpdate {
     if let Some(retry_after) = err.retry_after {
         u.metadata.insert("retry_after".into(), json!(retry_after));
     }
+    if let Some(submitted) = err.message_submitted {
+        u.metadata
+            .insert("message_submitted".into(), json!(submitted));
+    }
     u
 }
 
@@ -924,6 +928,7 @@ mod tests {
         let mut chat_rl =
             RpcError::new(ErrorCode::RateLimited, "Chat limit").with_detail("chat_rate_limit");
         chat_rl.retry_after = Some(12.0);
+        chat_rl.message_submitted = Some(false);
         let rl_u = stream_error_update("c1", &chat_rl);
         assert_eq!(rl_u.kind, StreamEventKind::RateLimited);
         assert_eq!(
@@ -937,6 +942,12 @@ mod tests {
                 .get("retry_after")
                 .and_then(serde_json::Value::as_f64),
             Some(12.0)
+        );
+        assert_eq!(
+            rl_u.metadata
+                .get("message_submitted")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
         );
 
         let ptl_err = RpcError::new(ErrorCode::BackendError, "Prompt too long")

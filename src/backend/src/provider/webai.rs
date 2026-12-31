@@ -153,6 +153,7 @@ fn map_wp_error(err: WebAIError, provider: &str) -> RpcError {
             out.retry_after = Some(ms as f64 / 1000.0);
         }
     }
+    out.message_submitted = err.message_submitted;
     out
 }
 

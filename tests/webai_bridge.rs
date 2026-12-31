@@ -401,7 +401,7 @@ async fn webai_bridge_maps_errors_filters_chatgpt_mapping_and_falls_back_attachm
 
     // Verify HTTP error taxonomy mapping (404, 401, then 429 + Retry-After).
     // Test 429 last because webai-provider enforces a real transport cooldown after 429.
-    for (remote_id, status, reason, extra, expected_code, expect_retry) in [
+    for (remote_id, status, reason, extra, expected_code, expect_retry, expected_submitted) in [
         (
             "conv-404",
             404,
@@ -409,6 +409,7 @@ async fn webai_bridge_maps_errors_filters_chatgpt_mapping_and_falls_back_attachm
             vec![("Content-Type", "application/json".into())],
             ErrorCode::NotFound,
             false,
+            Some(false),
         ),
         (
             "conv-401",
@@ -417,6 +418,34 @@ async fn webai_bridge_maps_errors_filters_chatgpt_mapping_and_falls_back_attachm
             vec![("Content-Type", "application/json".into())],
             ErrorCode::AuthError,
             false,
+            Some(false),
+        ),
+        (
+            "conv-403",
+            403,
+            "Forbidden",
+            vec![("Content-Type", "application/json".into())],
+            ErrorCode::BackendError,
+            false,
+            Some(false),
+        ),
+        (
+            "conv-422",
+            422,
+            "Unprocessable Entity",
+            vec![("Content-Type", "application/json".into())],
+            ErrorCode::BackendError,
+            false,
+            Some(false),
+        ),
+        (
+            "conv-500",
+            500,
+            "Internal Server Error",
+            vec![("Content-Type", "application/json".into())],
+            ErrorCode::BackendError,
+            false,
+            None,
         ),
         (
             "conv-429",
@@ -428,6 +457,7 @@ async fn webai_bridge_maps_errors_filters_chatgpt_mapping_and_falls_back_attachm
             ],
             ErrorCode::RateLimited,
             true,
+            Some(false),
         ),
     ] {
         srv.set(
@@ -453,6 +483,10 @@ async fn webai_bridge_maps_errors_filters_chatgpt_mapping_and_falls_back_attachm
         assert_eq!(
             err.code, expected_code,
             "wrong mapping for HTTP {status}: {err:?}"
+        );
+        assert_eq!(
+            err.message_submitted, expected_submitted,
+            "wrong message_submitted for HTTP {status}: {err:?}"
         );
         if expect_retry {
             assert!(
