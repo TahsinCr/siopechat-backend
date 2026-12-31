@@ -9,7 +9,11 @@ Release versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [2.0.6] - 2026-12-31
+
 ### Fixed
+
+- Upgrade `webai-provider` and `webai-provider-browser-auth` to `3.3.4` (and CI/release/crates workflow checkouts and cache keys to `v3.3.4`), flattening nested `gizmo.memory_scope` / `gizmo.gizmo.memory_scope` fields in project-list responses.
 
 - Extract `memory_scope` from nested `gizmo.memory_scope` and `gizmo.gizmo.memory_scope` fields in `fetch_all_projects` (`src/backend/src/provider/webai.rs`) with a unit test (`parse_project_memory_scope_reads_top_and_nested_gizmo_fields`).
 - Route `ProjectsClient.list(..., sync=True)` through `sync_account` first (`bindings/python/siopechat_backend/client.py`) so project sync uses the 60-second `_SYNC_RPC_METHODS` budget instead of timing out at 10 seconds, while preserving sorted local query order.

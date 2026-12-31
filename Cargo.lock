@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "siopechat-backend"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "async-trait",
  "base64",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "siopechat-client"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "bytes",
  "dirs",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "siopechat-daemon"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "bytes",
  "fs2",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "siopechat-protocol"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "bytes",
  "semver",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "siopechat-tests"
-version = "2.0.5"
+version = "2.0.6"
 dependencies = [
  "async-trait",
  "base64",
@@ -1160,11 +1160,11 @@ dependencies = [
 
 [[package]]
 name = "webai-provider"
-version = "3.3.3"
+version = "3.3.4"
 
 [[package]]
 name = "webai-provider-browser-auth"
-version = "3.3.3"
+version = "3.3.4"
 dependencies = [
  "webai-provider",
 ]
