@@ -977,6 +977,42 @@ impl ChatsService {
         Ok(())
     }
 
+    fn parse_branch_response(raw: &str) -> Result<(String, bool), RpcError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::BackendError,
+                "Provider branch returned an empty chat ID",
+            ));
+        }
+        if trimmed.starts_with('{') {
+            let val = serde_json::from_str::<serde_json::Value>(trimmed).map_err(|_| {
+                RpcError::new(
+                    ErrorCode::BackendError,
+                    "Provider branch returned invalid JSON",
+                )
+            })?;
+            let id = val
+                .get("id")
+                .or_else(|| val.get("conversation_id"))
+                .or_else(|| val.get("chat_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::BackendError,
+                        "Provider branch returned no chat ID",
+                    )
+                })?;
+            let is_pending = val.get("pending_branch").is_some_and(|v| !v.is_null())
+                || id.starts_with("pending-branch-");
+            return Ok((id.to_owned(), is_pending));
+        }
+        let is_pending = trimmed.starts_with("pending-branch-");
+        Ok((trimmed.to_owned(), is_pending))
+    }
+
     pub async fn branch(
         &self,
         chat_id: &str,
@@ -991,13 +1027,15 @@ impl ChatsService {
             )
         })?;
         let sess = self.accounts.session_for(&chat.account_key).await?;
-        let new_rid = sess.branch_chat(&rid, message_id).await?;
-        let new_id = format!("{}::{new_rid}", chat.account_key);
+        let raw_branch = sess.branch_chat(&rid, message_id).await?;
+        let (branch_id, is_pending) = Self::parse_branch_response(&raw_branch)?;
+        let new_id = format!("{}::{branch_id}", chat.account_key);
+        let remote_id = (!is_pending).then_some(branch_id);
         let now = now_unix();
         let rec = ChatSummary {
             id: new_id.clone(),
             account_key: chat.account_key.clone(),
-            remote_id: Some(new_rid),
+            remote_id,
             title: title
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1690,5 +1728,27 @@ mod tests {
         assert_eq!(msgs[0].text, "hey grok");
         assert_eq!(msgs[1].role, Role::Assistant);
         assert_eq!(msgs[1].text, "hey!");
+    }
+
+    #[test]
+    fn parse_branch_response_extracts_ids_and_pending_flag() {
+        assert_eq!(
+            ChatsService::parse_branch_response(r#"{"id":"c_2a5860","title":"Branch"}"#).unwrap(),
+            ("c_2a5860".to_owned(), false)
+        );
+        assert_eq!(
+            ChatsService::parse_branch_response(
+                r#"{"id":"pending-branch-abc","pending_branch":{"conversation_id":"c1","message_id":"m1"}}"#
+            )
+            .unwrap(),
+            ("pending-branch-abc".to_owned(), true)
+        );
+        assert_eq!(
+            ChatsService::parse_branch_response("plain_branch_id").unwrap(),
+            ("plain_branch_id".to_owned(), false)
+        );
+        assert!(ChatsService::parse_branch_response("").is_err());
+        assert!(ChatsService::parse_branch_response(r#"{"title":"no id"}"#).is_err());
+        assert!(ChatsService::parse_branch_response("{invalid").is_err());
     }
 }
